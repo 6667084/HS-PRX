@@ -1,0 +1,1000 @@
+const I18N = {
+  zh: {
+    'tab.ports': '端口',
+    'tab.nodes': '节点',
+    'tab.routing': '路由',
+    'tab.system': '系统',
+    'action.probe': '立即检测',
+    'action.probeAll': '全部检测',
+    'action.save': '保存',
+    'action.cancel': '取消',
+    'action.edit': '编辑',
+    'action.delete': '删除',
+    'action.copy': '复制',
+    'ports.title': '代理端口',
+    'ports.add': '+ 端口',
+    'ports.empty': '暂无代理端口',
+    'ports.noNodes': '未绑定节点',
+    'ports.bindAdd': '+ 绑定节点',
+    'ports.lan': '局域网',
+    'ports.local': '本机',
+    'ports.authOn': '已认证',
+    'ports.allDown': '全部节点故障',
+    'nodes.title': 'AnyTLS 节点',
+    'nodes.import': '导入链接 / 订阅',
+    'nodes.add': '+ 节点',
+    'nodes.colName': '节点',
+    'nodes.colAddr': '地址',
+    'nodes.colTLS': 'TLS',
+    'nodes.colLatency': '延迟',
+    'nodes.empty': '暂无节点',
+    'nodes.copyUri': '链接',
+    'routing.title': '路由规则',
+    'routing.bypass_cn': '绕过中国大陆',
+    'routing.whitelist': '白名单',
+    'routing.blacklist': '黑名单',
+    'routing.bypassPrivate': '局域网直连',
+    'routing.blAction': '黑名单动作',
+    'routing.proxy': '代理',
+    'routing.block': '拦截',
+    'routing.whiteListTitle': '白名单 · 直连',
+    'routing.blackListTitle': '黑名单 · 代理 / 拦截',
+    'routing.blockListTitle': '拦截 · 拒绝',
+    'sys.core': 'sing-box 内核',
+    'sys.rules': '路由规则集',
+    'sys.autoUpdate': '自动更新',
+    'sys.updateNow': '立即更新',
+    'sys.updating': '更新中…',
+    'sys.restart': '重启内核',
+    'sys.health': '故障转移与健康检测',
+    'sys.interval': '间隔 (s)',
+    'sys.timeout': '超时 (ms)',
+    'sys.failThr': '故障阈值',
+    'sys.recThr': '恢复阈值',
+    'sys.probeUrl': '探测 URL',
+    'sys.autoRecover': '高优先级节点恢复时自动切回',
+    'sys.alerts': '异常提醒与镜像',
+    'sys.desktopNotify': '切换 / 恢复系统通知',
+    'sys.criticalPopup': '全部节点故障强提醒弹窗',
+    'sys.mirror': 'GitHub 镜像前缀',
+    'sys.testNotify': '测试通知',
+    'sys.testCritical': '测试强弹窗',
+    'sys.events': '事件',
+    'core.running': '运行中',
+    'core.stopped': '已停止',
+    'core.start': '启动',
+    'core.stop': '停止',
+    'msg.saved': '已保存',
+    'msg.copied': '已复制',
+    'msg.probed': '检测完成',
+    'msg.criticalPrefix': '全部节点故障：',
+    'modal.addPort': '添加端口',
+    'modal.editPort': '编辑端口',
+    'modal.addNode': '添加 AnyTLS 节点',
+    'modal.editNode': '编辑 AnyTLS 节点',
+    'modal.importNode': '导入 AnyTLS 链接或订阅',
+    'form.name': '名称',
+    'form.protocol': '协议',
+    'form.listen': '监听地址',
+    'form.port': '端口',
+    'form.authEnable': '开启账号密码认证',
+    'form.username': '用户名',
+    'form.password': '密码',
+    'form.passwordKeep': '密码（留空不修改）',
+    'form.enabled': '启用',
+    'form.bindNodes': '故障转移队列（按添加顺序）',
+    'form.server': '服务器地址',
+    'form.sni': 'SNI',
+    'form.insecure': '跳过证书校验 (insecure)',
+    'form.alpn': 'ALPN（逗号分隔）',
+    'form.fp': 'uTLS 指纹',
+    'form.bindTarget': '导入后绑定到端口',
+    'form.none': '不自动绑定',
+    'form.importInput': 'anytls:// 链接（可多行）、Base64、Clash YAML 或订阅 URL',
+    'form.importBtn': '导入',
+  },
+  en: {
+    'tab.ports': 'Ports',
+    'tab.nodes': 'Nodes',
+    'tab.routing': 'Routing',
+    'tab.system': 'System',
+    'action.probe': 'Probe',
+    'action.probeAll': 'Probe All',
+    'action.save': 'Save',
+    'action.cancel': 'Cancel',
+    'action.edit': 'Edit',
+    'action.delete': 'Delete',
+    'action.copy': 'Copy',
+    'ports.title': 'Proxy Endpoints',
+    'ports.add': '+ Port',
+    'ports.empty': 'No endpoints',
+    'ports.noNodes': 'No nodes bound',
+    'ports.bindAdd': '+ Bind node',
+    'ports.lan': 'LAN',
+    'ports.local': 'Local',
+    'ports.authOn': 'Auth',
+    'ports.allDown': 'All nodes down',
+    'nodes.title': 'AnyTLS Nodes',
+    'nodes.import': 'Import URI / Sub',
+    'nodes.add': '+ Node',
+    'nodes.colName': 'Node',
+    'nodes.colAddr': 'Address',
+    'nodes.colTLS': 'TLS',
+    'nodes.colLatency': 'Latency',
+    'nodes.empty': 'No nodes',
+    'nodes.copyUri': 'URI',
+    'routing.title': 'Routing',
+    'routing.bypass_cn': 'Bypass CN',
+    'routing.whitelist': 'Whitelist',
+    'routing.blacklist': 'Blacklist',
+    'routing.bypassPrivate': 'Bypass LAN',
+    'routing.blAction': 'Blacklist action',
+    'routing.proxy': 'Proxy',
+    'routing.block': 'Block',
+    'routing.whiteListTitle': 'Whitelist · Direct',
+    'routing.blackListTitle': 'Blacklist · Proxy / Block',
+    'routing.blockListTitle': 'Block · Reject',
+    'sys.core': 'sing-box Core',
+    'sys.rules': 'Rule Sets',
+    'sys.autoUpdate': 'Auto update',
+    'sys.updateNow': 'Update now',
+    'sys.updating': 'Updating…',
+    'sys.restart': 'Restart',
+    'sys.health': 'Failover & Health',
+    'sys.interval': 'Interval (s)',
+    'sys.timeout': 'Timeout (ms)',
+    'sys.failThr': 'Fail threshold',
+    'sys.recThr': 'Recover threshold',
+    'sys.probeUrl': 'Probe URL',
+    'sys.autoRecover': 'Auto-recover to higher-priority node',
+    'sys.alerts': 'Alerts & Mirror',
+    'sys.desktopNotify': 'Desktop notify on switch / recovery',
+    'sys.criticalPopup': 'Critical popup when all nodes fail',
+    'sys.mirror': 'GitHub mirror prefix',
+    'sys.testNotify': 'Test notify',
+    'sys.testCritical': 'Test popup',
+    'sys.events': 'Events',
+    'core.running': 'Running',
+    'core.stopped': 'Stopped',
+    'core.start': 'Start',
+    'core.stop': 'Stop',
+    'msg.saved': 'Saved',
+    'msg.copied': 'Copied',
+    'msg.probed': 'Probe complete',
+    'msg.criticalPrefix': 'All nodes down: ',
+    'modal.addPort': 'Add Endpoint',
+    'modal.editPort': 'Edit Endpoint',
+    'modal.addNode': 'Add AnyTLS Node',
+    'modal.editNode': 'Edit AnyTLS Node',
+    'modal.importNode': 'Import AnyTLS URIs or Subscription',
+    'form.name': 'Name',
+    'form.protocol': 'Protocol',
+    'form.listen': 'Listen IP',
+    'form.port': 'Port',
+    'form.authEnable': 'Require username / password',
+    'form.username': 'Username',
+    'form.password': 'Password',
+    'form.passwordKeep': 'Password (blank = keep)',
+    'form.enabled': 'Enabled',
+    'form.bindNodes': 'Failover queue (ordered)',
+    'form.server': 'Server',
+    'form.sni': 'SNI',
+    'form.insecure': 'Skip cert verify (insecure)',
+    'form.alpn': 'ALPN (comma-separated)',
+    'form.fp': 'uTLS fingerprint',
+    'form.bindTarget': 'Bind imported nodes to endpoint',
+    'form.none': 'Do not auto-bind',
+    'form.importInput': 'anytls:// URIs (one per line), Base64, Clash YAML, or subscription URL',
+    'form.importBtn': 'Import',
+  }
+};
+
+let status = null;
+let lang = 'zh';
+let activeTab = 'ports';
+let routingDirty = false;
+let sysDirty = false;
+let toastTimer = null;
+
+function t(key) {
+  return (I18N[lang] && I18N[lang][key]) || key;
+}
+
+function esc(str) {
+  return String(str ?? '').replace(/[&<>"']/g, s => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[s]));
+}
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+}
+
+const API_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
+
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (API_TOKEN) {
+    opts.headers['Authorization'] = `Bearer ${API_TOKEN}`;
+  }
+  if (body !== undefined) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const text = await resp.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch {}
+  if (!resp.ok) {
+    throw new Error(data.error || `HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+function applyI18n() {
+  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    el.textContent = t(el.dataset.i18n);
+  });
+  document.getElementById('langBtn').textContent = lang === 'zh' ? 'EN' : '中文';
+}
+
+function dotClass(st) {
+  if (st === 'healthy') return 'ok';
+  if (st === 'degraded') return 'warn';
+  if (st === 'down') return 'down';
+  return '';
+}
+
+function fmtTime(iso) {
+  if (!iso || iso.startsWith('0001-')) return '—';
+  const d = new Date(iso);
+  return d.toLocaleTimeString([], { hour12: false });
+}
+
+function fmtDateTime(iso) {
+  if (!iso || iso.startsWith('0001-')) return '—';
+  return new Date(iso).toLocaleString([], { hour12: false });
+}
+
+function renderAll() {
+  if (!status) return;
+  lang = status.language === 'en' ? 'en' : 'zh';
+  applyI18n();
+
+  // Topbar
+  const coreDot = document.getElementById('coreDot');
+  coreDot.className = 'dot ' + (status.core.running ? (status.critical_down?.length ? 'down' : 'ok') : '');
+  document.getElementById('coreVer').textContent = status.core.version ? `sing-box ${status.core.version}` : t('core.stopped');
+  document.getElementById('routeQuickBtn').textContent = t('routing.' + status.routing.mode);
+  document.getElementById('coreToggleBtn').textContent = status.core.running ? t('core.stop') : t('core.start');
+
+  // Critical banner
+  const critBar = document.getElementById('criticalBar');
+  if (status.critical_down && status.critical_down.length > 0) {
+    critBar.classList.remove('hidden');
+    document.getElementById('criticalText').textContent = t('msg.criticalPrefix') + status.critical_down.join(', ');
+  } else {
+    critBar.classList.add('hidden');
+  }
+
+  renderPorts();
+  renderNodes();
+  if (!routingDirty) renderRouting();
+  if (!sysDirty) renderSystem();
+  renderEvents();
+}
+
+function renderPorts() {
+  const wrap = document.getElementById('portsList');
+  const nodeById = {};
+  (status.nodes || []).forEach(n => { nodeById[n.node.id] = n; });
+
+  if (!status.endpoints || status.endpoints.length === 0) {
+    wrap.innerHTML = `<div class="card empty">${esc(t('ports.empty'))}</div>`;
+    return;
+  }
+
+  wrap.innerHTML = status.endpoints.map(item => {
+    const ep = item.endpoint;
+    const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
+    const hostForCopy = isLan ? '127.0.0.1' : ep.listen;
+    const authPrefix = ep.auth?.enabled ? `${ep.auth.username}:***@` : '';
+    const httpUrl = `http://${authPrefix}${hostForCopy}:${ep.port}`;
+    const socksUrl = `socks5://${authPrefix}${hostForCopy}:${ep.port}`;
+
+    const boundIds = ep.node_ids || [];
+    const unboundNodes = (status.nodes || []).filter(nr => nr.node.enabled && !boundIds.includes(nr.node.id));
+
+    const chips = boundIds.map((nid, idx) => {
+      const nr = nodeById[nid];
+      if (!nr) return '';
+      const active = item.active_node_id === nid;
+      const lat = nr.health.latency_ms > 0 ? `${nr.health.latency_ms}ms` : (nr.health.status === 'down' ? 'DOWN' : '—');
+      return `${idx > 0 ? '<span class="arrow">→</span>' : ''}
+        <div class="node-chip ${active ? 'active' : ''}" data-select-ep="${esc(ep.id)}" data-select-node="${esc(nid)}">
+          <span class="dot ${dotClass(nr.health.status)}"></span>
+          <span class="mono small muted">#${idx + 1}</span>
+          <span>${esc(nr.node.name)}</span>
+          <span class="mono small muted">${esc(lat)}</span>
+          <span class="chip-ops">
+            ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(ep.id)}" data-move-idx="${idx}" data-move-dir="-1">←</button>` : ''}
+            ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(ep.id)}" data-move-idx="${idx}" data-move-dir="1">→</button>` : ''}
+            <button class="chip-op" data-unbind-ep="${esc(ep.id)}" data-unbind-node="${esc(nid)}">×</button>
+          </span>
+        </div>`;
+    }).join('');
+
+    const bindSelect = unboundNodes.length > 0 ? `
+      <select class="btn sm" data-bind-select="${esc(ep.id)}">
+        <option value="">${esc(t('ports.bindAdd'))}</option>
+        ${unboundNodes.map(nr => `<option value="${esc(nr.node.id)}">${esc(nr.node.name)}</option>`).join('')}
+      </select>` : '';
+
+    return `
+      <div class="card ${item.all_down ? 'all-down' : ''}">
+        <div class="ep-top">
+          <div class="ep-meta">
+            <span class="dot ${!ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'))}"></span>
+            <span class="ep-port mono">${esc(ep.listen)}:${ep.port}</span>
+            <span class="tag mono">${esc(ep.protocol)}</span>
+            <span class="tag">${esc(ep.name)}</span>
+            <span class="tag">${esc(isLan ? t('ports.lan') : t('ports.local'))}</span>
+            ${ep.auth?.enabled ? `<span class="tag ok">${esc(t('ports.authOn'))}</span>` : ''}
+            ${item.all_down ? `<span class="tag down">${esc(t('ports.allDown'))}</span>` : ''}
+          </div>
+          <div class="row-actions">
+            ${ep.protocol !== 'socks5' ? `<button class="btn sm mono" data-copy="${esc(httpUrl)}">HTTP</button>` : ''}
+            ${ep.protocol !== 'http' ? `<button class="btn sm mono" data-copy="${esc(socksUrl)}">SOCKS5</button>` : ''}
+            <button class="btn sm" data-edit-ep="${esc(ep.id)}">${esc(t('action.edit'))}</button>
+            <button class="btn sm danger-outline" data-del-ep="${esc(ep.id)}">${esc(t('action.delete'))}</button>
+          </div>
+        </div>
+        <div class="chain">
+          ${chips || `<span class="muted small">${esc(t('ports.noNodes'))}</span>`}
+          ${bindSelect}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function renderNodes() {
+  const tbody = document.getElementById('nodesTbody');
+  const empty = document.getElementById('nodesEmpty');
+  const list = status.nodes || [];
+  if (list.length === 0) {
+    tbody.innerHTML = '';
+    empty.classList.remove('hidden');
+    return;
+  }
+  empty.classList.add('hidden');
+  tbody.innerHTML = list.map(nr => {
+    const n = nr.node;
+    const h = nr.health;
+    const lat = h.latency_ms > 0 ? `${h.latency_ms} ms` : (h.status === 'down' ? 'DOWN' : '—');
+    const tlsInfo = [n.sni || n.server, n.insecure ? 'insecure' : '', n.fingerprint || ''].filter(Boolean).join(' · ');
+    return `
+      <tr>
+        <td>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="dot ${dotClass(h.status)}"></span>
+            <span>${esc(n.name)}</span>
+          </div>
+          ${h.last_error ? `<div class="small muted mono" style="margin-left:16px;">${esc(h.last_error)}</div>` : ''}
+        </td>
+        <td class="mono">${esc(n.server)}:${n.port}</td>
+        <td class="mono small muted">${esc(tlsInfo)}</td>
+        <td class="mono">${esc(lat)}</td>
+        <td>
+          <div class="row-actions" style="justify-content:flex-end;">
+            <button class="btn sm" data-probe-node="${esc(n.id)}">${esc(t('action.probe'))}</button>
+            <button class="btn sm" data-uri-node="${esc(n.id)}">${esc(t('nodes.copyUri'))}</button>
+            <button class="btn sm" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
+            <button class="btn sm danger-outline" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
+          </div>
+        </td>
+      </tr>`;
+  }).join('');
+}
+
+function renderRouting() {
+  const rt = status.routing;
+  document.querySelectorAll('#routeModeSeg .seg-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === rt.mode);
+  });
+  document.getElementById('bypassPrivateChk').checked = !!rt.bypass_private;
+  document.getElementById('blacklistActionSel').value = rt.blacklist_action || 'proxy';
+  document.getElementById('blacklistActionWrap').classList.toggle('hidden', rt.mode !== 'blacklist');
+  document.getElementById('whitelistArea').value = (rt.whitelist || []).join('\n');
+  document.getElementById('blacklistArea').value = (rt.blacklist || []).join('\n');
+  document.getElementById('blockArea').value = (rt.block || []).join('\n');
+  const loaded = status.core.loaded_rule_sets || [];
+  document.getElementById('ruleSetsSummary').textContent = loaded.length ? loaded.join(' · ') : '0 .srs';
+}
+
+function renderSystem() {
+  const uc = status.update_config;
+  const us = status.update_state;
+  const hc = status.health_config;
+  const ac = status.alert_config;
+
+  document.getElementById('sysCoreVer').textContent = status.core.version || us.core_version || '—';
+  document.getElementById('coreAutoChk').checked = !!uc.core_auto_update;
+  document.getElementById('coreIntervalNum').value = uc.core_interval_hours || 24;
+  document.getElementById('coreMetaLine').textContent = us.core_error || fmtDateTime(us.core_updated_at || us.core_checked_at);
+
+  document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3`;
+  document.getElementById('rulesAutoChk').checked = !!uc.rules_auto_update;
+  document.getElementById('rulesIntervalNum').value = uc.rules_interval_hours || 24;
+  document.getElementById('rulesMetaLine').textContent = us.rules_error || fmtDateTime(us.rules_updated_at || us.rules_checked_at);
+
+  document.getElementById('hInterval').value = hc.interval_sec;
+  document.getElementById('hTimeout').value = hc.timeout_ms;
+  document.getElementById('hFailThr').value = hc.fail_threshold;
+  document.getElementById('hRecThr').value = hc.recover_threshold;
+  document.getElementById('hProbeUrl').value = hc.probe_url;
+  document.getElementById('hAutoRecover').checked = !!hc.auto_recover;
+
+  document.getElementById('aDesktopChk').checked = !!ac.desktop_notify;
+  document.getElementById('aCriticalChk').checked = !!ac.critical_popup;
+  document.getElementById('aWebhook').value = ac.webhook_url || '';
+  document.getElementById('uMirror').value = uc.github_mirror || '';
+  document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.build_mode}`;
+}
+
+function renderEvents() {
+  const el = document.getElementById('eventsList');
+  const evs = status.recent_events || [];
+  if (!evs.length) {
+    el.innerHTML = `<div class="muted small">—</div>`;
+    return;
+  }
+  el.innerHTML = evs.slice(0, 30).map(ev => {
+    const dc = ev.severity === 'critical' ? 'down' : (ev.severity === 'warning' ? 'warn' : 'ok');
+    return `<div class="event-row">
+      <span class="dot ${dc}"></span>
+      <span class="mono muted">${esc(fmtTime(ev.timestamp))}</span>
+      <span>${esc(ev.message || ev.title)}</span>
+    </div>`;
+  }).join('');
+}
+
+async function refresh() {
+  status = await api('GET', '/api/status');
+  renderAll();
+}
+
+function openModal(title, html) {
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalBody').innerHTML = html;
+  document.getElementById('modalBackdrop').classList.remove('hidden');
+}
+function closeModal() {
+  document.getElementById('modalBackdrop').classList.add('hidden');
+}
+
+async function copyText(str) {
+  try {
+    await navigator.clipboard.writeText(str);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = str;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+  toast(t('msg.copied'));
+}
+
+function showEndpointModal(ep) {
+  const isEdit = !!ep;
+  const data = ep || {
+    name: '',
+    protocol: 'mixed',
+    listen: '127.0.0.1',
+    port: 23334,
+    auth: { enabled: false, username: '', password: '' },
+    node_ids: [],
+    enabled: true
+  };
+  const nodes = status.nodes || [];
+  const nodeBoxes = nodes.map(nr => `
+    <label class="toggle">
+      <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${(data.node_ids || []).includes(nr.node.id) ? 'checked' : ''} />
+      <span>${esc(nr.node.name)}</span>
+      <span class="mono small muted">${esc(nr.node.server)}:${nr.node.port}</span>
+    </label>`).join('');
+
+  openModal(isEdit ? t('modal.editPort') : t('modal.addPort'), `
+    <form id="epForm" class="stack-sm">
+      <div class="form-grid">
+        <label><span>${esc(t('form.name'))}</span><input type="text" name="name" value="${esc(data.name)}" required /></label>
+        <label><span>${esc(t('form.protocol'))}</span>
+          <select name="protocol">
+            <option value="mixed" ${data.protocol === 'mixed' ? 'selected' : ''}>mixed (HTTP+SOCKS5)</option>
+            <option value="http" ${data.protocol === 'http' ? 'selected' : ''}>http</option>
+            <option value="socks5" ${data.protocol === 'socks5' ? 'selected' : ''}>socks5</option>
+          </select>
+        </label>
+        <label><span>${esc(t('form.listen'))}</span>
+          <input type="text" name="listen" class="mono" value="${esc(data.listen)}" list="listenPresets" required />
+          <datalist id="listenPresets"><option value="127.0.0.1"><option value="0.0.0.0"><option value="::"></datalist>
+        </label>
+        <label><span>${esc(t('form.port'))}</span><input type="number" name="port" min="1" max="65535" value="${data.port}" required /></label>
+      </div>
+      <label class="toggle"><input type="checkbox" name="enabled" ${data.enabled ? 'checked' : ''} /><span>${esc(t('form.enabled'))}</span></label>
+      <label class="toggle"><input type="checkbox" name="auth_enabled" id="epAuthChk" ${data.auth?.enabled ? 'checked' : ''} /><span>${esc(t('form.authEnable'))}</span></label>
+      <div class="form-grid ${data.auth?.enabled ? '' : 'hidden'}" id="epAuthFields">
+        <label><span>${esc(t('form.username'))}</span><input type="text" name="auth_user" value="${esc(data.auth?.username || '')}" /></label>
+        <label><span>${esc(isEdit ? t('form.passwordKeep') : t('form.password'))}</span><input type="password" name="auth_pass" value="" /></label>
+      </div>
+      ${nodes.length ? `<div class="field"><span>${esc(t('form.bindNodes'))}</span><div class="bind-list">${nodeBoxes}</div></div>` : ''}
+      <div class="modal-foot">
+        <button type="button" class="btn" onclick="closeModal()">${esc(t('action.cancel'))}</button>
+        <button type="submit" class="btn primary">${esc(t('action.save'))}</button>
+      </div>
+    </form>`);
+
+  document.getElementById('epAuthChk').addEventListener('change', e => {
+    document.getElementById('epAuthFields').classList.toggle('hidden', !e.target.checked);
+  });
+
+  document.getElementById('epForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    // Preserve existing order for previously bound nodes, append newly ticked ones.
+    const checked = new Set(fd.getAll('node_ids'));
+    const ordered = (data.node_ids || []).filter(id => checked.has(id));
+    checked.forEach(id => { if (!ordered.includes(id)) ordered.push(id); });
+
+    const payload = {
+      name: fd.get('name').trim(),
+      protocol: fd.get('protocol'),
+      listen: fd.get('listen').trim(),
+      port: Number(fd.get('port')),
+      enabled: fd.get('enabled') === 'on',
+      auth: {
+        enabled: fd.get('auth_enabled') === 'on',
+        username: (fd.get('auth_user') || '').trim(),
+        password: fd.get('auth_pass') || ''
+      },
+      node_ids: ordered
+    };
+    try {
+      if (isEdit) {
+        await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, payload);
+      } else {
+        await api('POST', '/api/endpoints', payload);
+      }
+      closeModal();
+      toast(t('msg.saved'));
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+}
+
+function showNodeModal(node) {
+  const isEdit = !!node;
+  const data = node || {
+    name: '',
+    server: '',
+    port: 443,
+    password: '',
+    sni: '',
+    insecure: false,
+    alpn: [],
+    fingerprint: '',
+    enabled: true
+  };
+  const eps = status.endpoints || [];
+
+  openModal(isEdit ? t('modal.editNode') : t('modal.addNode'), `
+    <form id="nodeForm" class="stack-sm">
+      <div class="form-grid">
+        <label><span>${esc(t('form.name'))}</span><input type="text" name="name" value="${esc(data.name)}" /></label>
+        <label><span>${esc(t('form.server'))}</span><input type="text" name="server" class="mono" value="${esc(data.server)}" required /></label>
+        <label><span>${esc(t('form.port'))}</span><input type="number" name="port" min="1" max="65535" value="${data.port}" required /></label>
+        <label><span>${esc(isEdit ? t('form.passwordKeep') : t('form.password'))}</span><input type="password" name="password" ${isEdit ? '' : 'required'} /></label>
+        <label><span>${esc(t('form.sni'))}</span><input type="text" name="sni" class="mono" value="${esc(data.sni || '')}" /></label>
+        <label><span>${esc(t('form.fp'))}</span><input type="text" name="fingerprint" class="mono" value="${esc(data.fingerprint || '')}" placeholder="chrome" /></label>
+      </div>
+      <label class="field"><span>${esc(t('form.alpn'))}</span><input type="text" name="alpn" class="mono" value="${esc((data.alpn || []).join(','))}" placeholder="h2,http/1.1" /></label>
+      <label class="toggle"><input type="checkbox" name="insecure" ${data.insecure ? 'checked' : ''} /><span>${esc(t('form.insecure'))}</span></label>
+      ${!isEdit && eps.length ? `
+        <label class="field"><span>${esc(t('form.bindTarget'))}</span>
+          <select name="bind_endpoint_id">
+            ${eps.map(e => `<option value="${esc(e.endpoint.id)}">${esc(e.endpoint.name)} (:${e.endpoint.port})</option>`).join('')}
+            <option value="">${esc(t('form.none'))}</option>
+          </select>
+        </label>` : ''}
+      <div class="modal-foot">
+        <button type="button" class="btn" onclick="closeModal()">${esc(t('action.cancel'))}</button>
+        <button type="submit" class="btn primary">${esc(t('action.save'))}</button>
+      </div>
+    </form>`);
+
+  document.getElementById('nodeForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const alpn = (fd.get('alpn') || '').split(',').map(s => s.trim()).filter(Boolean);
+    const payload = {
+      name: (fd.get('name') || '').trim(),
+      server: fd.get('server').trim(),
+      port: Number(fd.get('port')),
+      password: fd.get('password') || '',
+      sni: (fd.get('sni') || '').trim(),
+      insecure: fd.get('insecure') === 'on',
+      alpn,
+      fingerprint: (fd.get('fingerprint') || '').trim(),
+      enabled: true
+    };
+    if (!isEdit) payload.bind_endpoint_id = fd.get('bind_endpoint_id') || '';
+    try {
+      if (isEdit) {
+        await api('PUT', `/api/nodes/${encodeURIComponent(node.id)}`, payload);
+      } else {
+        await api('POST', '/api/nodes', payload);
+      }
+      closeModal();
+      toast(t('msg.saved'));
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+}
+
+function showImportModal() {
+  const eps = status.endpoints || [];
+  openModal(t('modal.importNode'), `
+    <form id="importForm" class="stack-sm">
+      <label class="field">
+        <span>${esc(t('form.importInput'))}</span>
+        <textarea name="input" class="code-area" style="min-height:150px;" required placeholder="anytls://password@host:443/?sni=host#HK-01"></textarea>
+      </label>
+      ${eps.length ? `
+        <label class="field"><span>${esc(t('form.bindTarget'))}</span>
+          <select name="bind_endpoint_id">
+            ${eps.map(e => `<option value="${esc(e.endpoint.id)}">${esc(e.endpoint.name)} (:${e.endpoint.port})</option>`).join('')}
+            <option value="">${esc(t('form.none'))}</option>
+          </select>
+        </label>` : ''}
+      <div class="modal-foot">
+        <button type="button" class="btn" onclick="closeModal()">${esc(t('action.cancel'))}</button>
+        <button type="submit" class="btn primary">${esc(t('form.importBtn'))}</button>
+      </div>
+    </form>`);
+
+  document.getElementById('importForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await api('POST', '/api/nodes/import', {
+        input: fd.get('input'),
+        bind_endpoint_id: fd.get('bind_endpoint_id') || ''
+      });
+      closeModal();
+      toast(`+${res.count}`);
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+}
+
+// Event delegation
+document.getElementById('navTabs').addEventListener('click', e => {
+  const btn = e.target.closest('.tab');
+  if (!btn) return;
+  activeTab = btn.dataset.tab;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + activeTab));
+});
+
+document.getElementById('langBtn').addEventListener('click', async () => {
+  const next = lang === 'zh' ? 'en' : 'zh';
+  await api('PUT', '/api/language', { language: next });
+  await refresh();
+});
+
+document.getElementById('routeQuickBtn').addEventListener('click', async () => {
+  if (!status) return;
+  const order = ['bypass_cn', 'whitelist', 'blacklist'];
+  const next = order[(order.indexOf(status.routing.mode) + 1) % order.length];
+  await api('PUT', '/api/routing', { ...status.routing, mode: next });
+  routingDirty = false;
+  await refresh();
+});
+
+document.getElementById('coreToggleBtn').addEventListener('click', async () => {
+  if (!status) return;
+  try {
+    await api('POST', status.core.running ? '/api/core/stop' : '/api/core/start');
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('modalCloseBtn').addEventListener('click', closeModal);
+document.getElementById('modalBackdrop').addEventListener('click', e => {
+  if (e.target.id === 'modalBackdrop') closeModal();
+});
+
+document.getElementById('addPortBtn').addEventListener('click', () => showEndpointModal(null));
+document.getElementById('addNodeBtn').addEventListener('click', () => showNodeModal(null));
+document.getElementById('importNodeBtn').addEventListener('click', () => showImportModal());
+
+async function probeAllAction() {
+  try {
+    await api('POST', '/api/nodes/probe', {});
+    toast(t('msg.probed'));
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+document.getElementById('portsProbeBtn').addEventListener('click', probeAllAction);
+document.getElementById('nodesProbeBtn').addEventListener('click', probeAllAction);
+document.getElementById('criticalProbeBtn').addEventListener('click', probeAllAction);
+
+document.getElementById('portsList').addEventListener('click', async e => {
+  const copyBtn = e.target.closest('[data-copy]');
+  if (copyBtn) { copyText(copyBtn.dataset.copy); return; }
+
+  const editBtn = e.target.closest('[data-edit-ep]');
+  if (editBtn) {
+    const item = status.endpoints.find(x => x.endpoint.id === editBtn.dataset.editEp);
+    if (item) showEndpointModal(item.endpoint);
+    return;
+  }
+
+  const delBtn = e.target.closest('[data-del-ep]');
+  if (delBtn) {
+    await api('DELETE', `/api/endpoints/${encodeURIComponent(delBtn.dataset.delEp)}`);
+    await refresh();
+    return;
+  }
+
+  const moveBtn = e.target.closest('[data-move-ep]');
+  if (moveBtn) {
+    e.stopPropagation();
+    const item = status.endpoints.find(x => x.endpoint.id === moveBtn.dataset.moveEp);
+    if (!item) return;
+    const ep = { ...item.endpoint, node_ids: [...(item.endpoint.node_ids || [])] };
+    const idx = Number(moveBtn.dataset.moveIdx);
+    const target = idx + Number(moveBtn.dataset.moveDir);
+    if (target < 0 || target >= ep.node_ids.length) return;
+    [ep.node_ids[idx], ep.node_ids[target]] = [ep.node_ids[target], ep.node_ids[idx]];
+    await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+    await refresh();
+    return;
+  }
+
+  const unbindBtn = e.target.closest('[data-unbind-ep]');
+  if (unbindBtn) {
+    e.stopPropagation();
+    const item = status.endpoints.find(x => x.endpoint.id === unbindBtn.dataset.unbindEp);
+    if (!item) return;
+    const ep = { ...item.endpoint, node_ids: (item.endpoint.node_ids || []).filter(id => id !== unbindBtn.dataset.unbindNode) };
+    await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+    await refresh();
+    return;
+  }
+
+  const chip = e.target.closest('[data-select-ep]');
+  if (chip) {
+    try {
+      await api('POST', `/api/endpoints/${encodeURIComponent(chip.dataset.selectEp)}/select`, { node_id: chip.dataset.selectNode });
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+});
+
+document.getElementById('portsList').addEventListener('change', async e => {
+  const sel = e.target.closest('[data-bind-select]');
+  if (!sel || !sel.value) return;
+  const item = status.endpoints.find(x => x.endpoint.id === sel.dataset.bindSelect);
+  if (!item) return;
+  const ep = { ...item.endpoint, node_ids: [...(item.endpoint.node_ids || []), sel.value] };
+  await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+  await refresh();
+});
+
+document.getElementById('nodesTbody').addEventListener('click', async e => {
+  const probeBtn = e.target.closest('[data-probe-node]');
+  if (probeBtn) {
+    await api('POST', '/api/nodes/probe', { node_id: probeBtn.dataset.probeNode });
+    toast(t('msg.probed'));
+    await refresh();
+    return;
+  }
+  const uriBtn = e.target.closest('[data-uri-node]');
+  if (uriBtn) {
+    const res = await api('GET', `/api/nodes/${encodeURIComponent(uriBtn.dataset.uriNode)}/uri`);
+    copyText(res.uri);
+    return;
+  }
+  const editBtn = e.target.closest('[data-edit-node]');
+  if (editBtn) {
+    const nr = status.nodes.find(x => x.node.id === editBtn.dataset.editNode);
+    if (nr) showNodeModal(nr.node);
+    return;
+  }
+  const delBtn = e.target.closest('[data-del-node]');
+  if (delBtn) {
+    await api('DELETE', `/api/nodes/${encodeURIComponent(delBtn.dataset.delNode)}`);
+    await refresh();
+  }
+});
+
+// Routing handlers
+document.getElementById('routeModeSeg').addEventListener('click', async e => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  document.querySelectorAll('#routeModeSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+  document.getElementById('blacklistActionWrap').classList.toggle('hidden', btn.dataset.mode !== 'blacklist');
+  await saveRouting();
+});
+['whitelistArea', 'blacklistArea', 'blockArea'].forEach(id => {
+  document.getElementById(id).addEventListener('input', () => { routingDirty = true; });
+});
+document.getElementById('bypassPrivateChk').addEventListener('change', saveRouting);
+document.getElementById('blacklistActionSel').addEventListener('change', saveRouting);
+document.getElementById('saveRoutingBtn').addEventListener('click', saveRouting);
+
+async function saveRouting() {
+  const modeBtn = document.querySelector('#routeModeSeg .seg-btn.active');
+  const splitLines = id => document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
+  try {
+    await api('PUT', '/api/routing', {
+      mode: modeBtn ? modeBtn.dataset.mode : 'bypass_cn',
+      bypass_private: document.getElementById('bypassPrivateChk').checked,
+      blacklist_action: document.getElementById('blacklistActionSel').value,
+      whitelist: splitLines('whitelistArea'),
+      blacklist: splitLines('blacklistArea'),
+      block: splitLines('blockArea')
+    });
+    routingDirty = false;
+    toast(t('msg.saved'));
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+// System / Update handlers (independent core & rules auto-update)
+async function saveUpdatesConfig() {
+  const next = {
+    ...status.update_config,
+    core_auto_update: document.getElementById('coreAutoChk').checked,
+    core_interval_hours: Number(document.getElementById('coreIntervalNum').value) || 24,
+    rules_auto_update: document.getElementById('rulesAutoChk').checked,
+    rules_interval_hours: Number(document.getElementById('rulesIntervalNum').value) || 24,
+    github_mirror: document.getElementById('uMirror').value.trim()
+  };
+  await api('PUT', '/api/updates', next);
+  sysDirty = false;
+  toast(t('msg.saved'));
+  await refresh();
+}
+['coreAutoChk', 'coreIntervalNum', 'rulesAutoChk', 'rulesIntervalNum'].forEach(id => {
+  document.getElementById(id).addEventListener('change', () => saveUpdatesConfig().catch(err => toast(err.message)));
+});
+
+['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror'].forEach(id => {
+  document.getElementById(id).addEventListener('input', () => { sysDirty = true; });
+});
+
+document.getElementById('updateCoreBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  btn.textContent = t('sys.updating');
+  try {
+    const res = await api('POST', '/api/updates/core');
+    toast(res.updated ? `sing-box ${res.version}` : `${res.version} (latest)`);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t('sys.updateNow');
+  }
+});
+
+document.getElementById('updateRulesBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  btn.textContent = t('sys.updating');
+  try {
+    const res = await api('POST', '/api/updates/rules');
+    toast(res.updated ? `Rules updated (${res.changed.length})` : 'Rules up to date');
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t('sys.updateNow');
+  }
+});
+
+document.getElementById('restartCoreBtn').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/core/restart');
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('saveHealthBtn').addEventListener('click', async () => {
+  try {
+    await api('PUT', '/api/health-config', {
+      interval_sec: Number(document.getElementById('hInterval').value),
+      timeout_ms: Number(document.getElementById('hTimeout').value),
+      fail_threshold: Number(document.getElementById('hFailThr').value),
+      recover_threshold: Number(document.getElementById('hRecThr').value),
+      probe_url: document.getElementById('hProbeUrl').value.trim(),
+      auto_recover: document.getElementById('hAutoRecover').checked
+    });
+    sysDirty = false;
+    toast(t('msg.saved'));
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('saveAlertsBtn').addEventListener('click', async () => {
+  try {
+    await api('PUT', '/api/alerts', {
+      desktop_notify: document.getElementById('aDesktopChk').checked,
+      critical_popup: document.getElementById('aCriticalChk').checked,
+      webhook_url: document.getElementById('aWebhook').value.trim()
+    });
+    await saveUpdatesConfig();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('testNotifyBtn').addEventListener('click', async () => {
+  await api('POST', '/api/alerts/test', { critical: false });
+  toast(t('sys.testNotify'));
+});
+document.getElementById('testCriticalBtn').addEventListener('click', async () => {
+  await api('POST', '/api/alerts/test', { critical: true });
+  toast(t('sys.testCritical'));
+});
+
+function connectSSE() {
+  const q = API_TOKEN ? `stream=1&token=${encodeURIComponent(API_TOKEN)}` : 'stream=1';
+  const es = new EventSource(`/api/events?${q}`);
+  es.addEventListener('status', ev => {
+    try {
+      status = JSON.parse(ev.data);
+      renderAll();
+    } catch {}
+  });
+  es.addEventListener('alert', ev => {
+    try {
+      const alert = JSON.parse(ev.data);
+      if (alert.message) toast(alert.message);
+    } catch {}
+  });
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectSSE, 3000);
+  };
+}
+
+refresh().then(connectSSE);

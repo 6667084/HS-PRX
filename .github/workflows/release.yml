@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            cgo_arch: arm64
+          - arch: amd64
+            cgo_arch: x86_64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Determine version
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build macOS .app (${{ matrix.arch }})
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_CFLAGS: -arch ${{ matrix.cgo_arch }}
+          CGO_LDFLAGS: -arch ${{ matrix.cgo_arch }}
+        run: ./scripts/build-macos-app.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/hs-prx-*.tar.gz
+
+  build-linux-amd64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Install desktop headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+      - name: Determine version
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build Linux amd64 (headless + desktop) & arm64 (headless)
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          MODE=both GOARCH=amd64 ./scripts/build-linux.sh
+          MODE=headless GOARCH=arm64 ./scripts/build-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64
+          path: dist/hs-prx-*.tar.gz
+
+  build-linux-arm64-desktop:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Install desktop headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+      - name: Determine version
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build Linux arm64 desktop
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: MODE=desktop GOARCH=arm64 ./scripts/build-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-desktop
+          path: dist/hs-prx-*.tar.gz
+
+  publish:
+    needs: [build-macos, build-linux-amd64, build-linux-arm64-desktop]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd release-assets
+          sha256sum hs-prx-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          gh release create "$TAG" release-assets/* \
+            --title "HS-PRX ${TAG}" \
+            --generate-notes \
+            --latest || gh release upload "$TAG" release-assets/* --clobber

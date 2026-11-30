@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HS-PRX</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%2316a34a'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="coreDot"></span>
+        <span class="brand-name">HS-PRX</span>
+        <span class="mono muted" id="coreVer">—</span>
+      </div>
+      <nav class="tabs" id="navTabs">
+        <button class="tab active" data-tab="ports" data-i18n="tab.ports">端口</button>
+        <button class="tab" data-tab="nodes" data-i18n="tab.nodes">节点</button>
+        <button class="tab" data-tab="routing" data-i18n="tab.routing">路由</button>
+        <button class="tab" data-tab="system" data-i18n="tab.system">系统</button>
+      </nav>
+      <div class="top-actions">
+        <button class="pill mono" id="routeQuickBtn">—</button>
+        <button class="pill" id="coreToggleBtn">—</button>
+        <button class="pill mono" id="langBtn">EN</button>
+      </div>
+    </header>
+
+    <div class="critical-bar hidden" id="criticalBar">
+      <div class="critical-left">
+        <span class="dot down"></span>
+        <span id="criticalText"></span>
+      </div>
+      <button class="btn danger-outline" id="criticalProbeBtn" data-i18n="action.probe">立即检测</button>
+    </div>
+
+    <main class="content">
+      <!-- Ports Tab -->
+      <section class="view active" id="view-ports">
+        <div class="view-head">
+          <div class="view-title" data-i18n="ports.title">代理端口</div>
+          <div class="row-actions">
+            <button class="btn" id="portsProbeBtn" data-i18n="action.probeAll">全部检测</button>
+            <button class="btn primary" id="addPortBtn" data-i18n="ports.add">+ 端口</button>
+          </div>
+        </div>
+        <div id="portsList" class="stack"></div>
+      </section>
+
+      <!-- Nodes Tab -->
+      <section class="view" id="view-nodes">
+        <div class="view-head">
+          <div class="view-title" data-i18n="nodes.title">AnyTLS 节点</div>
+          <div class="row-actions">
+            <button class="btn" id="nodesProbeBtn" data-i18n="action.probeAll">全部检测</button>
+            <button class="btn" id="importNodeBtn" data-i18n="nodes.import">导入链接 / 订阅</button>
+            <button class="btn primary" id="addNodeBtn" data-i18n="nodes.add">+ 节点</button>
+          </div>
+        </div>
+        <div class="card table-card">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th data-i18n="nodes.colName">节点</th>
+                <th data-i18n="nodes.colAddr">地址</th>
+                <th data-i18n="nodes.colTLS">TLS</th>
+                <th data-i18n="nodes.colLatency">延迟</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="nodesTbody"></tbody>
+          </table>
+          <div class="empty hidden" id="nodesEmpty" data-i18n="nodes.empty">暂无节点</div>
+        </div>
+      </section>
+
+      <!-- Routing Tab -->
+      <section class="view" id="view-routing">
+        <div class="view-head">
+          <div class="view-title" data-i18n="routing.title">路由规则</div>
+          <div class="row-actions">
+            <button class="btn primary" id="saveRoutingBtn" data-i18n="action.save">保存</button>
+          </div>
+        </div>
+        <div class="card routing-bar">
+          <div class="seg" id="routeModeSeg">
+            <button type="button" class="seg-btn" data-mode="bypass_cn" data-i18n="routing.bypass_cn">绕过中国大陆</button>
+            <button type="button" class="seg-btn" data-mode="whitelist" data-i18n="routing.whitelist">白名单</button>
+            <button type="button" class="seg-btn" data-mode="blacklist" data-i18n="routing.blacklist">黑名单</button>
+          </div>
+          <div class="inline-opts">
+            <label class="toggle">
+              <input type="checkbox" id="bypassPrivateChk" />
+              <span data-i18n="routing.bypassPrivate">局域网直连</span>
+            </label>
+            <label class="inline-select" id="blacklistActionWrap">
+              <span data-i18n="routing.blAction">黑名单动作</span>
+              <select id="blacklistActionSel">
+                <option value="proxy" data-i18n="routing.proxy">代理</option>
+                <option value="block" data-i18n="routing.block">拦截</option>
+              </select>
+            </label>
+            <span class="mono muted" id="ruleSetsSummary"></span>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <div class="card-head" data-i18n="routing.whiteListTitle">白名单 · 直连</div>
+            <textarea id="whitelistArea" class="code-area" spellcheck="false" placeholder="domain:example.cn&#10;full:api.local&#10;192.168.0.0/16"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-head" data-i18n="routing.blackListTitle">黑名单 · 代理 / 拦截</div>
+            <textarea id="blacklistArea" class="code-area" spellcheck="false" placeholder="domain:openai.com&#10;keyword:github&#10;1.1.1.1"></textarea>
+          </div>
+          <div class="card">
+            <div class="card-head" data-i18n="routing.blockListTitle">拦截 · 拒绝</div>
+            <textarea id="blockArea" class="code-area" spellcheck="false" placeholder="domain:ads.example.com"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- System Tab -->
+      <section class="view" id="view-system">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="sys.core">sing-box 内核</span>
+              <span class="mono muted" id="sysCoreVer">—</span>
+            </div>
+            <div class="kv-row">
+              <label class="toggle">
+                <input type="checkbox" id="coreAutoChk" />
+                <span data-i18n="sys.autoUpdate">自动更新</span>
+              </label>
+              <div class="input-inline">
+                <input type="number" id="coreIntervalNum" min="1" max="720" class="num-sm" />
+                <span class="muted">h</span>
+              </div>
+            </div>
+            <div class="kv-row muted mono small" id="coreMetaLine">—</div>
+            <div class="row-actions top-gap">
+              <button class="btn primary" id="updateCoreBtn" data-i18n="sys.updateNow">立即更新</button>
+              <button class="btn" id="restartCoreBtn" data-i18n="sys.restart">重启内核</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="sys.rules">路由规则集</span>
+              <span class="mono muted" id="sysRulesCount">—</span>
+            </div>
+            <div class="kv-row">
+              <label class="toggle">
+                <input type="checkbox" id="rulesAutoChk" />
+                <span data-i18n="sys.autoUpdate">自动更新</span>
+              </label>
+              <div class="input-inline">
+                <input type="number" id="rulesIntervalNum" min="1" max="720" class="num-sm" />
+                <span class="muted">h</span>
+              </div>
+            </div>
+            <div class="kv-row muted mono small" id="rulesMetaLine">—</div>
+            <div class="row-actions top-gap">
+              <button class="btn primary" id="updateRulesBtn" data-i18n="sys.updateNow">立即更新</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2 top-gap">
+          <div class="card">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="sys.health">故障转移与健康检测</span>
+              <button class="btn" id="saveHealthBtn" data-i18n="action.save">保存</button>
+            </div>
+            <div class="form-grid">
+              <label><span data-i18n="sys.interval">间隔 (s)</span><input type="number" id="hInterval" min="1" max="3600" /></label>
+              <label><span data-i18n="sys.timeout">超时 (ms)</span><input type="number" id="hTimeout" min="200" max="60000" /></label>
+              <label><span data-i18n="sys.failThr">故障阈值</span><input type="number" id="hFailThr" min="1" max="20" /></label>
+              <label><span data-i18n="sys.recThr">恢复阈值</span><input type="number" id="hRecThr" min="1" max="20" /></label>
+            </div>
+            <label class="field top-gap-sm">
+              <span data-i18n="sys.probeUrl">探测 URL</span>
+              <input type="text" id="hProbeUrl" class="mono" />
+            </label>
+            <label class="toggle top-gap-sm">
+              <input type="checkbox" id="hAutoRecover" />
+              <span data-i18n="sys.autoRecover">高优先级节点恢复时自动切回</span>
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="sys.alerts">异常提醒与镜像</span>
+              <button class="btn" id="saveAlertsBtn" data-i18n="action.save">保存</button>
+            </div>
+            <div class="stack-sm">
+              <label class="toggle">
+                <input type="checkbox" id="aDesktopChk" />
+                <span data-i18n="sys.desktopNotify">切换 / 恢复系统通知</span>
+              </label>
+              <label class="toggle">
+                <input type="checkbox" id="aCriticalChk" />
+                <span data-i18n="sys.criticalPopup">全部节点故障强提醒弹窗</span>
+              </label>
+              <label class="field">
+                <span>Webhook URL</span>
+                <input type="text" id="aWebhook" class="mono" placeholder="https://..." />
+              </label>
+              <label class="field">
+                <span data-i18n="sys.mirror">GitHub 镜像前缀</span>
+                <input type="text" id="uMirror" class="mono" placeholder="https://gh-proxy.com/" />
+              </label>
+              <div class="row-actions">
+                <button class="btn" id="testNotifyBtn" data-i18n="sys.testNotify">测试通知</button>
+                <button class="btn danger-outline" id="testCriticalBtn" data-i18n="sys.testCritical">测试强弹窗</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card top-gap">
+          <div class="card-head-row">
+            <span class="card-head" data-i18n="sys.events">事件</span>
+            <span class="mono muted small" id="sysPlatform">—</span>
+          </div>
+          <div id="eventsList" class="events"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal -->
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal" id="modalBox">
+      <div class="modal-head">
+        <span id="modalTitle"></span>
+        <button class="icon-btn" id="modalCloseBtn">×</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -165,6 +165,7 @@ jobs:
             *) echo "invalid release tag: $TAG" >&2; exit 1 ;;
           esac
           gh release create "$TAG" release-assets/* \
+            -R "$GITHUB_REPOSITORY" \
             --title "HS-PRX ${TAG}" \
             --generate-notes \
-            --latest || gh release upload "$TAG" release-assets/* --clobber
+            --latest || gh release upload "$TAG" release-assets/* -R "$GITHUB_REPOSITORY" --clobber

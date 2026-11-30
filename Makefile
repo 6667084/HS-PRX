@@ -1,4 +1,4 @@
-VERSION ?= 0.1.1
+VERSION ?= 1.0.0
 LDFLAGS := -s -w -X github.com/6667084/HS-PRX/internal/app.Version=$(VERSION)
 
 .PHONY: all build build-desktop build-headless build-linux-desktop build-linux-headless app-macos test vet clean

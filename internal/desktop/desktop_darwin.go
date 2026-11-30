@@ -7,7 +7,7 @@ package desktop
 #cgo darwin LDFLAGS: -framework Cocoa -framework WebKit
 #include <stdlib.h>
 
-void hs_prx_darwin_run(const char *url, const char *title);
+void hs_prx_darwin_run(const char *url, const char *title, int minimized);
 void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *lang);
 void hs_prx_darwin_show_critical(const char *title, const char *message);
 void hs_prx_darwin_quit(void);
@@ -59,12 +59,16 @@ func Run(opts Options) error {
 	if title == "" {
 		title = "HS-PRX"
 	}
+	minimized := C.int(0)
+	if opts.Minimized {
+		minimized = 1
+	}
 	cURL := C.CString(opts.URL)
 	cTitle := C.CString(title)
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cTitle))
 
-	C.hs_prx_darwin_run(cURL, cTitle)
+	C.hs_prx_darwin_run(cURL, cTitle, minimized)
 	return nil
 }
 
@@ -114,7 +118,7 @@ func hsPrxDarwinProbeNow() {
 		return
 	}
 	go func() {
-		eng.Monitor().ProbeAll(context.Background())
+		eng.ProbeAll()
 	}()
 }
 

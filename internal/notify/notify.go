@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
@@ -53,7 +54,9 @@ type Dispatcher struct {
 	criticalDialog CriticalDialogFunc
 	logSink        io.Writer
 	httpClient     *http.Client
-	suppressOS     bool // Used in automated tests to avoid real OS popups.
+	suppressOS     bool
+	dialogActive   atomic.Bool
+	webhookSem     chan struct{}
 }
 
 func NewDispatcher() *Dispatcher {
@@ -61,6 +64,7 @@ func NewDispatcher() *Dispatcher {
 		maxHistory: 200,
 		subs:       map[chan Event]struct{}{},
 		httpClient: &http.Client{Timeout: 8 * time.Second},
+		webhookSem: make(chan struct{}, 4),
 	}
 }
 
@@ -107,7 +111,6 @@ func (d *Dispatcher) Events(limit int) []Event {
 	if limit <= 0 || limit > n {
 		limit = n
 	}
-	// Return newest first.
 	out := make([]Event, 0, limit)
 	for i := n - 1; i >= n-limit; i-- {
 		out = append(out, d.history[i])
@@ -169,6 +172,13 @@ func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 }
 
 func (d *Dispatcher) showCriticalPopup(title, message string, hook CriticalDialogFunc) {
+	// Coalesce simultaneous critical modal popups so multi-endpoint outages never stack dialogs.
+	if !d.dialogActive.CompareAndSwap(false, true) {
+		showDesktopNotification(title, message, true)
+		return
+	}
+	defer d.dialogActive.Store(false)
+
 	if hook != nil {
 		hook(title, message)
 		return
@@ -177,7 +187,6 @@ func (d *Dispatcher) showCriticalPopup(title, message string, hook CriticalDialo
 	case "darwin":
 		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
-		// Pass title and message strictly via argv to avoid AppleScript injection.
 		script := `on run argv
 display alert (item 1 of argv) message (item 2 of argv) as critical buttons {"OK"} default button "OK" giving up after 30
 end run`
@@ -220,7 +229,8 @@ end run`
 		if urgent {
 			urgency = "critical"
 		}
-		_ = exec.CommandContext(ctx, "notify-send", "-u", urgency, "-a", "HS-PRX", title, message).Run()
+		// Pass "--" option terminator so dynamic title/message starting with '-' are never parsed as flags.
+		_ = exec.CommandContext(ctx, "notify-send", "-u", urgency, "-a", "HS-PRX", "--", title, message).Run()
 	}
 }
 
@@ -229,6 +239,13 @@ func hasLinuxDesktop() bool {
 }
 
 func (d *Dispatcher) postWebhook(webhookURL string, ev Event) {
+	select {
+	case d.webhookSem <- struct{}{}:
+		defer func() { <-d.webhookSem }()
+	default:
+		return
+	}
+
 	payload, err := json.Marshal(ev)
 	if err != nil {
 		return
@@ -245,6 +262,6 @@ func (d *Dispatcher) postWebhook(webhookURL string, ev Event) {
 	if err != nil {
 		return
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 }

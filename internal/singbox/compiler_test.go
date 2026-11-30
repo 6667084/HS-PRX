@@ -99,19 +99,51 @@ func TestCompileModesAndUnmatchedDefaultProxy(t *testing.T) {
 			t.Fatalf("expected ep-socks inbound with type=socks")
 		}
 
-		// Verify unmatched catch-all for ep-default routes to pool-ep-default in ALL 3 modes.
+		// Verify split leak-free DNS is configured with remote DoH detoured through proxy pool.
+		if !meta.RemoteDNSEnabled {
+			t.Fatalf("mode %s expected RemoteDNSEnabled=true", mode)
+		}
+		dnsObj := doc["dns"].(map[string]any)
+		if dnsObj["final"] != TagDNSRemote {
+			t.Fatalf("mode %s expected dns.final=%s, got %v", mode, TagDNSRemote, dnsObj["final"])
+		}
+		dnsServers := dnsObj["servers"].([]any)
+		foundRemoteDetour := false
+		for _, item := range dnsServers {
+			s := item.(map[string]any)
+			if s["tag"] == TagDNSRemote && s["type"] == "https" && s["detour"] == "pool-ep-default" {
+				foundRemoteDetour = true
+			}
+		}
+		if !foundRemoteDetour {
+			t.Fatalf("mode %s missing remote DoH server detoured via pool-ep-default", mode)
+		}
+
+		// Verify unmatched catch-all for ep-default routes to pool-ep-default in ALL 3 modes,
+		// DNS hijacking is enabled, and final global route is fail-closed reject.
 		route := doc["route"].(map[string]any)
 		rules := route["rules"].([]any)
 		foundCatchAll := false
+		foundHijackDNS := false
 		for _, r := range rules {
 			rm := r.(map[string]any)
 			inbs, _ := rm["inbound"].([]any)
-			if len(inbs) == 1 && inbs[0] == "ep-ep-default" && rm["outbound"] == "pool-ep-default" && rm["domain_suffix"] == nil {
+			if len(inbs) == 1 && inbs[0] == "ep-ep-default" && rm["outbound"] == "pool-ep-default" && rm["domain_suffix"] == nil && rm["ip_cidr"] == nil {
 				foundCatchAll = true
+			}
+			if rm["action"] == "hijack-dns" {
+				foundHijackDNS = true
 			}
 		}
 		if !foundCatchAll {
 			t.Fatalf("mode %s missing unmatched default proxy catch-all for ep-default", mode)
+		}
+		if !foundHijackDNS {
+			t.Fatalf("mode %s missing hijack-dns rule", mode)
+		}
+		lastRule := rules[len(rules)-1].(map[string]any)
+		if lastRule["action"] != "reject" {
+			t.Fatalf("mode %s expected fail-closed final reject rule, got %v", mode, lastRule)
 		}
 	}
 }

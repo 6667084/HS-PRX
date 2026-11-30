@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,36 +21,43 @@ import (
 )
 
 type Status struct {
-	Running        bool      `json:"running"`
-	PID            int       `json:"pid,omitempty"`
-	BinaryPath     string    `json:"binary_path,omitempty"`
-	Version        string    `json:"version,omitempty"`
-	StartedAt      time.Time `json:"started_at,omitempty"`
-	LastError      string    `json:"last_error,omitempty"`
-	LoadedRuleSets []string  `json:"loaded_rule_sets,omitempty"`
+	Running          bool      `json:"running"`
+	PID              int       `json:"pid,omitempty"`
+	BinaryPath       string    `json:"binary_path,omitempty"`
+	Version          string    `json:"version,omitempty"`
+	StartedAt        time.Time `json:"started_at,omitempty"`
+	LastError        string    `json:"last_error,omitempty"`
+	LoadedRuleSets   []string  `json:"loaded_rule_sets,omitempty"`
+	RemoteDNSEnabled bool      `json:"remote_dns_enabled"`
+	Generation       uint64    `json:"generation"`
 }
 
 type Manager struct {
-	mu           sync.RWMutex
-	paths        config.Paths
-	cmd          *exec.Cmd
-	running      bool
-	pid          int
-	binaryPath   string
-	version      string
-	startedAt    time.Time
-	lastError    string
-	clashAddr    string
-	clashSecret  string
-	probeAddr    string
-	probeSecret  string
-	clashClient  *ClashClient
-	meta         *CompiledMeta
-	logs         []string
-	maxLogs      int
-	stopping     bool
-	logSink      io.Writer
-	onExit       func(error)
+	opMu sync.Mutex // Serializes Start / Stop / Reload completely.
+
+	mu          sync.RWMutex
+	paths       config.Paths
+	cmd         *exec.Cmd
+	waitDone    chan struct{}
+	running     bool
+	ready       bool
+	generation  uint64
+	pid         int
+	binaryPath  string
+	version     string
+	startedAt   time.Time
+	lastError   string
+	clashAddr   string
+	clashSecret string
+	probeAddr   string
+	probeSecret string
+	clashClient *ClashClient
+	meta        *CompiledMeta
+	logs        []string
+	maxLogs     int
+	stopping    bool
+	logSink     io.Writer
+	onExit      func(error)
 }
 
 func NewManager(paths config.Paths) *Manager {
@@ -69,6 +77,14 @@ func (m *Manager) SetOnUnexpectedExit(fn func(error)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onExit = fn
+}
+
+func (m *Manager) pidFilePath() string {
+	return filepath.Join(m.paths.RuntimeDir, "sing-box.pid")
+}
+
+func (m *Manager) runtimeConfigPath() string {
+	return filepath.Join(m.paths.RuntimeDir, "sing-box.json")
 }
 
 // ResolveBinary returns the sing-box executable path (explicit config override -> managed bin -> PATH).
@@ -105,17 +121,89 @@ func QueryBinaryVersion(ctx context.Context, binPath string) (string, error) {
 	return strings.TrimSpace(strings.Split(string(out), "\n")[0]), nil
 }
 
+// ValidateConfig compiles and checks cfg against sing-box without touching any running child.
+func (m *Manager) ValidateConfig(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
+	if err := m.paths.Ensure(); err != nil {
+		return err
+	}
+	binPath, err := m.ResolveBinary(cfg.Updates.CoreBinaryPath)
+	if err != nil {
+		return err
+	}
+	clashAddr, probeAddr, err := allocTwoLoopbackAddrs()
+	if err != nil {
+		return err
+	}
+	compiled, _, err := Compile(CompileOptions{
+		Config:        cfg,
+		RulesDir:      m.paths.RulesDir,
+		ClashAddr:     clashAddr,
+		ClashSecret:   "check-secret",
+		ProbeAddr:     probeAddr,
+		ProbeSecret:   "check-probe",
+		LogLevel:      "warn",
+		InitialActive: initialActive,
+	})
+	if err != nil {
+		return err
+	}
+	tmpCfg := filepath.Join(m.paths.RuntimeDir, "sing-box.check.json")
+	if err := writeFileAtomic(tmpCfg, compiled, 0o600); err != nil {
+		return err
+	}
+	defer os.Remove(tmpCfg)
+
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(checkCtx, binPath, "check", "-c", tmpCfg).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
 func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
-	m.mu.Lock()
-	if m.running {
-		m.mu.Unlock()
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.startLocked(ctx, cfg, initialActive)
+}
+
+func (m *Manager) Stop() error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.stopLocked()
+}
+
+// Reload validates the new config BEFORE stopping the currently running sing-box, so an invalid
+// candidate never takes down a working gateway.
+func (m *Manager) Reload(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if err := m.ValidateConfig(ctx, cfg, initialActive); err != nil {
+		m.setError(err)
+		return err
+	}
+	if err := m.stopLocked(); err != nil {
+		return err
+	}
+	return m.startLocked(ctx, cfg, initialActive)
+}
+
+func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
+	m.mu.RLock()
+	alreadyRunning := m.running
+	m.mu.RUnlock()
+	if alreadyRunning {
 		return nil
 	}
-	m.mu.Unlock()
 
 	if err := m.paths.Ensure(); err != nil {
 		return err
 	}
+
+	// Reap any verified orphaned sing-box child left over from a previous abrupt crash.
+	m.reapStalePID()
 
 	binPath, err := m.ResolveBinary(cfg.Updates.CoreBinaryPath)
 	if err != nil {
@@ -124,11 +212,7 @@ func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive ma
 	}
 	ver, _ := QueryBinaryVersion(ctx, binPath)
 
-	clashAddr, err := allocLoopbackAddr()
-	if err != nil {
-		return err
-	}
-	probeAddr, err := allocLoopbackAddr()
+	clashAddr, probeAddr, err := allocTwoLoopbackAddrs()
 	if err != nil {
 		return err
 	}
@@ -150,13 +234,12 @@ func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive ma
 		return err
 	}
 
-	cfgPath := filepath.Join(m.paths.RuntimeDir, "sing-box.json")
+	cfgPath := m.runtimeConfigPath()
 	if err := writeFileAtomic(cfgPath, compiled, 0o600); err != nil {
 		m.setError(err)
 		return err
 	}
 
-	// Pre-flight check with `sing-box check` before spawning.
 	checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer checkCancel()
 	checkOut, checkErr := exec.CommandContext(checkCtx, binPath, "check", "-c", cfgPath).CombinedOutput()
@@ -167,7 +250,6 @@ func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive ma
 	}
 
 	cmd := exec.Command(binPath, "run", "-c", cfgPath)
-	// Start in its own process group so we only ever signal this child cleanly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -184,10 +266,15 @@ func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive ma
 	}
 
 	clash := NewClashClient(clashAddr, clashSecret)
+	waitDone := make(chan struct{})
 
 	m.mu.Lock()
+	m.generation++
+	gen := m.generation
 	m.cmd = cmd
+	m.waitDone = waitDone
 	m.running = true
+	m.ready = false
 	m.stopping = false
 	m.pid = cmd.Process.Pid
 	m.binaryPath = binPath
@@ -202,14 +289,20 @@ func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive ma
 	m.meta = meta
 	m.mu.Unlock()
 
-	go m.pipeLogs(stdout)
-	go m.pipeLogs(stderr)
+	_ = writeFileAtomic(m.pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600)
+
+	var pipeWG sync.WaitGroup
+	pipeWG.Add(2)
+	go func() { defer pipeWG.Done(); m.pipeLogs(stdout, gen) }()
+	go func() { defer pipeWG.Done(); m.pipeLogs(stderr, gen) }()
 
 	exitCh := make(chan error, 1)
 	go func() {
+		pipeWG.Wait()
 		waitErr := cmd.Wait()
+		m.handleExit(cmd, gen, waitErr)
+		close(waitDone)
 		exitCh <- waitErr
-		m.handleExit(cmd, waitErr)
 	}()
 
 	readyCtx, readyCancel := context.WithTimeout(ctx, 8*time.Second)
@@ -222,10 +315,15 @@ func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive ma
 	select {
 	case err := <-readyErrCh:
 		if err != nil {
-			_ = m.Stop()
+			_ = m.stopLocked()
 			m.setError(err)
 			return err
 		}
+		m.mu.Lock()
+		if m.cmd == cmd {
+			m.ready = true
+		}
+		m.mu.Unlock()
 		return nil
 	case waitErr := <-exitCh:
 		err := fmt.Errorf("sing-box exited during startup: %v (%s)", waitErr, m.tailLogLine())
@@ -234,70 +332,120 @@ func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive ma
 	}
 }
 
-func (m *Manager) Stop() error {
+func (m *Manager) stopLocked() error {
 	m.mu.Lock()
-	if !m.running || m.cmd == nil || m.cmd.Process == nil {
+	if m.cmd == nil || m.cmd.Process == nil {
 		m.running = false
+		m.ready = false
 		m.pid = 0
 		m.mu.Unlock()
+		_ = os.Remove(m.pidFilePath())
 		return nil
 	}
 	m.stopping = true
+	m.ready = false
 	cmd := m.cmd
 	pid := cmd.Process.Pid
+	waitDone := m.waitDone
 	m.mu.Unlock()
 
-	_ = syscall.Kill(pid, syscall.SIGTERM)
-
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		m.mu.RLock()
-		still := m.running && m.cmd == cmd
-		m.mu.RUnlock()
-		if !still {
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
+	// Signal the dedicated child process group first, then PID fallback.
+	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
 	}
 
-	_ = syscall.Kill(pid, syscall.SIGKILL)
-	// Give the wait goroutine a brief moment to clean up.
-	time.Sleep(100 * time.Millisecond)
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+		case <-time.After(4 * time.Second):
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+			select {
+			case <-waitDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+
 	m.mu.Lock()
 	if m.cmd == cmd {
 		m.running = false
+		m.ready = false
 		m.pid = 0
 		m.cmd = nil
+		m.waitDone = nil
 	}
 	m.mu.Unlock()
+	_ = os.Remove(m.pidFilePath())
 	return nil
 }
 
-func (m *Manager) Reload(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
-	if err := m.Stop(); err != nil {
-		return err
+// reapStalePID checks runtime/sing-box.pid and terminates ONLY a verified orphaned sing-box
+// process whose command line explicitly references this instance's runtime/sing-box.json.
+func (m *Manager) reapStalePID() {
+	raw, err := os.ReadFile(m.pidFilePath())
+	if err != nil {
+		return
 	}
-	return m.Start(ctx, cfg, initialActive)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		_ = os.Remove(m.pidFilePath())
+		return
+	}
+	// Verify exact process command line before touching it.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	if err != nil {
+		_ = os.Remove(m.pidFilePath())
+		return
+	}
+	cmdline := strings.TrimSpace(string(out))
+	if strings.Contains(cmdline, "sing-box") && strings.Contains(cmdline, m.runtimeConfigPath()) {
+		if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+			_ = syscall.Kill(pid, syscall.SIGTERM)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if syscall.Kill(pid, 0) != nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if syscall.Kill(pid, 0) == nil {
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	}
+	_ = os.Remove(m.pidFilePath())
 }
 
 func (m *Manager) SelectOutbound(ctx context.Context, endpointID, nodeID string) error {
 	m.mu.RLock()
 	clash := m.clashClient
-	running := m.running
+	ready := m.running && m.ready
 	m.mu.RUnlock()
-	if !running || clash == nil {
+	if !ready || clash == nil {
 		return errors.New("sing-box is not running")
 	}
 	return clash.SelectOutbound(ctx, EndpointPoolTag(endpointID), NodeTag(nodeID))
 }
 
-func (m *Manager) ProbeEndpoint() (addr, secret string, ok bool) {
+func (m *Manager) ProbeEndpoint() (addr, secret string, generation uint64, ok bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if !m.running || m.probeAddr == "" || m.probeSecret == "" {
-		return "", "", false
+	if !m.running || !m.ready || m.probeAddr == "" || m.probeSecret == "" {
+		return "", "", 0, false
 	}
-	return m.probeAddr, m.probeSecret, true
+	return m.probeAddr, m.probeSecret, m.generation, true
+}
+
+func (m *Manager) Generation() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.generation
 }
 
 func (m *Manager) ClashClient() *ClashClient {
@@ -310,15 +458,19 @@ func (m *Manager) Status() Status {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	st := Status{
-		Running:    m.running,
+		Running:    m.running && m.ready,
 		PID:        m.pid,
 		BinaryPath: m.binaryPath,
 		Version:    m.version,
 		StartedAt:  m.startedAt,
 		LastError:  m.lastError,
+		Generation: m.generation,
 	}
-	if m.meta != nil && len(m.meta.LoadedRuleSets) > 0 {
-		st.LoadedRuleSets = append([]string(nil), m.meta.LoadedRuleSets...)
+	if m.meta != nil {
+		st.RemoteDNSEnabled = m.meta.RemoteDNSEnabled
+		if len(m.meta.LoadedRuleSets) > 0 {
+			st.LoadedRuleSets = append([]string(nil), m.meta.LoadedRuleSets...)
+		}
 	}
 	return st
 }
@@ -332,14 +484,16 @@ func (m *Manager) Logs(limit int) []string {
 	return append([]string(nil), m.logs[len(m.logs)-limit:]...)
 }
 
-func (m *Manager) handleExit(cmd *exec.Cmd, waitErr error) {
+func (m *Manager) handleExit(cmd *exec.Cmd, gen uint64, waitErr error) {
 	m.mu.Lock()
-	if m.cmd != cmd {
+	if m.cmd != cmd || m.generation != gen {
 		m.mu.Unlock()
 		return
 	}
 	wasStopping := m.stopping
+	wasReady := m.ready
 	m.running = false
+	m.ready = false
 	m.pid = 0
 	m.cmd = nil
 	if !wasStopping && waitErr != nil {
@@ -348,7 +502,10 @@ func (m *Manager) handleExit(cmd *exec.Cmd, waitErr error) {
 	cb := m.onExit
 	m.mu.Unlock()
 
-	if !wasStopping && cb != nil {
+	_ = os.Remove(m.pidFilePath())
+
+	// Only notify unexpected exit if startup actually finished WaitReady and stop wasn't requested.
+	if !wasStopping && wasReady && cb != nil {
 		cb(waitErr)
 	}
 }
@@ -362,21 +519,30 @@ func (m *Manager) setError(err error) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) pipeLogs(r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 512*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		m.mu.Lock()
-		if len(m.logs) >= m.maxLogs {
-			m.logs = m.logs[1:]
+func (m *Manager) pipeLogs(r io.Reader, gen uint64) {
+	br := bufio.NewReaderSize(r, 16*1024)
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			clean := strings.TrimRight(line, "\r\n")
+			if len(clean) > 4096 {
+				clean = clean[:4096] + "..."
+			}
+			m.mu.Lock()
+			if m.generation == gen {
+				if len(m.logs) >= m.maxLogs {
+					m.logs = m.logs[1:]
+				}
+				m.logs = append(m.logs, clean)
+			}
+			sink := m.logSink
+			m.mu.Unlock()
+			if sink != nil {
+				_, _ = fmt.Fprintln(sink, "[sing-box]", clean)
+			}
 		}
-		m.logs = append(m.logs, line)
-		sink := m.logSink
-		m.mu.Unlock()
-		if sink != nil {
-			_, _ = fmt.Fprintln(sink, "[sing-box]", line)
+		if err != nil {
+			return
 		}
 	}
 }
@@ -390,14 +556,23 @@ func (m *Manager) tailLogLine() string {
 	return m.logs[len(m.logs)-1]
 }
 
-func allocLoopbackAddr() (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+// allocTwoLoopbackAddrs holds both ephemeral listeners open simultaneously before closing so
+// clashAddr and probeAddr can never receive the same port.
+func allocTwoLoopbackAddrs() (string, string, error) {
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return "", fmt.Errorf("allocate loopback port: %w", err)
+		return "", "", fmt.Errorf("allocate clash port: %w", err)
 	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr, nil
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = ln1.Close()
+		return "", "", fmt.Errorf("allocate probe port: %w", err)
+	}
+	a1 := ln1.Addr().String()
+	a2 := ln2.Addr().String()
+	_ = ln1.Close()
+	_ = ln2.Close()
+	return a1, a2, nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

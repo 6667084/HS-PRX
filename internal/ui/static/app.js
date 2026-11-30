@@ -59,6 +59,16 @@ const I18N = {
     'sys.mirror': 'GitHub 镜像前缀',
     'sys.testNotify': '测试通知',
     'sys.testCritical': '测试强弹窗',
+    'sys.dns': 'DNS 防泄露',
+    'sys.remoteDns': '远端加密 DNS（走代理出口）',
+    'sys.directDns': '直连 DNS（仅 CN / 局域网 / 引导）',
+    'sys.dnsStrategy': '解析策略',
+    'sys.dnsHijack': '劫持代理端口 DNS 请求',
+    'sys.dnsResolveIP': 'IP / GeoIP 规则前走加密分流解析',
+    'sys.autostart': '系统重启自启服务',
+    'sys.installServe': '安装后台自启',
+    'sys.installApp': '托盘自启',
+    'sys.uninstallDaemon': '卸载自启',
     'sys.events': '事件',
     'core.running': '运行中',
     'core.stopped': '已停止',
@@ -153,6 +163,16 @@ const I18N = {
     'sys.mirror': 'GitHub mirror prefix',
     'sys.testNotify': 'Test notify',
     'sys.testCritical': 'Test popup',
+    'sys.dns': 'DNS Leak Protection',
+    'sys.remoteDns': 'Remote encrypted DNS (via proxy)',
+    'sys.directDns': 'Direct DNS (CN / LAN / bootstrap only)',
+    'sys.dnsStrategy': 'Resolve strategy',
+    'sys.dnsHijack': 'Hijack DNS queries on proxy ports',
+    'sys.dnsResolveIP': 'Split-resolve before IP / GeoIP rules',
+    'sys.autostart': 'Auto-Start on Reboot',
+    'sys.installServe': 'Install Daemon',
+    'sys.installApp': 'Tray Login',
+    'sys.uninstallDaemon': 'Uninstall',
     'sys.events': 'Events',
     'core.running': 'Running',
     'core.stopped': 'Stopped',
@@ -302,10 +322,12 @@ function renderPorts() {
   wrap.innerHTML = status.endpoints.map(item => {
     const ep = item.endpoint;
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
-    const hostForCopy = isLan ? '127.0.0.1' : ep.listen;
-    const authPrefix = ep.auth?.enabled ? `${ep.auth.username}:***@` : '';
+    const rawHost = isLan ? '127.0.0.1' : ep.listen;
+    const hostForCopy = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
+    const authPrefix = ep.auth?.enabled ? `${encodeURIComponent(ep.auth.username)}:<password>@` : '';
     const httpUrl = `http://${authPrefix}${hostForCopy}:${ep.port}`;
-    const socksUrl = `socks5://${authPrefix}${hostForCopy}:${ep.port}`;
+    // Use socks5h:// so clients send hostnames to HS-PRX instead of leaking DNS locally!
+    const socksUrl = `socks5h://${authPrefix}${hostForCopy}:${ep.port}`;
 
     const boundIds = ep.node_ids || [];
     const unboundNodes = (status.nodes || []).filter(nr => nr.node.enabled && !boundIds.includes(nr.node.id));
@@ -443,7 +465,30 @@ function renderSystem() {
   document.getElementById('aCriticalChk').checked = !!ac.critical_popup;
   document.getElementById('aWebhook').value = ac.webhook_url || '';
   document.getElementById('uMirror').value = uc.github_mirror || '';
+  const dns = status.dns || {};
+  document.getElementById('dnsRemote').value = dns.remote_dns || 'https://1.1.1.1/dns-query';
+  document.getElementById('dnsDirect').value = dns.direct_dns || 'local';
+  document.getElementById('dnsStrategy').value = dns.strategy ?? 'prefer_ipv4';
+  document.getElementById('dnsHijackChk').checked = !!dns.hijack_dns;
+  document.getElementById('dnsResolveIPChk').checked = !!dns.resolve_for_ip_rules;
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.build_mode}`;
+}
+
+async function refreshDaemonStatus() {
+  try {
+    const info = await api('GET', '/api/daemon/status');
+    const badge = document.getElementById('daemonBadge');
+    const meta = document.getElementById('daemonMetaLine');
+    const warn = document.getElementById('daemonWarnLine');
+    if (info.installed) {
+      badge.textContent = info.reboot_ready ? (lang === 'en' ? 'Reboot ready' : '已就绪') : (lang === 'en' ? 'Installed' : '已安装');
+      meta.textContent = `${info.mode || 'serve'} · ${info.running ? 'running' : 'stopped'} · ${info.service_file}`;
+    } else {
+      badge.textContent = lang === 'en' ? 'Not installed' : '未安装';
+      meta.textContent = info.service_file || '—';
+    }
+    warn.textContent = info.warning || '';
+  } catch {}
 }
 
 function renderEvents() {
@@ -633,7 +678,10 @@ function showNodeModal(node) {
       insecure: fd.get('insecure') === 'on',
       alpn,
       fingerprint: (fd.get('fingerprint') || '').trim(),
-      enabled: true
+      idle_session_check_interval: data.idle_session_check_interval || '',
+      idle_session_timeout: data.idle_session_timeout || '',
+      min_idle_session: data.min_idle_session || 0,
+      enabled: isEdit ? !!data.enabled : true
     };
     if (!isEdit) payload.bind_endpoint_id = fd.get('bind_endpoint_id') || '';
     try {
@@ -891,8 +939,48 @@ async function saveUpdatesConfig() {
   document.getElementById(id).addEventListener('change', () => saveUpdatesConfig().catch(err => toast(err.message)));
 });
 
-['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror'].forEach(id => {
-  document.getElementById(id).addEventListener('input', () => { sysDirty = true; });
+['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsRemote', 'dnsDirect', 'dnsStrategy', 'dnsHijackChk', 'dnsResolveIPChk'].forEach(id => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener('input', () => { sysDirty = true; });
+});
+
+document.getElementById('saveDnsBtn').addEventListener('click', async () => {
+  try {
+    await api('PUT', '/api/dns', {
+      remote_dns: document.getElementById('dnsRemote').value.trim(),
+      direct_dns: document.getElementById('dnsDirect').value.trim(),
+      strategy: document.getElementById('dnsStrategy').value,
+      hijack_dns: document.getElementById('dnsHijackChk').checked,
+      resolve_for_ip_rules: document.getElementById('dnsResolveIPChk').checked
+    });
+    sysDirty = false;
+    toast(t('msg.saved'));
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('daemonInstallServeBtn').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/daemon/install', { mode: 'serve' });
+    toast(t('msg.saved'));
+    await refreshDaemonStatus();
+  } catch (err) { toast(err.message); }
+});
+document.getElementById('daemonInstallAppBtn').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/daemon/install', { mode: 'app' });
+    toast(t('msg.saved'));
+    await refreshDaemonStatus();
+  } catch (err) { toast(err.message); }
+});
+document.getElementById('daemonUninstallBtn').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/daemon/uninstall', {});
+    toast(t('msg.saved'));
+    await refreshDaemonStatus();
+  } catch (err) { toast(err.message); }
 });
 
 document.getElementById('updateCoreBtn').addEventListener('click', async e => {
@@ -997,4 +1085,10 @@ function connectSSE() {
   };
 }
 
-refresh().then(connectSSE);
+refresh().then(() => {
+  refreshDaemonStatus();
+  connectSSE();
+}).catch(err => {
+  toast(err.message);
+  setTimeout(connectSSE, 2000);
+});

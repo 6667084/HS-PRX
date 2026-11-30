@@ -75,14 +75,16 @@ func ParseRuleLines(lines []string) (ParsedRules, error) {
 				return ParsedRules{}, fmt.Errorf("line %d: %w", idx+1, err)
 			}
 			out.IPCIDRs = append(out.IPCIDRs, cidr)
+		case strings.HasPrefix(lower, "geosite:") || strings.HasPrefix(lower, "geoip:"):
+			return ParsedRules{}, fmt.Errorf("line %d: unsupported prefix in %q (use routing modes or domain:/full:/keyword:/regexp:/IP rules)", idx+1, line)
 		default:
 			if cidr, err := normalizeCIDR(line); err == nil {
 				out.IPCIDRs = append(out.IPCIDRs, cidr)
 				continue
 			}
 			d := strings.TrimPrefix(line, ".")
-			if strings.ContainsAny(d, " \t/") {
-				return ParsedRules{}, fmt.Errorf("line %d: invalid rule %q", idx+1, line)
+			if strings.ContainsAny(d, " \t/*?:") {
+				return ParsedRules{}, fmt.Errorf("line %d: invalid rule %q (use regexp: for patterns or domain: for suffixes)", idx+1, line)
 			}
 			out.DomainSuffixes = append(out.DomainSuffixes, d)
 		}

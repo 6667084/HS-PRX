@@ -17,19 +17,22 @@
   - 全节点故障：触发原生 `NSAlert` 置顶强弹窗（后台无窗口模式自动回落 `osascript display alert`）。
 - **开机自启守护服务**：
   ```bash
-  hs-prx daemon install    # 写入 ~/Library/LaunchAgents/io.hsprx.daemon.plist 并启动
-  hs-prx daemon status
+  hs-prx daemon install              # 后台守护模式（~/Library/LaunchAgents/io.hsprx.daemon.plist，含完整 PATH 与环境）
+  hs-prx daemon install --mode app   # 登录自启桌面托盘（--minimized 静默驻留菜单栏）
+  hs-prx daemon status               # 检查真实运行 PID 与重启就绪状态
   hs-prx daemon uninstall
   ```
+  - 当后台守护服务已在运行时再次打开 `HS-PRX.app`，应用通过进程锁（`flock`）自动识别并附着至已运行服务，避免端口冲突或重复启动内核。
 
 ### 2. Linux 桌面版与无头服务器版
 
-- **桌面版（Desktop）**：使用 GTK3 + WebKitGTK 4.1 提供原生窗口、系统托盘与强提醒对话框（`GtkMessageDialog` / `zenity` / `notify-send`），附 `.desktop` 菜单项。
-- **无头服务器版（Headless）**：纯静态编译（`CGO_ENABLED=0`），零图形依赖，通过 `hs-prx serve` 或 `systemd --user` 运行；当无桌面会话时，全节点故障告警自动记录至结构化日志、推送 Web UI 置顶警告栏，并可转发至自定义 HTTP Webhook（JSON 负载，兼容飞书/钉钉/Slack/自定义服务）。
-- **守护服务**：
+- **桌面版（Desktop）**：使用 GTK3 + WebKitGTK 4.1 提供原生窗口、系统托盘与强提醒对话框（`GtkMessageDialog` / `zenity` / `notify-send`），附 `.desktop` 菜单项；支持 `hs-prx daemon install --mode app` 写入 `~/.config/autostart/hs-prx.desktop`。
+- **无头服务器版（Headless）**：纯静态编译（`CGO_ENABLED=0`），零图形依赖，通过 `hs-prx serve` 或 `systemd` 运行；当无桌面会话时，全节点故障告警自动记录至结构化日志、推送 Web UI 置顶警告栏，并可转发至自定义 HTTP Webhook。
+- **系统重启自动启动**：
   ```bash
-  hs-prx daemon install    # 写入 ~/.config/systemd/user/hs-prx.service 并启用
-  hs-prx daemon status
+  hs-prx daemon install              # 安装 ~/.config/systemd/user/hs-prx.service 并自动启用 loginctl enable-linger
+  sudo hs-prx daemon install --system # （无头服务器推荐）安装系统级 /etc/systemd/system/hs-prx.service，无人值守重启即起
+  hs-prx daemon status               # 检查运行状态、linger 状态与 reboot_ready
   hs-prx daemon logs
   hs-prx daemon uninstall
   ```

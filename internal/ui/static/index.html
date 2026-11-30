@@ -220,6 +220,58 @@
           </div>
         </div>
 
+        <div class="grid-2 top-gap">
+          <div class="card">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="sys.dns">DNS 防泄露</span>
+              <button class="btn" id="saveDnsBtn" data-i18n="action.save">保存</button>
+            </div>
+            <div class="stack-sm">
+              <label class="field">
+                <span data-i18n="sys.remoteDns">远端加密 DNS（走代理出口）</span>
+                <input type="text" id="dnsRemote" class="mono" placeholder="https://1.1.1.1/dns-query" />
+              </label>
+              <label class="field">
+                <span data-i18n="sys.directDns">直连 DNS（仅 CN / 局域网 / 引导）</span>
+                <input type="text" id="dnsDirect" class="mono" placeholder="local" />
+              </label>
+              <label class="field">
+                <span data-i18n="sys.dnsStrategy">解析策略</span>
+                <select id="dnsStrategy">
+                  <option value="prefer_ipv4">prefer_ipv4</option>
+                  <option value="ipv4_only">ipv4_only</option>
+                  <option value="prefer_ipv6">prefer_ipv6</option>
+                  <option value="">auto</option>
+                </select>
+              </label>
+              <label class="toggle">
+                <input type="checkbox" id="dnsHijackChk" />
+                <span data-i18n="sys.dnsHijack">劫持代理端口 DNS 请求</span>
+              </label>
+              <label class="toggle">
+                <input type="checkbox" id="dnsResolveIPChk" />
+                <span data-i18n="sys.dnsResolveIP">IP / GeoIP 规则前走加密分流解析</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="sys.autostart">系统重启自启服务</span>
+              <span class="mono muted small" id="daemonBadge">—</span>
+            </div>
+            <div class="stack-sm">
+              <div class="mono small muted" id="daemonMetaLine">—</div>
+              <div class="small" style="color:#b45309;" id="daemonWarnLine"></div>
+              <div class="row-actions top-gap-sm">
+                <button class="btn primary" id="daemonInstallServeBtn" data-i18n="sys.installServe">安装后台自启</button>
+                <button class="btn" id="daemonInstallAppBtn" data-i18n="sys.installApp">托盘自启</button>
+                <button class="btn danger-outline" id="daemonUninstallBtn" data-i18n="sys.uninstallDaemon">卸载自启</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div class="card top-gap">
           <div class="card-head-row">
             <span class="card-head" data-i18n="sys.events">事件</span>

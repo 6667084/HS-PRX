@@ -23,19 +23,59 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$BIN_DIR"
 
+verify_sha256() {
+  file="$1"
+  sums="$2"
+  base="$(basename "$file")"
+  expected="$(awk -v f="$base" '$2 == f || $2 == ("*" f) { print $1; exit }' "$sums")"
+  if [ -z "$expected" ]; then
+    echo "Warning: checksum entry missing for $base" >&2
+    return 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  else
+    echo "Neither sha256sum nor shasum found" >&2
+    return 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    echo "SHA-256 mismatch for $base (got $actual, expected $expected)" >&2
+    return 1
+  fi
+  echo "Verified SHA-256: $base"
+}
+
+SUMS_URL="https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt"
+curl -fsSL "$SUMS_URL" -o "$TMP/SHA256SUMS.txt"
+
 if [ "$OS" = "darwin" ]; then
   ASSET="hs-prx-${VER}-darwin-${ARCH}.tar.gz"
   URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
   echo "Downloading ${URL}..."
   curl -fsSL "$URL" -o "$TMP/$ASSET"
+  verify_sha256 "$TMP/$ASSET" "$TMP/SHA256SUMS.txt"
   tar -xzf "$TMP/$ASSET" -C "$TMP"
+  if [ ! -x "$TMP/HS-PRX.app/Contents/MacOS/hs-prx" ]; then
+    echo "Invalid HS-PRX.app bundle in archive" >&2
+    exit 1
+  fi
   APP_DEST="/Applications/HS-PRX.app"
   if [ ! -w "/Applications" ]; then
     APP_DEST="$HOME/Applications/HS-PRX.app"
     mkdir -p "$HOME/Applications"
   fi
-  rm -rf "$APP_DEST"
-  mv "$TMP/HS-PRX.app" "$APP_DEST"
+  # Atomic stage-then-swap so an interrupted install never leaves the app missing.
+  STAGE="${APP_DEST}.new.$$"
+  BACKUP="${APP_DEST}.old.$$"
+  rm -rf "$STAGE" "$BACKUP"
+  mv "$TMP/HS-PRX.app" "$STAGE"
+  if [ -d "$APP_DEST" ]; then
+    mv "$APP_DEST" "$BACKUP"
+  fi
+  mv "$STAGE" "$APP_DEST"
+  rm -rf "$BACKUP"
   ln -sf "$APP_DEST/Contents/MacOS/hs-prx" "$BIN_DIR/hs-prx"
   echo "Installed app: $APP_DEST"
   echo "Linked CLI:    $BIN_DIR/hs-prx"
@@ -54,11 +94,12 @@ elif [ "$OS" = "linux" ]; then
   URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
   echo "Downloading ${URL}..."
   curl -fsSL "$URL" -o "$TMP/$ASSET"
+  verify_sha256 "$TMP/$ASSET" "$TMP/SHA256SUMS.txt"
   tar -xzf "$TMP/$ASSET" -C "$TMP"
   install -m 0755 "$TMP/hs-prx" "$BIN_DIR/hs-prx"
   if [ -f "$TMP/hs-prx.desktop" ]; then
     mkdir -p "$HOME/.local/share/applications"
-    install -m 0644 "$TMP/hs-prx.desktop" "$HOME/.local/share/applications/hs-prx.desktop"
+    sed "s|^Exec=.*|Exec=\"${BIN_DIR}/hs-prx\" app|" "$TMP/hs-prx.desktop" > "$HOME/.local/share/applications/hs-prx.desktop"
   fi
   echo "Installed CLI: $BIN_DIR/hs-prx"
 else

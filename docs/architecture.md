@@ -69,7 +69,16 @@ HS-PRX 采用单二进制、零第三方 Go 依赖架构，由一个核心引擎
 | `whitelist`（白名单模式） | 仅自定义白名单 + 局域网/私有地址（不绕过中国大陆） | 自定义拦截（`reject`） | 当前端口代理 `pool-<ep>` |
 | `blacklist`（黑名单模式） | 自定义白名单例外 + 局域网/私有地址 | 自定义拦截（`reject`）；黑名单按 `blacklist_action` 走强制代理或拦截 | 当前端口代理 `pool-<ep>` |
 
-### 5. 内核与规则独立自动更新
+### 5. DNS 防泄露设计
+
+- **分流加密解析**：
+  - `dns-direct`（默认 `local`）仅用于 AnyTLS 节点域名引导、局域网/私有域、自定义白名单与 `bypass_cn` 模式下的中国大陆域名（`geosite-cn`）。
+  - `dns-remote`（默认 `https://1.1.1.1/dns-query`，通过活跃代理池 `pool-*` 转发）作为默认解析出口，确保非直连与未知域名**绝不泄露至本地 ISP DNS**，也避免 DNS 污染；节点故障转移时远端 DNS 随选择器自动切换。
+- **代理端口 DNS 劫持**：默认启用 `hijack_dns`，经代理端口发出的原始 DNS 请求由分流 DNS 引擎统一接管。
+- **客户端推荐协议**：界面一键复制 SOCKS5 链接默认输出 `socks5h://`，确保域名发往 HS-PRX 侧解析而非在客户端本地提前泄露。
+- **Fail-Closed 路由尾规则**：未绑定节点的端口与全局未匹配流量的兜底规则均为 `reject`，避免意外直连泄露。
+
+### 6. 内核与规则独立自动更新
 
 - **内核更新（Core）**：查询 `SagerNet/sing-box` 最新 Release，按当前 OS/Arch 下载官方压缩包，校验完整性并验证 `sing-box version` 可执行后原子替换，平滑重启内核。
 - **规则更新（Rules）**：独立拉取官方 `geosite-cn.srs`、`geosite-private.srs`、`geoip-cn.srs`，写入临时文件并校验非空与 SHA-256 变化，仅在内容变化时原子替换并热重载内核。
@@ -107,6 +116,12 @@ HS-PRX mounts an internal loopback probe inbound inside `sing-box` (bound strict
 2. **`whitelist`**: Direct only for custom whitelist and private/LAN networks (does not bypass Mainland China); reject for custom block; unmatched → endpoint proxy pool.
 3. **`blacklist`**: Applies custom blacklist as forced proxy or block (`blacklist_action`), respects custom whitelist direct exceptions and private/LAN; unmatched → endpoint proxy pool.
 
-### 5. Independent Core & Rules Auto-Updates
+### 5. DNS Leak Protection
+
+- **Split Encrypted DNS**: `dns-direct` (`local`) resolves only outbound bootstrap hostnames, LAN/private domains, explicit whitelist domains, and `geosite-cn` (in `bypass_cn` mode). All other domains default to `dns-remote` (`https://1.1.1.1/dns-query` detoured through the active proxy selector), preventing ISP DNS leaks and poisoning while automatically following node failover.
+- **DNS Hijacking & Client Hygiene**: Raw DNS packets arriving over proxy ports are intercepted via `action: hijack-dns`, and copied SOCKS5 URLs use `socks5h://` so clients do not leak hostnames locally.
+- **Fail-Closed Default**: Endpoints with zero bound nodes and the global fallback route reject instead of failing open to direct.
+
+### 6. Independent Core & Rules Auto-Updates
 
 `sing-box` core updates and `.srs` rule-set updates run on separate toggles (`core_auto_update`, `rules_auto_update`), independent intervals, and atomic verified swaps.

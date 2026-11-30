@@ -618,4 +618,168 @@ func TestE2EAnyTLSFullAudit(t *testing.T) {
 		t.Fatalf("expected blocked rule to reject request, got HTTP 200")
 	}
 	t.Logf("PASS: Blacklist block rule verified (rejected)")
+
+	// 11. REAL DNS LEAK AUDIT: Run two live local UDP DNS servers (ISP direct DNS vs remote proxy DNS).
+	// Prove non-CN/overseas domains NEVER leak to local ISP DNS and resolve strictly via remote DNS over AnyTLS!
+	ispDNS := startMockUDPDNS(t, net.ParseIP("127.0.0.1"))
+	remoteDNS := startMockUDPDNS(t, net.ParseIP("127.0.0.1"))
+
+	// Also verify HTTP request context cancellation does NOT kill the background health monitor!
+	shortReqCtx, shortCancel := context.WithCancel(context.Background())
+	_, err = eng.UpdateConfig(shortReqCtx, func(c *config.Config) error {
+		c.Routing.Mode = config.RouteBypassCN
+		c.Routing.BypassPrivate = false
+		c.Routing.Blacklist = nil
+		c.Routing.Whitelist = []string{"direct-only.test"}
+		c.DNS = config.DNSConfig{
+			RemoteDNS:         "udp://" + remoteDNS.Addr(),
+			DirectDNS:         "udp://" + ispDNS.Addr(),
+			Strategy:          "ipv4_only",
+			HijackDNS:         true,
+			ResolveForIPRules: true,
+		}
+		return nil
+	}, true)
+	shortCancel() // Simulate HTTP handler returning immediately!
+	if err != nil {
+		t.Fatalf("UpdateConfig DNS leak audit: %v", err)
+	}
+
+	// Send domain-based proxy request to overseas-secret.test -> MUST resolve via remoteDNS (NOT ispDNS)!
+	httpViaProxyURL := func(rawTarget string) (int, string, error) {
+		pURL := &url.URL{Scheme: "http", Host: proxyAddr, User: url.UserPassword("hsuser", "hspass")}
+		tr := &http.Transport{Proxy: http.ProxyURL(pURL), DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		cl := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+		resp, err := cl.Get(rawTarget)
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b), nil
+	}
+
+	code, body, err = httpViaProxyURL(fmt.Sprintf("http://overseas-secret.test:%d/", echoPort))
+	if err != nil || code != 200 || body != "OK-FROM-ECHO" {
+		t.Fatalf("overseas domain request failed: code=%d body=%q err=%v", code, body, err)
+	}
+	if ispDNS.HasQuery("overseas-secret.test") {
+		t.Fatalf("DNS LEAK DETECTED: overseas-secret.test leaked to local ISP DNS! isp=%v remote=%v", ispDNS.Queries(), remoteDNS.Queries())
+	}
+	if !remoteDNS.HasQuery("overseas-secret.test") {
+		t.Fatalf("expected overseas-secret.test to resolve via remote proxy DNS! remote=%v", remoteDNS.Queries())
+	}
+
+	// Direct/whitelist domain MUST resolve via direct ISP DNS (and NOT remote DNS).
+	code, body, err = httpViaProxyURL(fmt.Sprintf("http://direct-only.test:%d/", echoPort))
+	if err != nil || code != 200 || body != "OK-FROM-ECHO" {
+		t.Fatalf("direct whitelist domain request failed: code=%d body=%q err=%v", code, body, err)
+	}
+	if !ispDNS.HasQuery("direct-only.test") {
+		t.Fatalf("expected direct-only.test to resolve via direct DNS! isp=%v remote=%v", ispDNS.Queries(), remoteDNS.Queries())
+	}
+	if remoteDNS.HasQuery("direct-only.test") {
+		t.Fatalf("expected direct-only.test NOT to hit remote DNS! remote=%v", remoteDNS.Queries())
+	}
+	t.Logf("PASS: Real split DNS leak audit verified (ISP queries=%v, Remote-over-AnyTLS queries=%v)", ispDNS.Queries(), remoteDNS.Queries())
+}
+
+// mockUDPDNS is a minimal RFC 1035 UDP DNS responder returning a fixed IPv4 A record and recording every QNAME.
+type mockUDPDNS struct {
+	pc      net.PacketConn
+	ip      net.IP
+	mu      sync.Mutex
+	queries []string
+}
+
+func startMockUDPDNS(t *testing.T, answerIP net.IP) *mockUDPDNS {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &mockUDPDNS{pc: pc, ip: answerIP.To4()}
+	go m.serve()
+	t.Cleanup(func() { _ = pc.Close() })
+	return m
+}
+
+func (m *mockUDPDNS) Addr() string { return m.pc.LocalAddr().String() }
+
+func (m *mockUDPDNS) Queries() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.queries...)
+}
+
+func (m *mockUDPDNS) HasQuery(name string) bool {
+	want := strings.ToLower(strings.TrimSuffix(name, "."))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, q := range m.queries {
+		if strings.ToLower(strings.TrimSuffix(q, ".")) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *mockUDPDNS) serve() {
+	buf := make([]byte, 1024)
+	for {
+		n, addr, err := m.pc.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		if n < 12 {
+			continue
+		}
+		qname, endOff := parseDNSQName(buf[:n], 12)
+		if endOff+4 > n {
+			continue
+		}
+		qtype := uint16(buf[endOff])<<8 | uint16(buf[endOff+1])
+		m.mu.Lock()
+		m.queries = append(m.queries, qname)
+		m.mu.Unlock()
+
+		// Build minimal DNS response echoing the exact question section.
+		resp := make([]byte, 0, endOff+4+16)
+		resp = append(resp, buf[0], buf[1]) // ID
+		resp = append(resp, 0x81, 0x80)     // QR=1, RD=1, RA=1, RCODE=0
+		resp = append(resp, 0x00, 0x01)     // QDCOUNT=1
+		if qtype == 1 {                     // A record
+			resp = append(resp, 0x00, 0x01) // ANCOUNT=1
+		} else {
+			resp = append(resp, 0x00, 0x00) // ANCOUNT=0 (NODATA for AAAA/HTTPS)
+		}
+		resp = append(resp, 0x00, 0x00, 0x00, 0x00) // NSCOUNT=0, ARCOUNT=0
+		resp = append(resp, buf[12:endOff+4]...)    // Original question
+		if qtype == 1 {
+			resp = append(resp, 0xc0, 0x0c)             // Pointer to QNAME at offset 12
+			resp = append(resp, 0x00, 0x01, 0x00, 0x01) // TYPE=A, CLASS=IN
+			resp = append(resp, 0x00, 0x00, 0x00, 0x3c) // TTL=60
+			resp = append(resp, 0x00, 0x04)             // RDLENGTH=4
+			resp = append(resp, m.ip...)
+		}
+		_, _ = m.pc.WriteTo(resp, addr)
+	}
+}
+
+func parseDNSQName(pkt []byte, off int) (string, int) {
+	var labels []string
+	for off < len(pkt) {
+		l := int(pkt[off])
+		off++
+		if l == 0 {
+			break
+		}
+		if off+l > len(pkt) {
+			break
+		}
+		labels = append(labels, string(pkt[off:off+l]))
+		off += l
+	}
+	return strings.Join(labels, "."), off
 }

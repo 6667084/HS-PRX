@@ -116,22 +116,84 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		t.Fatalf("expected redacted password in /api/status, got %q", snap.Nodes[0].Node.Password)
 	}
 
-	// Verify independent update switches can be toggled independently.
+	// Verify /api/config redacts secrets and blocks DNS rebinding & cross-origin CSRF.
+	cfgResp := authReq(http.MethodGet, "/api/config", nil)
+	var gotCfg config.Config
+	_ = json.NewDecoder(cfgResp.Body).Decode(&gotCfg)
+	cfgResp.Body.Close()
+	if gotCfg.API.Token != "" || gotCfg.Nodes[0].Password != "" {
+		t.Fatalf("expected /api/config to redact token and node password")
+	}
+
+	// DNS rebinding check: evil Host header must get 403.
+	rebindReq, _ := http.NewRequest(http.MethodGet, base+"/api/status", nil)
+	rebindReq.Host = "evil.example.com"
+	rebindReq.Header.Set("Authorization", "Bearer test-secret-token")
+	rebindResp, err := client.Do(rebindReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebindResp.Body.Close()
+	if rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for forbidden Host header, got %d", rebindResp.StatusCode)
+	}
+
+	// Cross-origin CSRF check: foreign Origin header must get 403.
+	csrfReq, _ := http.NewRequest(http.MethodPost, base+"/api/core/stop", nil)
+	csrfReq.Header.Set("Origin", "https://attacker.example")
+	csrfReq.Header.Set("Authorization", "Bearer test-secret-token")
+	csrfResp, err := client.Do(csrfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin request, got %d", csrfResp.StatusCode)
+	}
+
+	// Simple-request text/plain CSRF check: must get 415.
+	plainReq, _ := http.NewRequest(http.MethodPut, base+"/api/dns", strings.NewReader(`{"remote_dns":"https://8.8.8.8/dns-query"}`))
+	plainReq.Header.Set("Content-Type", "text/plain")
+	plainReq.Header.Set("Authorization", "Bearer test-secret-token")
+	plainResp, err := client.Do(plainReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainResp.Body.Close()
+	if plainResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain body, got %d", plainResp.StatusCode)
+	}
+
+	// Verify /api/dns PUT + GET works cleanly.
+	dnsResp := authReq(http.MethodPut, "/api/dns", config.DNSConfig{
+		RemoteDNS:         "https://8.8.8.8/dns-query",
+		DirectDNS:         "local",
+		Strategy:          "ipv4_only",
+		HijackDNS:         true,
+		ResolveForIPRules: true,
+	})
+	dnsResp.Body.Close()
+	if dnsResp.StatusCode != http.StatusOK || eng.Config().DNS.RemoteDNS != "https://8.8.8.8/dns-query" {
+		t.Fatalf("PUT /api/dns failed: %d", dnsResp.StatusCode)
+	}
+
+	// Verify CoreBinaryPath cannot be overwritten over HTTP API.
 	updResp := authReq(http.MethodPut, "/api/updates", config.UpdateConfig{
 		CoreAutoUpdate:     true,
 		CoreIntervalHours:  12,
 		RulesAutoUpdate:    false,
 		RulesIntervalHours: 48,
+		CoreBinaryPath:     "/bin/sh",
 	})
 	updResp.Body.Close()
 	if updResp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /api/updates failed: %d", updResp.StatusCode)
 	}
-	if !eng.Config().Updates.CoreAutoUpdate || eng.Config().Updates.RulesAutoUpdate {
-		t.Fatalf("unexpected independent update toggles: %+v", eng.Config().Updates)
+	if !eng.Config().Updates.CoreAutoUpdate || eng.Config().Updates.RulesAutoUpdate || eng.Config().Updates.CoreBinaryPath != "" {
+		t.Fatalf("unexpected update config (CoreBinaryPath must be immutable over API): %+v", eng.Config().Updates)
 	}
 
-	// Verify SSE streams initial status event.
+	// Verify SSE streams initial status event AND closes immediately on Server.Shutdown.
 	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer sseCancel()
 	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, base+"/api/events?stream=1&token=test-secret-token", nil)
@@ -144,5 +206,12 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 	n, _ := sseResp.Body.Read(buf)
 	if !strings.Contains(string(buf[:n]), "event: status") {
 		t.Fatalf("expected SSE status event, got %q", string(buf[:n]))
+	}
+	shutStart := time.Now()
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	if elapsed := time.Since(shutStart); elapsed > time.Second {
+		t.Fatalf("expected instant SSE shutdown (<1s), took %s", elapsed)
 	}
 }

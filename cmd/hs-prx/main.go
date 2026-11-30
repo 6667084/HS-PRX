@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,6 +28,15 @@ import (
 	"github.com/6667084/HS-PRX/internal/ui"
 	"github.com/6667084/HS-PRX/internal/updater"
 )
+
+type apiHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *apiHTTPError) Error() string {
+	return e.Message
+}
 
 type cliContext struct {
 	jsonOut bool
@@ -52,22 +62,33 @@ func run(rawArgs []string) int {
 		store: config.NewStore(paths),
 	}
 
-	// Extract global flags (--json, --api, --token) anywhere in args so DX/AX stays ergonomic.
 	args, err := extractGlobalFlags(rawArgs, ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
 	}
 
-	// Fill default API address & token from config when not passed via flags.
-	if cfg, err := ctx.store.Load(); err == nil {
+	// Read-only commands that must not touch/create config.json on disk.
+	if len(args) > 0 {
+		switch args[0] {
+		case "version", "-v", "--version":
+			return cmdVersion(ctx)
+		case "help", "-h", "--help":
+			printHelp()
+			return 0
+		}
+	}
+
+	// Load existing config without creating a new file just to resolve default API address.
+	if cfg, exists, err := ctx.store.LoadIfExists(); err == nil && exists {
 		if ctx.apiURL == "" {
-			ctx.apiURL = "http://" + cfg.API.Listen
+			ctx.apiURL = clientAPIURL(cfg.API.Listen)
 		}
 		if ctx.token == "" {
 			ctx.token = cfg.API.Token
 		}
-	} else if ctx.apiURL == "" {
+	}
+	if ctx.apiURL == "" {
 		ctx.apiURL = "http://127.0.0.1:23330"
 	}
 
@@ -93,17 +114,14 @@ func run(rawArgs []string) int {
 		return cmdPort(ctx, sub)
 	case "routing", "route":
 		return cmdRouting(ctx, sub)
+	case "dns":
+		return cmdDNS(ctx, sub)
 	case "update":
 		return cmdUpdate(ctx, sub)
 	case "alerts", "alert":
 		return cmdAlerts(ctx, sub)
 	case "daemon":
 		return cmdDaemon(ctx, sub)
-	case "version", "-v", "--version":
-		return cmdVersion(ctx)
-	case "help", "-h", "--help":
-		printHelp()
-		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
 		printHelp()
@@ -111,15 +129,30 @@ func run(rawArgs []string) int {
 	}
 }
 
+func clientAPIURL(listen string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil || port == "" {
+		return "http://127.0.0.1:23330"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
 func extractGlobalFlags(raw []string, ctx *cliContext) ([]string, error) {
 	out := make([]string, 0, len(raw))
 	for i := 0; i < len(raw); i++ {
 		a := raw[i]
+		if a == "--" {
+			out = append(out, raw[i:]...)
+			break
+		}
 		switch {
 		case a == "--json":
 			ctx.jsonOut = true
 		case a == "--api":
-			if i+1 >= len(raw) {
+			if i+1 >= len(raw) || strings.HasPrefix(raw[i+1], "-") {
 				return nil, errors.New("--api requires a value")
 			}
 			i++
@@ -127,7 +160,7 @@ func extractGlobalFlags(raw []string, ctx *cliContext) ([]string, error) {
 		case strings.HasPrefix(a, "--api="):
 			ctx.apiURL = normalizeAPIURL(strings.TrimPrefix(a, "--api="))
 		case a == "--token":
-			if i+1 >= len(raw) {
+			if i+1 >= len(raw) || strings.HasPrefix(raw[i+1], "-") {
 				return nil, errors.New("--token requires a value")
 			}
 			i++
@@ -153,55 +186,81 @@ func normalizeAPIURL(v string) string {
 }
 
 func cmdApp(ctx *cliContext, args []string) int {
+	fs := flag.NewFlagSet("app", flag.ContinueOnError)
+	listen := fs.String("listen", "", "override API/UI listen address")
+	minimized := fs.Bool("minimized", false, "start hidden in tray / menu bar")
+	if err := parseFlagsFlexible(fs, args, map[string]bool{"minimized": true}); err != nil {
+		return 2
+	}
+
 	if !desktop.Supported() {
 		fmt.Fprintln(os.Stderr, "desktop UI unavailable in this build/session; starting serve mode...")
 		return cmdServe(ctx, args)
 	}
-	eng, srv, uiURL, err := startRuntime(ctx, args)
+
+	lock, eng, srv, uiURL, attached, err := startOrAttachRuntime(ctx, *listen, true)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
 
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		<-sigCh
 		desktop.Quit()
 	}()
 
 	err = desktop.Run(desktop.Options{
-		Engine: eng,
-		URL:    uiURL,
-		Title:  "HS-PRX",
+		Engine:    eng,
+		URL:       uiURL,
+		Title:     "HS-PRX",
+		Minimized: *minimized,
 		OnQuit: func() {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			defer cancel()
-			_ = srv.Shutdown(shutCtx)
-			_ = eng.Shutdown()
+			if !attached {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(shutCtx)
+				_ = eng.Shutdown()
+				lock.Release()
+			}
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "desktop error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "desktop UI failed (%v); degrading to headless serve mode\n", err)
+		if attached {
+			return 0
+		}
+		fmt.Printf("HS-PRX v%s serving UI & API at %s\n", app.Version, srv.URL())
+		<-sigCh
 		shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		_ = eng.Shutdown()
-		return 1
+		lock.Release()
 	}
 	return 0
 }
 
 func cmdServe(ctx *cliContext, args []string) int {
-	eng, srv, uiURL, err := startRuntime(ctx, args)
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	listen := fs.String("listen", "", "override API/UI listen address")
+	if err := parseFlagsFlexible(fs, args, nil); err != nil {
+		return 2
+	}
+
+	lock, eng, srv, _, _, err := startOrAttachRuntime(ctx, *listen, false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	fmt.Printf("HS-PRX v%s serving UI & API at %s\n", app.Version, uiURL)
+	defer lock.Release()
+
+	// Never log API tokens to stdout/stderr or launchd logs.
+	fmt.Printf("HS-PRX v%s serving UI & API at %s\n", app.Version, srv.URL())
 
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	<-sigCh
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -211,42 +270,60 @@ func cmdServe(ctx *cliContext, args []string) int {
 	return 0
 }
 
-func startRuntime(ctx *cliContext, args []string) (*app.Engine, *api.Server, string, error) {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	listen := fs.String("listen", "", "override API/UI listen address")
-	if err := fs.Parse(args); err != nil {
-		return nil, nil, "", err
+func startOrAttachRuntime(ctx *cliContext, listenOverride string, allowAttach bool) (*daemon.InstanceLock, *app.Engine, *api.Server, string, bool, error) {
+	if err := ctx.paths.Ensure(); err != nil {
+		return nil, nil, nil, "", false, err
+	}
+
+	lock, err := daemon.AcquireInstanceLock(ctx.paths.RuntimeDir)
+	if err != nil {
+		if errors.Is(err, daemon.ErrAlreadyRunning) && allowAttach {
+			// Verify the already-running daemon responds cleanly; attach desktop window to it!
+			var snap app.StatusSnapshot
+			if pingErr := ctx.apiDo(http.MethodGet, "/api/status", nil, &snap); pingErr == nil {
+				attachURL := ctx.apiURL
+				if ctx.token != "" {
+					attachURL += "/?token=" + url.QueryEscape(ctx.token)
+				}
+				return nil, nil, nil, attachURL, true, nil
+			}
+		}
+		return nil, nil, nil, "", false, err
 	}
 
 	eng, err := app.NewEngine(ctx.paths)
 	if err != nil {
-		return nil, nil, "", err
+		lock.Release()
+		return nil, nil, nil, "", false, err
 	}
 	if err := eng.Start(context.Background()); err != nil {
 		_ = eng.Shutdown()
-		return nil, nil, "", err
+		lock.Release()
+		return nil, nil, nil, "", false, err
 	}
 
 	srv := api.NewServer(eng, ui.FS())
-	listenAddr := strings.TrimSpace(*listen)
+	listenAddr := strings.TrimSpace(listenOverride)
 	if listenAddr == "" {
 		listenAddr = eng.Config().API.Listen
 	}
 	bound, err := srv.Start(listenAddr)
 	if err != nil {
 		_ = eng.Shutdown()
-		return nil, nil, "", err
+		lock.Release()
+		return nil, nil, nil, "", false, err
 	}
 	uiURL := "http://" + bound
 	if tok := strings.TrimSpace(eng.Config().API.Token); tok != "" {
 		uiURL += "/?token=" + url.QueryEscape(tok)
 	}
-	return eng, srv, uiURL, nil
+	return lock, eng, srv, uiURL, false, nil
 }
 
 func cmdStatus(ctx *cliContext) int {
 	var snap app.StatusSnapshot
-	if err := ctx.apiDo(http.MethodGet, "/api/status", nil, &snap); err == nil {
+	err := ctx.apiDo(http.MethodGet, "/api/status", nil, &snap)
+	if err == nil {
 		if ctx.jsonOut {
 			return printJSON(snap)
 		}
@@ -254,7 +331,8 @@ func cmdStatus(ctx *cliContext) int {
 		if snap.Core.Running {
 			coreStr = fmt.Sprintf("running (sing-box %s, pid %d)", snap.Core.Version, snap.Core.PID)
 		}
-		fmt.Printf("HS-PRX v%s | core: %s | routing: %s\n", snap.Version, coreStr, snap.Routing.Mode)
+		fmt.Printf("HS-PRX v%s | core: %s | routing: %s | remote_dns: %v\n",
+			snap.Version, coreStr, snap.Routing.Mode, snap.Core.RemoteDNSEnabled)
 		if len(snap.CriticalDown) > 0 {
 			fmt.Printf("CRITICAL ALL DOWN: %s\n", strings.Join(snap.CriticalDown, ", "))
 		}
@@ -271,17 +349,19 @@ func cmdStatus(ctx *cliContext) int {
 		}
 		return 0
 	}
+	if !isDaemonUnreachable(err) {
+		return fail(err)
+	}
 
-	// Offline fallback from local config file.
 	cfg, err := ctx.store.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		return 1
+		return fail(err)
 	}
 	if ctx.jsonOut {
 		return printJSON(map[string]any{
 			"running":   false,
 			"routing":   cfg.Routing.Mode,
+			"dns":       cfg.DNS,
 			"endpoints": len(cfg.Endpoints),
 			"nodes":     len(cfg.Nodes),
 			"config":    ctx.paths.ConfigFile,
@@ -299,7 +379,8 @@ func cmdNode(ctx *cliContext, args []string) int {
 	switch args[0] {
 	case "ls", "list":
 		var list []app.NodeRuntime
-		if err := ctx.apiDo(http.MethodGet, "/api/nodes", nil, &list); err == nil {
+		err := ctx.apiDo(http.MethodGet, "/api/nodes", nil, &list)
+		if err == nil {
 			if ctx.jsonOut {
 				return printJSON(list)
 			}
@@ -316,15 +397,15 @@ func cmdNode(ctx *cliContext, args []string) int {
 			}
 			return 0
 		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
 		cfg, err := ctx.store.Load()
 		if err != nil {
 			return fail(err)
 		}
 		if ctx.jsonOut {
-			for i := range cfg.Nodes {
-				cfg.Nodes[i].Password = ""
-			}
-			return printJSON(cfg.Nodes)
+			return printJSON(cfg.Redacted().Nodes)
 		}
 		for _, n := range cfg.Nodes {
 			fmt.Printf("%-14s %-18s %s:%d\n", n.ID, n.Name, n.Server, n.Port)
@@ -366,10 +447,13 @@ func cmdNode(ctx *cliContext, args []string) int {
 			"bind_endpoint_id": *bind,
 		}
 		var created config.Node
-		if err := ctx.apiDo(http.MethodPost, "/api/nodes", payload, &created); err == nil {
+		err := ctx.apiDo(http.MethodPost, "/api/nodes", payload, &created)
+		if err == nil {
 			return printResult(ctx, created, fmt.Sprintf("added node %s (%s)", created.ID, created.Name))
 		}
-		// Offline fallback.
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
 		node := config.Node{
 			ID:          config.NewID("node"),
 			Name:        *name,
@@ -385,10 +469,16 @@ func cmdNode(ctx *cliContext, args []string) int {
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			c.Nodes = append(c.Nodes, node)
 			if *bind != "" {
+				found := false
 				for i := range c.Endpoints {
 					if c.Endpoints[i].ID == *bind {
 						c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, node.ID)
+						found = true
+						break
 					}
+				}
+				if !found {
+					return fmt.Errorf("bind endpoint %q not found", *bind)
 				}
 			}
 			return nil
@@ -418,16 +508,18 @@ func cmdNode(ctx *cliContext, args []string) int {
 			input = string(b)
 		}
 		var resp map[string]any
-		if err := ctx.apiDo(http.MethodPost, "/api/nodes/import", map[string]string{
+		err := ctx.apiDo(http.MethodPost, "/api/nodes/import", map[string]string{
 			"input":            input,
 			"bind_endpoint_id": *bind,
-		}, &resp); err == nil {
+		}, &resp)
+		if err == nil {
 			return printResult(ctx, resp, fmt.Sprintf("imported %v node(s)", resp["count"]))
 		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
 
-		// Offline fallback.
 		var nodes []config.Node
-		var err error
 		if strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://") {
 			nodes, err = config.FetchSubscription(context.Background(), input, &http.Client{Timeout: 20 * time.Second})
 		} else {
@@ -439,12 +531,18 @@ func cmdNode(ctx *cliContext, args []string) int {
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			c.Nodes = append(c.Nodes, nodes...)
 			if *bind != "" {
+				found := false
 				for i := range c.Endpoints {
 					if c.Endpoints[i].ID == *bind {
 						for _, n := range nodes {
 							c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, n.ID)
 						}
+						found = true
+						break
 					}
+				}
+				if !found {
+					return fmt.Errorf("bind endpoint %q not found", *bind)
 				}
 			}
 			return nil
@@ -463,8 +561,12 @@ func cmdNode(ctx *cliContext, args []string) int {
 		}
 		id := args[1]
 		var resp map[string]any
-		if err := ctx.apiDo(http.MethodDelete, "/api/nodes/"+url.PathEscape(id), nil, &resp); err == nil {
+		err := ctx.apiDo(http.MethodDelete, "/api/nodes/"+url.PathEscape(id), nil, &resp)
+		if err == nil {
 			return printResult(ctx, resp, "deleted node "+id)
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
 		}
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			idx := -1
@@ -518,7 +620,8 @@ func cmdPort(ctx *cliContext, args []string) int {
 	switch args[0] {
 	case "ls", "list":
 		var list []app.EndpointRuntime
-		if err := ctx.apiDo(http.MethodGet, "/api/endpoints", nil, &list); err == nil {
+		err := ctx.apiDo(http.MethodGet, "/api/endpoints", nil, &list)
+		if err == nil {
 			if ctx.jsonOut {
 				return printJSON(list)
 			}
@@ -529,15 +632,15 @@ func cmdPort(ctx *cliContext, args []string) int {
 			}
 			return 0
 		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
 		cfg, err := ctx.store.Load()
 		if err != nil {
 			return fail(err)
 		}
 		if ctx.jsonOut {
-			for i := range cfg.Endpoints {
-				cfg.Endpoints[i].Auth.Password = ""
-			}
-			return printJSON(cfg.Endpoints)
+			return printJSON(cfg.Redacted().Endpoints)
 		}
 		for _, ep := range cfg.Endpoints {
 			fmt.Printf("%-14s %-12s %s:%d %-6s auth=%v queue=%v\n",
@@ -554,7 +657,7 @@ func cmdPort(ctx *cliContext, args []string) int {
 		authUser := fs.String("auth-user", "", "auth username")
 		authPass := fs.String("auth-pass", "", "auth password")
 		nodes := fs.String("nodes", "", "comma-separated ordered node IDs")
-		if err := fs.Parse(args[1:]); err != nil {
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 			return 2
 		}
 		var nids []string
@@ -580,8 +683,12 @@ func cmdPort(ctx *cliContext, args []string) int {
 			Enabled: true,
 		}
 		var created config.Endpoint
-		if err := ctx.apiDo(http.MethodPost, "/api/endpoints", ep, &created); err == nil {
+		err := ctx.apiDo(http.MethodPost, "/api/endpoints", ep, &created)
+		if err == nil {
 			return printResult(ctx, created, fmt.Sprintf("added port %s (%s:%d)", created.ID, created.Listen, created.Port))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
 		}
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			c.Endpoints = append(c.Endpoints, ep)
@@ -607,11 +714,11 @@ func cmdPort(ctx *cliContext, args []string) int {
 		authPass := fs.String("auth-pass", "", "")
 		authEnabled := fs.String("auth-enabled", "", "true | false")
 		enabled := fs.String("enabled", "", "true | false")
-		if err := fs.Parse(args[2:]); err != nil {
+		if err := parseFlagsFlexible(fs, args[2:], nil); err != nil {
 			return 2
 		}
 
-		applyEP := func(ep *config.Endpoint) {
+		applyEP := func(ep *config.Endpoint) error {
 			if *name != "" {
 				ep.Name = *name
 			}
@@ -632,31 +739,51 @@ func cmdPort(ctx *cliContext, args []string) int {
 				ep.Auth.Password = *authPass
 			}
 			if *authEnabled != "" {
-				ep.Auth.Enabled = strings.EqualFold(*authEnabled, "true") || *authEnabled == "on" || *authEnabled == "1"
+				v, err := parseStrictBool(*authEnabled)
+				if err != nil {
+					return fmt.Errorf("--auth-enabled: %w", err)
+				}
+				ep.Auth.Enabled = v
+				if !v {
+					ep.Auth.Password = ""
+				}
 			}
 			if *enabled != "" {
-				ep.Enabled = strings.EqualFold(*enabled, "true") || *enabled == "on" || *enabled == "1"
+				v, err := parseStrictBool(*enabled)
+				if err != nil {
+					return fmt.Errorf("--enabled: %w", err)
+				}
+				ep.Enabled = v
 			}
+			return nil
 		}
 
 		var cfg config.Config
-		if err := ctx.apiDo(http.MethodGet, "/api/config", nil, &cfg); err == nil {
+		err := ctx.apiDo(http.MethodGet, "/api/config", nil, &cfg)
+		if err == nil {
 			ep, ok := cfg.FindEndpoint(id)
 			if !ok {
 				return fail(fmt.Errorf("endpoint %q not found", id))
 			}
-			applyEP(&ep)
+			if err := applyEP(&ep); err != nil {
+				return fail(err)
+			}
 			var updated config.Endpoint
 			if err := ctx.apiDo(http.MethodPut, "/api/endpoints/"+url.PathEscape(id), ep, &updated); err != nil {
 				return fail(err)
 			}
 			return printResult(ctx, updated, fmt.Sprintf("updated port %s (%s:%d)", updated.ID, updated.Listen, updated.Port))
 		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
 		var out config.Endpoint
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == id {
-					applyEP(&c.Endpoints[i])
+					if err := applyEP(&c.Endpoints[i]); err != nil {
+						return err
+					}
 					out = c.Endpoints[i]
 					return nil
 				}
@@ -695,7 +822,8 @@ func cmdPort(ctx *cliContext, args []string) int {
 		}
 
 		var cfg config.Config
-		if err := ctx.apiDo(http.MethodGet, "/api/config", nil, &cfg); err == nil {
+		err := ctx.apiDo(http.MethodGet, "/api/config", nil, &cfg)
+		if err == nil {
 			ep, ok := cfg.FindEndpoint(epID)
 			if !ok {
 				return fail(fmt.Errorf("endpoint %q not found", epID))
@@ -706,6 +834,9 @@ func cmdPort(ctx *cliContext, args []string) int {
 				return fail(err)
 			}
 			return printResult(ctx, updated, fmt.Sprintf("bound %d node(s) to %s", len(updated.NodeIDs), epID))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
 		}
 		var out config.Endpoint
 		if err := ctx.mutateOffline(func(c *config.Config) error {
@@ -743,8 +874,12 @@ func cmdPort(ctx *cliContext, args []string) int {
 		}
 		id := args[1]
 		var resp map[string]any
-		if err := ctx.apiDo(http.MethodDelete, "/api/endpoints/"+url.PathEscape(id), nil, &resp); err == nil {
+		err := ctx.apiDo(http.MethodDelete, "/api/endpoints/"+url.PathEscape(id), nil, &resp)
+		if err == nil {
 			return printResult(ctx, resp, "deleted port "+id)
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
 		}
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			for i, ep := range c.Endpoints {
@@ -768,7 +903,11 @@ func cmdPort(ctx *cliContext, args []string) int {
 func cmdRouting(ctx *cliContext, args []string) int {
 	if len(args) == 0 || args[0] == "get" {
 		var rt config.RoutingConfig
-		if err := ctx.apiDo(http.MethodGet, "/api/routing", nil, &rt); err != nil {
+		err := ctx.apiDo(http.MethodGet, "/api/routing", nil, &rt)
+		if err != nil {
+			if !isDaemonUnreachable(err) {
+				return fail(err)
+			}
 			cfg, loadErr := ctx.store.Load()
 			if loadErr != nil {
 				return fail(loadErr)
@@ -849,7 +988,8 @@ func cmdRouting(ctx *cliContext, args []string) int {
 
 func mutateRouting(ctx *cliContext, fn func(*config.RoutingConfig) error) int {
 	var rt config.RoutingConfig
-	if err := ctx.apiDo(http.MethodGet, "/api/routing", nil, &rt); err == nil {
+	err := ctx.apiDo(http.MethodGet, "/api/routing", nil, &rt)
+	if err == nil {
 		if err := fn(&rt); err != nil {
 			return fail(err)
 		}
@@ -858,6 +998,9 @@ func mutateRouting(ctx *cliContext, fn func(*config.RoutingConfig) error) int {
 			return fail(err)
 		}
 		return printResult(ctx, saved, "routing updated: mode="+saved.Mode)
+	}
+	if !isDaemonUnreachable(err) {
+		return fail(err)
 	}
 	var out config.RoutingConfig
 	if err := ctx.mutateOffline(func(c *config.Config) error {
@@ -872,16 +1015,110 @@ func mutateRouting(ctx *cliContext, fn func(*config.RoutingConfig) error) int {
 	return printResult(ctx, out, "routing updated (offline): mode="+out.Mode)
 }
 
+func cmdDNS(ctx *cliContext, args []string) int {
+	if len(args) == 0 || args[0] == "get" {
+		var d config.DNSConfig
+		err := ctx.apiDo(http.MethodGet, "/api/dns", nil, &d)
+		if err != nil {
+			if !isDaemonUnreachable(err) {
+				return fail(err)
+			}
+			cfg, loadErr := ctx.store.Load()
+			if loadErr != nil {
+				return fail(loadErr)
+			}
+			d = cfg.DNS
+		}
+		if ctx.jsonOut {
+			return printJSON(d)
+		}
+		fmt.Printf("remote=%s direct=%s strategy=%s hijack=%v resolve_for_ip_rules=%v\n",
+			d.RemoteDNS, d.DirectDNS, d.Strategy, d.HijackDNS, d.ResolveForIPRules)
+		return 0
+	}
+	if args[0] != "set" {
+		fmt.Fprintln(os.Stderr, "usage: hs-prx dns <get|set> [--remote ...] [--direct ...] [--strategy ...] [--hijack true|false]")
+		return 2
+	}
+	fs := flag.NewFlagSet("dns set", flag.ContinueOnError)
+	remote := fs.String("remote", "", "remote encrypted DNS (via proxy)")
+	direct := fs.String("direct", "", "direct DNS (local or IP/DoH)")
+	strategy := fs.String("strategy", "", "prefer_ipv4 | ipv4_only | prefer_ipv6")
+	hijack := fs.String("hijack", "", "true | false")
+	resolveIP := fs.String("resolve-ip", "", "true | false")
+	if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+		return 2
+	}
+
+	apply := func(d *config.DNSConfig) error {
+		if *remote != "" {
+			d.RemoteDNS = *remote
+		}
+		if *direct != "" {
+			d.DirectDNS = *direct
+		}
+		if *strategy != "" {
+			d.Strategy = *strategy
+		}
+		if *hijack != "" {
+			v, err := parseStrictBool(*hijack)
+			if err != nil {
+				return fmt.Errorf("--hijack: %w", err)
+			}
+			d.HijackDNS = v
+		}
+		if *resolveIP != "" {
+			v, err := parseStrictBool(*resolveIP)
+			if err != nil {
+				return fmt.Errorf("--resolve-ip: %w", err)
+			}
+			d.ResolveForIPRules = v
+		}
+		return nil
+	}
+
+	var cur config.DNSConfig
+	err := ctx.apiDo(http.MethodGet, "/api/dns", nil, &cur)
+	if err == nil {
+		if err := apply(&cur); err != nil {
+			return fail(err)
+		}
+		var saved config.DNSConfig
+		if err := ctx.apiDo(http.MethodPut, "/api/dns", cur, &saved); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, saved, "DNS updated: remote="+saved.RemoteDNS)
+	}
+	if !isDaemonUnreachable(err) {
+		return fail(err)
+	}
+	var saved config.DNSConfig
+	if err := ctx.mutateOffline(func(c *config.Config) error {
+		if err := apply(&c.DNS); err != nil {
+			return err
+		}
+		saved = c.DNS
+		return nil
+	}); err != nil {
+		return fail(err)
+	}
+	return printResult(ctx, saved, "DNS updated (offline): remote="+saved.RemoteDNS)
+}
+
 func cmdUpdate(ctx *cliContext, args []string) int {
 	if len(args) == 0 || args[0] == "status" {
 		var resp map[string]any
-		if err := ctx.apiDo(http.MethodGet, "/api/updates", nil, &resp); err == nil {
+		err := ctx.apiDo(http.MethodGet, "/api/updates", nil, &resp)
+		if err == nil {
 			if ctx.jsonOut {
 				return printJSON(resp)
 			}
 			b, _ := json.MarshalIndent(resp, "", "  ")
 			fmt.Println(string(b))
 			return 0
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
 		}
 		cfg, err := ctx.store.Load()
 		if err != nil {
@@ -908,23 +1145,24 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 	fs := flag.NewFlagSet("update "+target, flag.ContinueOnError)
 	autoFlag := fs.String("auto", "", "on | off")
 	interval := fs.Int("interval", 0, "auto-update interval in hours")
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 		return 2
 	}
+	if *interval < 0 {
+		return fail(errors.New("--interval must be positive"))
+	}
 
-	// If --auto or --interval specified, update independent auto-update config.
 	if *autoFlag != "" || *interval > 0 {
 		applyUpd := func(u *config.UpdateConfig) error {
 			if *autoFlag != "" {
-				on := strings.EqualFold(*autoFlag, "on") || strings.EqualFold(*autoFlag, "true") || *autoFlag == "1"
-				off := strings.EqualFold(*autoFlag, "off") || strings.EqualFold(*autoFlag, "false") || *autoFlag == "0"
-				if !on && !off {
-					return fmt.Errorf("invalid --auto value %q (use on|off)", *autoFlag)
+				v, err := parseStrictBool(*autoFlag)
+				if err != nil {
+					return fmt.Errorf("--auto: %w", err)
 				}
 				if target == "core" {
-					u.CoreAutoUpdate = on
+					u.CoreAutoUpdate = v
 				} else {
-					u.RulesAutoUpdate = on
+					u.RulesAutoUpdate = v
 				}
 			}
 			if *interval > 0 {
@@ -940,7 +1178,8 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 		var cur struct {
 			Config config.UpdateConfig `json:"config"`
 		}
-		if err := ctx.apiDo(http.MethodGet, "/api/updates", nil, &cur); err == nil {
+		err := ctx.apiDo(http.MethodGet, "/api/updates", nil, &cur)
+		if err == nil {
 			if err := applyUpd(&cur.Config); err != nil {
 				return fail(err)
 			}
@@ -949,6 +1188,9 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 				return fail(err)
 			}
 			return printResult(ctx, saved, fmt.Sprintf("updated %s auto-update settings", target))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
 		}
 		var savedCfg config.UpdateConfig
 		if err := ctx.mutateOffline(func(c *config.Config) error {
@@ -963,11 +1205,14 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 		return printResult(ctx, savedCfg, fmt.Sprintf("updated %s auto-update settings (offline)", target))
 	}
 
-	// Trigger immediate update via daemon if running, else run updater directly offline.
 	if target == "core" {
 		var res updater.CoreResult
-		if err := ctx.apiDo(http.MethodPost, "/api/updates/core", nil, &res); err == nil {
+		err := ctx.apiDo(http.MethodPost, "/api/updates/core", nil, &res)
+		if err == nil {
 			return printResult(ctx, res, fmt.Sprintf("sing-box %s (updated=%v)", res.Version, res.Updated))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
 		}
 		cfg, err := ctx.store.Load()
 		if err != nil {
@@ -982,8 +1227,12 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 	}
 
 	var res updater.RulesResult
-	if err := ctx.apiDo(http.MethodPost, "/api/updates/rules", nil, &res); err == nil {
+	err := ctx.apiDo(http.MethodPost, "/api/updates/rules", nil, &res)
+	if err == nil {
 		return printResult(ctx, res, fmt.Sprintf("rules updated=%v files=%d", res.Updated, len(res.Files)))
+	}
+	if !isDaemonUnreachable(err) {
+		return fail(err)
 	}
 	cfg, err := ctx.store.Load()
 	if err != nil {
@@ -1006,7 +1255,7 @@ func cmdAlerts(ctx *cliContext, args []string) int {
 	case "test":
 		fs := flag.NewFlagSet("alerts test", flag.ContinueOnError)
 		critical := fs.Bool("critical", false, "trigger critical all-nodes-down popup")
-		if err := fs.Parse(args[1:]); err != nil {
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"critical": true}); err != nil {
 			return 2
 		}
 		var ev notify.Event
@@ -1018,7 +1267,7 @@ func cmdAlerts(ctx *cliContext, args []string) int {
 	case "events":
 		fs := flag.NewFlagSet("alerts events", flag.ContinueOnError)
 		limit := fs.Int("limit", 30, "max events")
-		if err := fs.Parse(args[1:]); err != nil {
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 			return 2
 		}
 		var evs []notify.Event
@@ -1044,31 +1293,58 @@ func cmdDaemon(ctx *cliContext, args []string) int {
 	}
 	switch args[0] {
 	case "install":
+		fs := flag.NewFlagSet("daemon install", flag.ContinueOnError)
+		mode := fs.String("mode", "serve", "serve | app")
+		system := fs.Bool("system", false, "Linux: install system-wide /etc/systemd/system unit (requires root)")
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
+			return 2
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			return fail(err)
 		}
-		info, err := daemon.Install(exe, ctx.paths)
+		info, err := daemon.Install(exe, ctx.paths, daemon.InstallOptions{Mode: *mode, System: *system})
 		if err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, info, fmt.Sprintf("installed daemon (%s): %s", info.Platform, info.ServiceFile))
+		msg := fmt.Sprintf("installed daemon (%s, mode=%s, reboot_ready=%v): %s", info.Platform, info.Mode, info.RebootReady, info.ServiceFile)
+		if info.Warning != "" {
+			msg += "\nwarning: " + info.Warning
+		}
+		return printResult(ctx, info, msg)
+
 	case "uninstall":
-		info, err := daemon.Uninstall()
+		fs := flag.NewFlagSet("daemon uninstall", flag.ContinueOnError)
+		system := fs.Bool("system", false, "Linux: remove system-wide unit")
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
+			return 2
+		}
+		info, err := daemon.Uninstall(*system)
 		if err != nil {
 			return fail(err)
 		}
 		return printResult(ctx, info, "uninstalled daemon")
+
 	case "status":
-		info, err := daemon.Status()
+		fs := flag.NewFlagSet("daemon status", flag.ContinueOnError)
+		system := fs.Bool("system", false, "Linux: check system-wide unit")
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
+			return 2
+		}
+		info, err := daemon.Status(*system)
 		if err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, info, fmt.Sprintf("installed=%v running=%v file=%s", info.Installed, info.Running, info.ServiceFile))
+		msg := fmt.Sprintf("installed=%v running=%v reboot_ready=%v file=%s", info.Installed, info.Running, info.RebootReady, info.ServiceFile)
+		if info.Warning != "" {
+			msg += "\nwarning: " + info.Warning
+		}
+		return printResult(ctx, info, msg)
+
 	case "logs":
 		fs := flag.NewFlagSet("daemon logs", flag.ContinueOnError)
 		lines := fs.Int("n", 100, "lines to display")
-		if err := fs.Parse(args[1:]); err != nil {
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 			return 2
 		}
 		text, err := daemon.TailLogs(ctx.paths, *lines)
@@ -1112,7 +1388,7 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	client := &http.Client{
 		Timeout: 120 * time.Second,
 		Transport: &http.Transport{
-			Proxy: nil, // Never route localhost control API through system proxy.
+			Proxy: nil,
 		},
 	}
 	req, err := http.NewRequest(method, c.apiURL+path, r)
@@ -1137,14 +1413,31 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errBody map[string]string
 		if json.Unmarshal(data, &errBody) == nil && errBody["error"] != "" {
-			return errors.New(errBody["error"])
+			return &apiHTTPError{StatusCode: resp.StatusCode, Message: errBody["error"]}
 		}
-		return fmt.Errorf("API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+		return &apiHTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))}
 	}
 	if out != nil && len(data) > 0 {
 		return json.Unmarshal(data, out)
 	}
 	return nil
+}
+
+// isDaemonUnreachable returns true ONLY for transport/dial errors when the daemon is not running,
+// never for HTTP 4xx/5xx API responses (e.g. 401 unauthorized or 400 validation errors).
+func isDaemonUnreachable(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *apiHTTPError
+	if errors.As(err, &httpErr) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Timeout() {
+		return false
+	}
+	return true
 }
 
 func (c *cliContext) mutateOffline(fn func(*config.Config) error) error {
@@ -1156,6 +1449,17 @@ func (c *cliContext) mutateOffline(fn func(*config.Config) error) error {
 		return err
 	}
 	return c.store.Save(cfg)
+}
+
+func parseStrictBool(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "on", "1", "yes":
+		return true, nil
+	case "false", "off", "0", "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean %q (use true|false|on|off)", raw)
+	}
 }
 
 func parseFlagsFlexible(fs *flag.FlagSet, args []string, boolFlags map[string]bool) error {
@@ -1211,15 +1515,16 @@ Usage:
   hs-prx [command] [--json] [--api http://127.0.0.1:23330]
 
 Commands:
-  app                         Launch desktop tray & window app
+  app [--minimized]           Launch desktop tray & window app (attaches if daemon running)
   serve [--listen addr]       Run proxy engine, API and embedded Web UI
-  status                      Show core, port, node and routing status
+  status                      Show core, port, node, DNS and routing status
   node <ls|add|import|rm|probe>
   port <ls|add|set|bind|use|rm>
   routing <get|mode|add|rm>
+  dns <get|set>               Configure leak-free split remote/direct DNS
   update <status|core|rules>  Manage independent core & rules updates
   alerts <test|events>        Test notifications or inspect alert history
-  daemon <install|uninstall|status|logs>
+  daemon <install|uninstall|status|logs> [--mode serve|app] [--system]
   version                     Print version and build mode
 `)
 }

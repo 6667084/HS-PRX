@@ -34,12 +34,13 @@ HS-PRX 的所有能力均同时暴露为命令行（CLI）与本地 HTTP JSON AP
 | `hs-prx routing mode <bypass_cn\|whitelist\|blacklist>` | 切换路由模式 |
 | `hs-prx routing add <whitelist\|blacklist\|block> <pattern>` | 添加路由规则 |
 | `hs-prx routing rm <whitelist\|blacklist\|block> <pattern>` | 移除路由规则 |
+| `hs-prx dns get\|set [--remote ...] [--direct ...] [--hijack true\|false]` | 读写防泄露分流 DNS 配置 |
 | `hs-prx update status [--json]` | 查看内核与规则版本及自动更新开关 |
 | `hs-prx update core [--auto on\|off] [--interval 24]` | 立即更新 `sing-box` 内核或开关自动更新 |
 | `hs-prx update rules [--auto on\|off] [--interval 24]` | 立即更新 `.srs` 规则集或开关自动更新 |
 | `hs-prx alerts test [--critical]` | 发送测试提醒（普通通知或全节点故障强弹窗） |
 | `hs-prx alerts events [--limit 50] [--json]` | 查看最近故障转移、恢复与更新事件 |
-| `hs-prx daemon install\|uninstall\|status\|logs` | 管理 macOS `launchd` / Linux `systemd --user` 后台服务 |
+| `hs-prx daemon install\|uninstall\|status\|logs [--mode serve\|app] [--system]` | 管理 macOS `launchd` / Linux `systemd`（含 `linger`）开机自启服务 |
 | `hs-prx version [--json]` | 输出版本、构建模式与平台信息 |
 
 ### 2. 本地 REST & SSE API

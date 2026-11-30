@@ -7,13 +7,15 @@ extern void hsPrxDarwinSetRoutingMode(char *mode);
 extern void hsPrxDarwinProbeNow(void);
 extern void hsPrxDarwinOnQuit(void);
 
-@interface HSPrxAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@interface HSPrxAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate>
 @property (strong, nonatomic) NSWindow *window;
 @property (strong, nonatomic) WKWebView *webView;
 @property (strong, nonatomic) NSStatusItem *statusItem;
 @property (copy, nonatomic) NSString *initialURL;
 @property (copy, nonatomic) NSString *windowTitle;
+@property (assign, nonatomic) BOOL startMinimized;
 @property (assign, nonatomic) BOOL quitting;
+@property (assign, nonatomic) BOOL alertOpen;
 - (void)showMainWindow:(id)sender;
 - (void)updateTrayWithBadge:(NSString *)badge lines:(NSString *)lines routeMode:(NSString *)mode lang:(NSString *)lang;
 - (void)showCriticalTitle:(NSString *)title message:(NSString *)message;
@@ -45,7 +47,6 @@ static HSPrxAppDelegate *gDelegate = nil;
     [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
     [editMenuItem setSubmenu:editMenu];
 
-    // Window menu (Cmd+W hides to menu bar).
     NSMenuItem *winMenuItem = [[NSMenuItem alloc] init];
     [menubar addItem:winMenuItem];
     NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
@@ -58,7 +59,7 @@ static HSPrxAppDelegate *gDelegate = nil;
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self setupMainMenu];
 
-    NSRect frame = NSMakeRect(0, 0, 1020, 680);
+    NSRect frame = NSMakeRect(0, 0, 1040, 700);
     NSWindowStyleMask style = NSWindowStyleMaskTitled |
                               NSWindowStyleMaskClosable |
                               NSWindowStyleMaskMiniaturizable |
@@ -76,6 +77,7 @@ static HSPrxAppDelegate *gDelegate = nil;
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     self.webView = [[WKWebView alloc] initWithFrame:self.window.contentView.bounds configuration:cfg];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.webView.navigationDelegate = self;
     [self.window.contentView addSubview:self.webView];
 
     if (self.initialURL.length > 0) {
@@ -88,7 +90,22 @@ static HSPrxAppDelegate *gDelegate = nil;
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     [self updateTrayWithBadge:@"stopped" lines:@"HS-PRX" routeMode:@"bypass_cn" lang:@"zh"];
 
-    [self showMainWindow:nil];
+    if (!self.startMinimized) {
+        [self showMainWindow:nil];
+    }
+}
+
+// Restrict WKWebView navigation strictly to localhost/loopback UI origin.
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    NSURL *u = navigationAction.request.URL;
+    NSString *host = u.host.lowercaseString;
+    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] || [host isEqualToString:@"::1"]) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyCancel);
 }
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
@@ -123,9 +140,14 @@ static HSPrxAppDelegate *gDelegate = nil;
 }
 
 - (void)quitApp:(id)sender {
+    if (self.quitting) return;
     self.quitting = YES;
-    hsPrxDarwinOnQuit();
-    [NSApp terminate:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        hsPrxDarwinOnQuit();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp terminate:nil];
+        });
+    });
 }
 
 - (void)updateTrayWithBadge:(NSString *)badge lines:(NSString *)lines routeMode:(NSString *)mode lang:(NSString *)lang {
@@ -198,6 +220,8 @@ static HSPrxAppDelegate *gDelegate = nil;
 }
 
 - (void)showCriticalTitle:(NSString *)title message:(NSString *)message {
+    if (self.alertOpen) return;
+    self.alertOpen = YES;
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleCritical;
@@ -205,50 +229,58 @@ static HSPrxAppDelegate *gDelegate = nil;
     alert.informativeText = message ?: @"";
     [alert addButtonWithTitle:@"OK"];
     [alert runModal];
+    self.alertOpen = NO;
 }
 
 @end
 
-void hs_prx_darwin_run(const char *url, const char *title) {
+void hs_prx_darwin_run(const char *url, const char *title, int minimized) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         gDelegate = [[HSPrxAppDelegate alloc] init];
         gDelegate.initialURL = url ? [NSString stringWithUTF8String:url] : @"";
         gDelegate.windowTitle = title ? [NSString stringWithUTF8String:title] : @"HS-PRX";
+        gDelegate.startMinimized = (minimized != 0);
         [NSApp setDelegate:gDelegate];
         [NSApp run];
     }
 }
 
 void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *lang) {
-    NSString *sBadge = badge ? [NSString stringWithUTF8String:badge] : @"stopped";
-    NSString *sLines = lines ? [NSString stringWithUTF8String:lines] : @"HS-PRX";
-    NSString *sMode = routeMode ? [NSString stringWithUTF8String:routeMode] : @"bypass_cn";
-    NSString *sLang = lang ? [NSString stringWithUTF8String:lang] : @"zh";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gDelegate) {
-            [gDelegate updateTrayWithBadge:sBadge lines:sLines routeMode:sMode lang:sLang];
-        }
-    });
+    @autoreleasepool {
+        NSString *sBadge = badge ? [NSString stringWithUTF8String:badge] : @"stopped";
+        NSString *sLines = lines ? [NSString stringWithUTF8String:lines] : @"HS-PRX";
+        NSString *sMode = routeMode ? [NSString stringWithUTF8String:routeMode] : @"bypass_cn";
+        NSString *sLang = lang ? [NSString stringWithUTF8String:lang] : @"zh";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gDelegate) {
+                [gDelegate updateTrayWithBadge:sBadge lines:sLines routeMode:sMode lang:sLang];
+            }
+        });
+    }
 }
 
 void hs_prx_darwin_show_critical(const char *title, const char *message) {
-    NSString *sTitle = title ? [NSString stringWithUTF8String:title] : @"HS-PRX";
-    NSString *sMsg = message ? [NSString stringWithUTF8String:message] : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gDelegate) {
-            [gDelegate showCriticalTitle:sTitle message:sMsg];
-        }
-    });
+    @autoreleasepool {
+        NSString *sTitle = title ? [NSString stringWithUTF8String:title] : @"HS-PRX";
+        NSString *sMsg = message ? [NSString stringWithUTF8String:message] : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gDelegate) {
+                [gDelegate showCriticalTitle:sTitle message:sMsg];
+            }
+        });
+    }
 }
 
 void hs_prx_darwin_quit(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (gDelegate) {
-            [gDelegate quitApp:nil];
-        } else {
-            [NSApp terminate:nil];
-        }
-    });
+    @autoreleasepool {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gDelegate) {
+                [gDelegate quitApp:nil];
+            } else {
+                [NSApp terminate:nil];
+            }
+        });
+    }
 }

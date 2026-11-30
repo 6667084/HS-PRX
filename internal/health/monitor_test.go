@@ -177,3 +177,69 @@ func TestFailoverAllDownAndAutoRecovery(t *testing.T) {
 		t.Fatalf("expected >=5 webhook events (2 failover + 1 all_down + 2 recovery), got %d", len(webhookEvents))
 	}
 }
+
+func TestDownHysteresisAndManualPinAndCoreNotRunningIgnored(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "Node-1", Server: "1.1.1.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n2", Name: "Node-2", Server: "2.2.2.2", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].NodeIDs = []string{"n1", "n2"}
+	cfg.Health.FailThreshold = 2
+	cfg.Health.RecoverThreshold = 2
+	cfg.Health.AutoRecover = true
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n1": true, "n2": true},
+		lat: map[string]int64{"n1": 20, "n2": 30},
+	}
+	switcher := &fakeSwitcher{selected: map[string]string{"ep-default": "n1"}}
+	disp := notify.NewDispatcher()
+	disp.SetSuppressOS(true)
+	mon := NewMonitor(cfg, prober, switcher, disp)
+	ctx := context.Background()
+
+	mon.ProbeAll(ctx)
+
+	// Take n1 Down.
+	prober.set("n1", false, 0)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	if mon.NodeStatuses()["n1"].Status != StatusDown {
+		t.Fatalf("expected n1 down")
+	}
+
+	// Flap: 1 OK (< recover_threshold=2) followed by 1 Fail MUST keep n1 Down (never degrade to Degraded!).
+	prober.set("n1", true, 20)
+	mon.ProbeAll(ctx)
+	prober.set("n1", false, 0)
+	mon.ProbeAll(ctx)
+	if st := mon.NodeStatuses()["n1"].Status; st != StatusDown {
+		t.Fatalf("hysteresis broken: flapping down node became %s", st)
+	}
+
+	// Bring n1 back healthy (2 OKs).
+	prober.set("n1", true, 20)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	if mon.EndpointStatuses()["ep-default"].ActiveNodeID != "n1" {
+		t.Fatalf("expected recovery to n1")
+	}
+
+	// ManualSelect n2 pins n2 so AutoRecover doesn't immediately revert while n2 is healthy.
+	if err := mon.ManualSelect(ctx, "ep-default", "n2"); err != nil {
+		t.Fatalf("ManualSelect failed: %v", err)
+	}
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n2" {
+		t.Fatalf("manual pin broken: expected n2 to stay active, got %s", got)
+	}
+
+	// When pinned n2 fails twice, HA failover overrides manual pin and switches to healthy n1!
+	prober.set("n2", false, 0)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n1" {
+		t.Fatalf("expected failover from failed manual node n2 -> n1, got %s", got)
+	}
+}

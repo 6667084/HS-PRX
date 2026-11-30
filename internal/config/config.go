@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -28,6 +32,9 @@ const (
 
 	BlacklistActionProxy = "proxy"
 	BlacklistActionBlock = "block"
+
+	DefaultRemoteDNS = "https://1.1.1.1/dns-query"
+	DefaultDirectDNS = "local"
 )
 
 type Config struct {
@@ -37,6 +44,7 @@ type Config struct {
 	Nodes     []Node        `json:"nodes"`
 	Endpoints []Endpoint    `json:"endpoints"`
 	Routing   RoutingConfig `json:"routing"`
+	DNS       DNSConfig     `json:"dns"`
 	Health    HealthConfig  `json:"health"`
 	Alerts    AlertConfig   `json:"alerts"`
 	Updates   UpdateConfig  `json:"updates"`
@@ -87,6 +95,14 @@ type RoutingConfig struct {
 	Whitelist       []string `json:"whitelist"`
 	Blacklist       []string `json:"blacklist"`
 	Block           []string `json:"block"`
+}
+
+type DNSConfig struct {
+	RemoteDNS         string `json:"remote_dns"`          // Encrypted DoH/DoT or udp:// routed via proxy pool (default https://1.1.1.1/dns-query)
+	DirectDNS         string `json:"direct_dns"`          // "local" or udp://IP / https://... used only for CN/LAN/bootstrap
+	Strategy          string `json:"strategy"`            // "" | prefer_ipv4 | ipv4_only | prefer_ipv6
+	HijackDNS         bool   `json:"hijack_dns"`          // Intercept raw DNS traffic sent through proxy ports
+	ResolveForIPRules bool   `json:"resolve_for_ip_rules"` // Resolve domain via leak-free split DNS before geoip-cn / ip_cidr / ip_is_private
 }
 
 type HealthConfig struct {
@@ -198,6 +214,13 @@ func DefaultConfig() Config {
 			Blacklist:       []string{},
 			Block:           []string{},
 		},
+		DNS: DNSConfig{
+			RemoteDNS:         DefaultRemoteDNS,
+			DirectDNS:         DefaultDirectDNS,
+			Strategy:          "prefer_ipv4",
+			HijackDNS:         true,
+			ResolveForIPRules: true,
+		},
 		Health: HealthConfig{
 			IntervalSec:      10,
 			TimeoutMS:        5000,
@@ -283,6 +306,9 @@ func (c *Config) Normalize() {
 		if c.Endpoints[i].Listen == "" {
 			c.Endpoints[i].Listen = "127.0.0.1"
 		}
+		if !c.Endpoints[i].Auth.Enabled {
+			c.Endpoints[i].Auth.Password = ""
+		}
 		if c.Endpoints[i].NodeIDs == nil {
 			c.Endpoints[i].NodeIDs = []string{}
 		}
@@ -303,6 +329,15 @@ func (c *Config) Normalize() {
 	if c.Routing.Block == nil {
 		c.Routing.Block = []string{}
 	}
+	c.DNS.RemoteDNS = strings.TrimSpace(c.DNS.RemoteDNS)
+	if c.DNS.RemoteDNS == "" {
+		c.DNS.RemoteDNS = DefaultRemoteDNS
+	}
+	c.DNS.DirectDNS = strings.TrimSpace(c.DNS.DirectDNS)
+	if c.DNS.DirectDNS == "" {
+		c.DNS.DirectDNS = DefaultDirectDNS
+	}
+	c.DNS.Strategy = strings.TrimSpace(c.DNS.Strategy)
 	if c.Health.IntervalSec <= 0 {
 		c.Health.IntervalSec = 10
 	}
@@ -327,8 +362,24 @@ func (c *Config) Normalize() {
 }
 
 func (c Config) Validate() error {
-	if _, _, err := net.SplitHostPort(c.API.Listen); err != nil {
+	apiHost, apiPortStr, err := net.SplitHostPort(c.API.Listen)
+	if err != nil {
 		return fmt.Errorf("invalid api.listen %q: %w", c.API.Listen, err)
+	}
+	apiPort, err := strconv.Atoi(apiPortStr)
+	if err != nil || apiPort < 0 || apiPort > 65535 {
+		return fmt.Errorf("invalid api.listen port %q", apiPortStr)
+	}
+	if apiHost != "" && apiHost != "localhost" {
+		addr, err := netip.ParseAddr(apiHost)
+		if err != nil {
+			return fmt.Errorf("invalid api.listen host %q", apiHost)
+		}
+		if !addr.Unmap().IsLoopback() && strings.TrimSpace(c.API.Token) == "" {
+			return fmt.Errorf("api.token is required when api.listen (%s) binds non-loopback", c.API.Listen)
+		}
+	} else if apiHost == "" && strings.TrimSpace(c.API.Token) == "" {
+		return fmt.Errorf("api.token is required when api.listen (%s) binds all interfaces", c.API.Listen)
 	}
 
 	nodeSet := make(map[string]struct{}, len(c.Nodes))
@@ -365,7 +416,17 @@ func (c Config) Validate() error {
 	}
 
 	epSet := make(map[string]struct{}, len(c.Endpoints))
-	usedBindings := make(map[string]string)
+	type bindEntry struct {
+		owner string
+		addr  netip.Addr
+		port  int
+	}
+	var binds []bindEntry
+	if apiPort > 0 {
+		apiAddr := canonicalListenAddr(apiHost)
+		binds = append(binds, bindEntry{owner: "api", addr: apiAddr, port: apiPort})
+	}
+
 	for _, ep := range c.Endpoints {
 		if ep.ID == "" {
 			return errors.New("endpoint id is required")
@@ -382,11 +443,18 @@ func (c Config) Validate() error {
 		if ep.Port < 1 || ep.Port > 65535 {
 			return fmt.Errorf("endpoint %q: port %d out of range (1-65535)", ep.ID, ep.Port)
 		}
-		if net.ParseIP(ep.Listen) == nil {
+		addr, err := netip.ParseAddr(ep.Listen)
+		if err != nil {
 			return fmt.Errorf("endpoint %q: invalid listen IP %q", ep.ID, ep.Listen)
 		}
-		if ep.Auth.Enabled && strings.TrimSpace(ep.Auth.Username) == "" {
-			return fmt.Errorf("endpoint %q: auth.username is required when auth is enabled", ep.ID)
+		addr = addr.Unmap()
+		if ep.Auth.Enabled {
+			if strings.TrimSpace(ep.Auth.Username) == "" {
+				return fmt.Errorf("endpoint %q: auth.username is required when auth is enabled", ep.ID)
+			}
+			if ep.Auth.Password == "" {
+				return fmt.Errorf("endpoint %q: auth.password is required when auth is enabled", ep.ID)
+			}
 		}
 		for _, nid := range ep.NodeIDs {
 			if _, ok := nodeSet[nid]; !ok {
@@ -394,23 +462,15 @@ func (c Config) Validate() error {
 			}
 		}
 		if ep.Enabled {
-			key := fmt.Sprintf("%s:%d", ep.Listen, ep.Port)
-			if prev, exists := usedBindings[key]; exists {
-				return fmt.Errorf("endpoint %q conflicts with %q on %s", ep.ID, prev, key)
-			}
-			// Check wildcard collision on the same port.
-			wildKey := fmt.Sprintf("*:%d", ep.Port)
-			if ep.Listen == "0.0.0.0" || ep.Listen == "::" {
-				for k, prev := range usedBindings {
-					if strings.HasSuffix(k, fmt.Sprintf(":%d", ep.Port)) {
-						return fmt.Errorf("endpoint %q wildcard port %d conflicts with %q", ep.ID, ep.Port, prev)
-					}
+			for _, prev := range binds {
+				if prev.port != ep.Port {
+					continue
 				}
-				usedBindings[wildKey] = ep.ID
-			} else if prev, exists := usedBindings[wildKey]; exists {
-				return fmt.Errorf("endpoint %q port %d conflicts with wildcard endpoint %q", ep.ID, ep.Port, prev)
+				if addrsConflict(prev.addr, addr) {
+					return fmt.Errorf("endpoint %q (%s:%d) conflicts with %s (%s:%d)", ep.ID, addr, ep.Port, prev.owner, prev.addr, prev.port)
+				}
 			}
-			usedBindings[key] = ep.ID
+			binds = append(binds, bindEntry{owner: ep.ID, addr: addr, port: ep.Port})
 		}
 	}
 
@@ -434,6 +494,18 @@ func (c Config) Validate() error {
 		return fmt.Errorf("routing.block: %w", err)
 	}
 
+	if err := validateDNSAddress(c.DNS.RemoteDNS, false); err != nil {
+		return fmt.Errorf("dns.remote_dns: %w", err)
+	}
+	if err := validateDNSAddress(c.DNS.DirectDNS, true); err != nil {
+		return fmt.Errorf("dns.direct_dns: %w", err)
+	}
+	switch c.DNS.Strategy {
+	case "", "prefer_ipv4", "ipv4_only", "prefer_ipv6", "ipv6_only":
+	default:
+		return fmt.Errorf("unsupported dns.strategy %q", c.DNS.Strategy)
+	}
+
 	if c.Health.IntervalSec < 1 || c.Health.IntervalSec > 3600 {
 		return fmt.Errorf("health.interval_sec must be between 1 and 3600")
 	}
@@ -446,11 +518,83 @@ func (c Config) Validate() error {
 	if c.Health.RecoverThreshold < 1 || c.Health.RecoverThreshold > 20 {
 		return fmt.Errorf("health.recover_threshold must be between 1 and 20")
 	}
-	if !strings.HasPrefix(c.Health.ProbeURL, "http://") && !strings.HasPrefix(c.Health.ProbeURL, "https://") {
-		return fmt.Errorf("health.probe_url must start with http:// or https://")
+	probeU, err := url.Parse(c.Health.ProbeURL)
+	if err != nil || (probeU.Scheme != "http" && probeU.Scheme != "https") || probeU.Host == "" {
+		return fmt.Errorf("health.probe_url must be a valid http:// or https:// URL")
+	}
+
+	if wh := strings.TrimSpace(c.Alerts.WebhookURL); wh != "" {
+		u, err := url.Parse(wh)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("alerts.webhook_url must be a valid http:// or https:// URL")
+		}
+	}
+
+	if c.Updates.CoreIntervalHours < 1 || c.Updates.CoreIntervalHours > 8760 {
+		return fmt.Errorf("updates.core_interval_hours must be between 1 and 8760")
+	}
+	if c.Updates.RulesIntervalHours < 1 || c.Updates.RulesIntervalHours > 8760 {
+		return fmt.Errorf("updates.rules_interval_hours must be between 1 and 8760")
+	}
+	if mirror := strings.TrimSpace(c.Updates.GitHubMirror); mirror != "" {
+		u, err := url.Parse(mirror)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("updates.github_mirror must use https://")
+		}
 	}
 
 	return nil
+}
+
+func validateDNSAddress(raw string, allowLocal bool) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return errors.New("cannot be empty")
+	}
+	if allowLocal && s == "local" {
+		return nil
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return nil
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid DNS endpoint %q", raw)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https", "tls", "udp", "tcp":
+		return nil
+	default:
+		return fmt.Errorf("unsupported DNS scheme %q (use https://, tls://, udp://, tcp://, or local)", u.Scheme)
+	}
+}
+
+func canonicalListenAddr(host string) netip.Addr {
+	if host == "" {
+		return netip.IPv6Unspecified()
+	}
+	if host == "localhost" {
+		return netip.MustParseAddr("127.0.0.1")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap()
+	}
+	return netip.IPv4Unspecified()
+}
+
+func addrsConflict(a, b netip.Addr) bool {
+	if a == b {
+		return true
+	}
+	// :: (dual-stack) conflicts with any IPv4 or IPv6 bind on the same port.
+	if a.IsUnspecified() && a.Is6() || b.IsUnspecified() && b.Is6() {
+		return true
+	}
+	// 0.0.0.0 conflicts with any IPv4 bind on the same port.
+	if (a.IsUnspecified() && a.Is4() && b.Is4()) || (b.IsUnspecified() && b.Is4() && a.Is4()) {
+		return true
+	}
+	return false
 }
 
 func (c Config) Clone() Config {
@@ -458,6 +602,18 @@ func (c Config) Clone() Config {
 	var out Config
 	_ = json.Unmarshal(raw, &out)
 	return out
+}
+
+func (c Config) Redacted() Config {
+	cp := c.Clone()
+	cp.API.Token = ""
+	for i := range cp.Nodes {
+		cp.Nodes[i].Password = ""
+	}
+	for i := range cp.Endpoints {
+		cp.Endpoints[i].Auth.Password = ""
+	}
+	return cp
 }
 
 func (c Config) FindNode(id string) (Node, bool) {
@@ -491,34 +647,71 @@ func (s *Store) Paths() Paths {
 	return s.paths
 }
 
+func (s *Store) withFileLock(exclusive bool, fn func() error) error {
+	if err := s.paths.Ensure(); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(s.paths.ConfigDir, ".config.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	how := syscall.LOCK_SH
+	if exclusive {
+		how = syscall.LOCK_EX
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+// LoadIfExists reads config.json without creating one on disk (used by read-only CLI commands like help/version).
+func (s *Store) LoadIfExists() (Config, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	data, err := os.ReadFile(s.paths.ConfigFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return DefaultConfig(), false, nil
+	}
+	if err != nil {
+		return Config{}, false, err
+	}
+	cfg := DefaultConfig()
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, false, err
+	}
+	cfg.Normalize()
+	return cfg, true, nil
+}
+
 func (s *Store) Load() (Config, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if err := s.paths.Ensure(); err != nil {
-		return Config{}, err
-	}
-	data, err := os.ReadFile(s.paths.ConfigFile)
-	if errors.Is(err, os.ErrNotExist) {
-		cfg := DefaultConfig()
-		if err := writeAtomic(s.paths.ConfigFile, cfg); err != nil {
-			return Config{}, err
+	var cfg Config
+	err := s.withFileLock(false, func() error {
+		data, err := os.ReadFile(s.paths.ConfigFile)
+		if errors.Is(err, os.ErrNotExist) {
+			cfg = DefaultConfig()
+			return writeAtomic(s.paths.ConfigFile, cfg)
 		}
-		return cfg, nil
-	}
-	if err != nil {
-		return Config{}, fmt.Errorf("read config: %w", err)
-	}
-
-	cfg := DefaultConfig()
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return Config{}, fmt.Errorf("parse config %s: %w", s.paths.ConfigFile, err)
-	}
-	cfg.Normalize()
-	if err := cfg.Validate(); err != nil {
-		return Config{}, fmt.Errorf("invalid config %s: %w", s.paths.ConfigFile, err)
-	}
-	return cfg, nil
+		if err != nil {
+			return fmt.Errorf("read config: %w", err)
+		}
+		cfg = DefaultConfig()
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return fmt.Errorf("parse config %s: %w", s.paths.ConfigFile, err)
+		}
+		cfg.Normalize()
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("invalid config %s: %w", s.paths.ConfigFile, err)
+		}
+		return nil
+	})
+	return cfg, err
 }
 
 func (s *Store) Save(cfg Config) error {
@@ -528,10 +721,9 @@ func (s *Store) Save(cfg Config) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.paths.Ensure(); err != nil {
-		return err
-	}
-	return writeAtomic(s.paths.ConfigFile, cfg)
+	return s.withFileLock(true, func() error {
+		return writeAtomic(s.paths.ConfigFile, cfg)
+	})
 }
 
 func writeAtomic(path string, v any) error {
@@ -573,6 +765,10 @@ func writeAtomic(path string, v any) error {
 		return err
 	}
 	cleanup = false
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return nil
 }
 

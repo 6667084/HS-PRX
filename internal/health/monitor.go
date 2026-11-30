@@ -20,7 +20,11 @@ const (
 	StatusHealthy  = "healthy"
 	StatusDegraded = "degraded"
 	StatusDown     = "down"
+
+	maxProbeConcurrency = 16
 )
+
+var ErrCoreNotRunning = errors.New("sing-box core is not running")
 
 type NodeStatus struct {
 	NodeID           string    `json:"node_id"`
@@ -36,6 +40,7 @@ type NodeStatus struct {
 type EndpointStatus struct {
 	EndpointID     string    `json:"endpoint_id"`
 	ActiveNodeID   string    `json:"active_node_id,omitempty"`
+	ManualPinned   bool      `json:"manual_pinned,omitempty"`
 	AllDown        bool      `json:"all_down"`
 	AllDownAlerted bool      `json:"-"`
 	LastSwitchAt   time.Time `json:"last_switch_at,omitempty"`
@@ -56,9 +61,9 @@ type SingboxProber struct {
 }
 
 func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL string, timeout time.Duration) (int64, error) {
-	addr, secret, ok := p.Manager.ProbeEndpoint()
+	addr, secret, gen, ok := p.Manager.ProbeEndpoint()
 	if !ok {
-		return 0, errors.New("sing-box core is not running")
+		return 0, ErrCoreNotRunning
 	}
 	proxyURL := &url.URL{
 		Scheme: "http",
@@ -94,11 +99,18 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 	start := time.Now()
 	resp, err := client.Do(req)
 	if err != nil {
+		// If core stopped or reloaded mid-probe, mark as ErrCoreNotRunning so it never poisons node health.
+		if _, _, curGen, stillOK := p.Manager.ProbeEndpoint(); !stillOK || curGen != gen {
+			return 0, ErrCoreNotRunning
+		}
 		return 0, err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
 
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return 0, fmt.Errorf("probe read body: %w", readErr)
+	}
 	if resp.StatusCode >= 400 {
 		return 0, fmt.Errorf("probe HTTP %d", resp.StatusCode)
 	}
@@ -112,12 +124,14 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 type Monitor struct {
 	mu           sync.RWMutex
 	cfg          config.Config
+	cfgGen       uint64
 	prober       Prober
 	switcher     Switcher
 	notifier     *notify.Dispatcher
 	nodes        map[string]*NodeStatus
 	endpoints    map[string]*EndpointStatus
 	onStateDelta func()
+	paused       bool
 
 	loopMu     sync.Mutex
 	loopCancel context.CancelFunc
@@ -142,10 +156,21 @@ func (m *Monitor) SetOnStateChange(fn func()) {
 	m.onStateDelta = fn
 }
 
+// SetPaused temporarily suspends applying probe results during controlled core reloads.
+func (m *Monitor) SetPaused(p bool) {
+	m.mu.Lock()
+	m.paused = p
+	if p {
+		m.cfgGen++
+	}
+	m.mu.Unlock()
+}
+
 func (m *Monitor) UpdateConfig(cfg config.Config) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cfg = cfg.Clone()
+	m.cfgGen++
 
 	validNodes := make(map[string]config.Node, len(cfg.Nodes))
 	for _, n := range cfg.Nodes {
@@ -172,16 +197,22 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 			st = &EndpointStatus{EndpointID: ep.ID}
 			m.endpoints[ep.ID] = st
 		}
-		if len(enabledBound) == 0 {
+		if !ep.Enabled || len(enabledBound) == 0 {
 			st.ActiveNodeID = ""
+			st.ManualPinned = false
 			st.AllDown = false
 			st.AllDownAlerted = false
 			continue
 		}
 		if !containsString(enabledBound, st.ActiveNodeID) {
 			st.ActiveNodeID = enabledBound[0]
+			st.ManualPinned = false
 			st.AllDown = false
 			st.AllDownAlerted = false
+		}
+		// If user moved a node to #1, unpin previous manual choice so new primary order takes effect.
+		if st.ActiveNodeID == enabledBound[0] {
+			st.ManualPinned = false
 		}
 	}
 	for id := range m.endpoints {
@@ -224,9 +255,18 @@ func (m *Monitor) EndpointStatuses() map[string]EndpointStatus {
 }
 
 func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) error {
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+
 	m.mu.RLock()
+	if m.paused {
+		m.mu.RUnlock()
+		return ErrCoreNotRunning
+	}
+	gen := m.cfgGen
 	ep, ok := m.cfg.FindEndpoint(endpointID)
 	node, nodeOK := m.cfg.FindNode(nodeID)
+	nodeSt := m.nodeStatusLocked(nodeID)
 	m.mu.RUnlock()
 
 	if !ok {
@@ -243,13 +283,25 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 			return err
 		}
 	}
+
 	m.mu.Lock()
+	if m.paused || m.cfgGen != gen {
+		m.mu.Unlock()
+		return errors.New("core reloaded during manual selection; retry")
+	}
 	st, ok := m.endpoints[endpointID]
 	if !ok {
 		st = &EndpointStatus{EndpointID: endpointID}
 		m.endpoints[endpointID] = st
 	}
 	st.ActiveNodeID = nodeID
+	// Pin manual choice so AutoRecover won't immediately snap back until the chosen node fails
+	// (or user selects the primary node #1 again).
+	st.ManualPinned = len(ep.NodeIDs) > 0 && ep.NodeIDs[0] != nodeID
+	if nodeSt != StatusDown {
+		st.AllDown = false
+		st.AllDownAlerted = false
+	}
 	st.LastSwitchAt = time.Now()
 	st.LastSwitchMsg = fmt.Sprintf("manual -> %s", node.Name)
 	cb := m.onStateDelta
@@ -260,6 +312,7 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 	return nil
 }
 
+// Start launches the periodic health probe loop tied strictly to the provided long-lived engine ctx.
 func (m *Monitor) Start(ctx context.Context) {
 	m.loopMu.Lock()
 	if m.loopCancel != nil {
@@ -270,7 +323,6 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.loopMu.Unlock()
 
 	go func() {
-		// Brief warm-up then run first check immediately.
 		select {
 		case <-runCtx.Done():
 			return
@@ -278,6 +330,7 @@ func (m *Monitor) Start(ctx context.Context) {
 		}
 		m.ProbeAll(runCtx)
 
+		lastTick := time.Now()
 		for {
 			m.mu.RLock()
 			interval := time.Duration(m.cfg.Health.IntervalSec) * time.Second
@@ -290,7 +343,16 @@ func (m *Monitor) Start(ctx context.Context) {
 			case <-runCtx.Done():
 				timer.Stop()
 				return
-			case <-timer.C:
+			case now := <-timer.C:
+				// Detect host sleep/wake clock jumps and wait a brief grace window for Wi-Fi/NIC recovery.
+				if now.Sub(lastTick) > interval*2+5*time.Second {
+					select {
+					case <-runCtx.Done():
+						return
+					case <-time.After(3 * time.Second):
+					}
+				}
+				lastTick = time.Now()
 				m.ProbeAll(runCtx)
 			}
 		}
@@ -312,7 +374,12 @@ func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, err
 	defer m.probeMu.Unlock()
 
 	m.mu.RLock()
+	if m.paused {
+		m.mu.RUnlock()
+		return NodeStatus{}, ErrCoreNotRunning
+	}
 	cfg := m.cfg.Clone()
+	gen := m.cfgGen
 	n, ok := cfg.FindNode(nodeID)
 	m.mu.RUnlock()
 	if !ok {
@@ -324,11 +391,20 @@ func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, err
 
 	timeout := time.Duration(cfg.Health.TimeoutMS) * time.Millisecond
 	ms, err := m.prober.Probe(ctx, n.ID, cfg.Health.ProbeURL, timeout)
-	m.recordProbeResult(n.ID, ms, err, cfg.Health)
-	m.evaluateEndpoints(ctx)
+	if isIgnorableProbeErr(ctx, err) {
+		return NodeStatus{NodeID: nodeID, Status: StatusUnknown}, err
+	}
+
+	m.recordProbeResult(n.ID, ms, err, cfg.Health, gen)
+	m.evaluateEndpoints(ctx, gen)
 
 	m.mu.RLock()
-	st := *m.nodes[n.ID]
+	var st NodeStatus
+	if cur, exists := m.nodes[n.ID]; exists && cur != nil {
+		st = *cur
+	} else {
+		st = NodeStatus{NodeID: n.ID, Status: StatusUnknown}
+	}
 	cb := m.onStateDelta
 	m.mu.RUnlock()
 	if cb != nil {
@@ -337,13 +413,18 @@ func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, err
 	return st, err
 }
 
-// ProbeAll probes every enabled node concurrently and evaluates failover/recovery for all endpoints.
+// ProbeAll probes every enabled node with bounded concurrency and evaluates failover/recovery.
 func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
 
 	m.mu.RLock()
+	if m.paused {
+		m.mu.RUnlock()
+		return m.NodeStatuses()
+	}
 	cfg := m.cfg.Clone()
+	gen := m.cfgGen
 	m.mu.RUnlock()
 
 	enabled := make([]config.Node, 0, len(cfg.Nodes))
@@ -363,21 +444,43 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 		err error
 	}
 	results := make([]res, len(enabled))
+	sem := make(chan struct{}, maxProbeConcurrency)
 	var wg sync.WaitGroup
 	for i, n := range enabled {
 		wg.Add(1)
 		go func(idx int, nodeID string) {
 			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = res{id: nodeID, err: ctx.Err()}
+				return
+			}
 			ms, err := m.prober.Probe(ctx, nodeID, cfg.Health.ProbeURL, timeout)
 			results[idx] = res{id: nodeID, ms: ms, err: err}
 		}(i, n.ID)
 	}
 	wg.Wait()
 
-	for _, r := range results {
-		m.recordProbeResult(r.id, r.ms, r.err, cfg.Health)
+	// Discard stale batch if caller canceled, core stopped, or config reloaded mid-probe.
+	if ctx.Err() != nil {
+		return m.NodeStatuses()
 	}
-	m.evaluateEndpoints(ctx)
+
+	appliedAny := false
+	for _, r := range results {
+		if isIgnorableProbeErr(ctx, r.err) {
+			continue
+		}
+		m.recordProbeResult(r.id, r.ms, r.err, cfg.Health, gen)
+		appliedAny = true
+	}
+	if !appliedAny {
+		return m.NodeStatuses()
+	}
+
+	m.evaluateEndpoints(ctx, gen)
 
 	m.mu.RLock()
 	cb := m.onStateDelta
@@ -388,14 +491,26 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 	return m.NodeStatuses()
 }
 
-func (m *Monitor) recordProbeResult(nodeID string, latencyMS int64, err error, hcfg config.HealthConfig) {
+func isIgnorableProbeErr(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return errors.Is(err, ErrCoreNotRunning) || errors.Is(err, context.Canceled)
+}
+
+func (m *Monitor) recordProbeResult(nodeID string, latencyMS int64, err error, hcfg config.HealthConfig, expectedGen uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
+	if m.paused || m.cfgGen != expectedGen {
+		return
+	}
 	st, ok := m.nodes[nodeID]
-	if !ok {
-		st = &NodeStatus{NodeID: nodeID, Status: StatusUnknown}
-		m.nodes[nodeID] = st
+	if !ok || st == nil {
+		// Node was deleted concurrently; never resurrect it.
+		return
 	}
 	now := time.Now()
 	st.LastCheckedAt = now
@@ -407,7 +522,6 @@ func (m *Monitor) recordProbeResult(nodeID string, latencyMS int64, err error, h
 		st.LastError = ""
 		st.LastOKAt = now
 
-		// On initial startup (unknown) or single-failure degraded state, recover cleanly.
 		if st.Status == StatusUnknown || st.Status == StatusDegraded || st.ConsecutiveOK >= hcfg.RecoverThreshold {
 			st.Status = StatusHealthy
 		}
@@ -418,14 +532,16 @@ func (m *Monitor) recordProbeResult(nodeID string, latencyMS int64, err error, h
 	st.ConsecutiveFails++
 	st.LatencyMS = 0
 	st.LastError = err.Error()
-	if st.ConsecutiveFails >= hcfg.FailThreshold {
+	// Hysteresis protection: a node already marked Down MUST stay Down until RecoverThreshold
+	// consecutive successes are reached (never downgrade Down -> Degraded on intermittent flap).
+	if st.Status == StatusDown || st.ConsecutiveFails >= hcfg.FailThreshold {
 		st.Status = StatusDown
 	} else {
 		st.Status = StatusDegraded
 	}
 }
 
-func (m *Monitor) evaluateEndpoints(ctx context.Context) {
+func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 	type action struct {
 		endpoint     config.Endpoint
 		targetNodeID string
@@ -435,6 +551,10 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 	}
 
 	m.mu.RLock()
+	if m.paused || m.cfgGen != expectedGen {
+		m.mu.RUnlock()
+		return
+	}
 	cfg := m.cfg.Clone()
 	nodeMap := make(map[string]config.Node, len(cfg.Nodes))
 	for _, n := range cfg.Nodes {
@@ -462,7 +582,6 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 		curHealth := m.nodeStatusLocked(current)
 		curIdx := indexOf(queue, current)
 
-		// Find highest-priority healthy node and highest-priority non-down node.
 		firstHealthy := ""
 		firstHealthyIdx := -1
 		firstNonDown := ""
@@ -490,7 +609,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 			continue
 		}
 
-		// Case 2: Endpoint was completely down and now at least one node is healthy again!
+		// Case 2: Endpoint was completely down and now at least one node is healthy again.
 		if epSt.AllDown && firstHealthy != "" {
 			actions = append(actions, action{
 				endpoint:     ep,
@@ -501,7 +620,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 			continue
 		}
 
-		// Case 3: Active node is down -> fail over to next available node (prefer healthy).
+		// Case 3: Active node is down -> fail over to next available node (overrides manual pin for HA).
 		if curHealth == StatusDown {
 			target := firstHealthy
 			if target == "" {
@@ -518,8 +637,8 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 			continue
 		}
 
-		// Case 4: Auto-recovery to a higher-priority healthy node.
-		if cfg.Health.AutoRecover && firstHealthy != "" && firstHealthyIdx < curIdx {
+		// Case 4: Auto-recovery to a higher-priority healthy node (unless user manually pinned current node).
+		if cfg.Health.AutoRecover && !epSt.ManualPinned && firstHealthy != "" && firstHealthyIdx < curIdx {
 			actions = append(actions, action{
 				endpoint:     ep,
 				fromNodeID:   current,
@@ -533,10 +652,15 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 	for _, act := range actions {
 		if act.allDown {
 			m.mu.Lock()
+			if m.cfgGen != expectedGen {
+				m.mu.Unlock()
+				return
+			}
 			st := m.endpoints[act.endpoint.ID]
 			shouldAlert := false
 			if st != nil {
 				st.AllDown = true
+				st.ManualPinned = false
 				if !st.AllDownAlerted {
 					st.AllDownAlerted = true
 					shouldAlert = true
@@ -571,9 +695,14 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 		toName := nodeDisplayName(nodeMap, act.targetNodeID)
 
 		m.mu.Lock()
+		if m.cfgGen != expectedGen {
+			m.mu.Unlock()
+			return
+		}
 		st := m.endpoints[act.endpoint.ID]
 		if st != nil {
 			st.ActiveNodeID = act.targetNodeID
+			st.ManualPinned = false
 			st.AllDown = false
 			st.AllDownAlerted = false
 			st.LastSwitchAt = time.Now()
@@ -612,7 +741,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context) {
 }
 
 func (m *Monitor) nodeStatusLocked(nodeID string) string {
-	if st, ok := m.nodes[nodeID]; ok {
+	if st, ok := m.nodes[nodeID]; ok && st != nil {
 		return st.Status
 	}
 	return StatusUnknown

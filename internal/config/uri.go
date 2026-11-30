@@ -46,8 +46,7 @@ func ParseAnyTLSURI(raw string) (Node, error) {
 	password := ""
 	if u.User != nil {
 		password = u.User.Username()
-		if p, hasPass := u.User.Password(); hasPass && p != "" {
-			// Some exporters encode username:password or raw password containing ':'.
+		if p, hasPass := u.User.Password(); hasPass {
 			password = password + ":" + p
 		}
 	}
@@ -86,10 +85,8 @@ func ParseAnyTLSURI(raw string) (Node, error) {
 		fp = strings.TrimSpace(q.Get("fingerprint"))
 	}
 
+	// url.Parse already percent-decodes u.Fragment; do not call QueryUnescape (which corrupts '+' and literal '%').
 	name := strings.TrimSpace(u.Fragment)
-	if decoded, err := url.QueryUnescape(name); err == nil && strings.TrimSpace(decoded) != "" {
-		name = strings.TrimSpace(decoded)
-	}
 	if name == "" {
 		name = fmt.Sprintf("%s:%d", host, port)
 	}

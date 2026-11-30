@@ -6,43 +6,66 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/app"
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/daemon"
 	"github.com/6667084/HS-PRX/internal/notify"
 )
 
 type Server struct {
-	engine *app.Engine
-	uiFS   fs.FS
-	http   *http.Server
-	ln     net.Listener
-	addr   string
+	engine      *app.Engine
+	uiFS        fs.FS
+	http        *http.Server
+	ln          net.Listener
+	addr        string
+	shutdownCtx context.Context
+	shutdownFn  context.CancelFunc
 }
 
 func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
+	sCtx, sCancel := context.WithCancel(context.Background())
 	s := &Server{
-		engine: engine,
-		uiFS:   uiFS,
+		engine:      engine,
+		uiFS:        uiFS,
+		shutdownCtx: sCtx,
+		shutdownFn:  sCancel,
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 	s.http = &http.Server{
-		Handler:           s.authMiddleware(mux),
+		Handler:           s.securityMiddleware(mux),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 	}
 	return s
 }
 
 func (s *Server) Start(listenAddr string) (string, error) {
+	cfg := s.engine.Config()
 	if listenAddr == "" {
-		listenAddr = s.engine.Config().API.Listen
+		listenAddr = cfg.API.Listen
+	}
+	if host, _, err := net.SplitHostPort(listenAddr); err == nil {
+		isLoop := host == "localhost"
+		if !isLoop {
+			if addr, err := netip.ParseAddr(host); err == nil {
+				isLoop = addr.Unmap().IsLoopback()
+			}
+		}
+		if !isLoop && strings.TrimSpace(cfg.API.Token) == "" {
+			return "", fmt.Errorf("refusing non-loopback API listen %q without api.token", listenAddr)
+		}
 	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -65,22 +88,66 @@ func (s *Server) URL() string {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
+	// Cancel SSE streams immediately so Shutdown returns cleanly in milliseconds!
+	if s.shutdownFn != nil {
+		s.shutdownFn()
+	}
 	if s.http == nil {
 		return nil
 	}
-	return s.http.Shutdown(ctx)
+	if err := s.http.Shutdown(ctx); err != nil {
+		_ = s.http.Close()
+		return err
+	}
+	return nil
 }
 
-func (s *Server) authMiddleware(next http.Handler) http.Handler {
+// securityMiddleware enforces:
+// 1. Strict Host validation (prevents DNS rebinding attacks against localhost).
+// 2. Same-origin / Fetch-Metadata checks & JSON Content-Type on mutating API calls (prevents CSRF).
+// 3. Constant-time Bearer token authentication when api.token is configured.
+// 4. Cache-Control: no-store on all API responses.
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAllowedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "forbidden host header")
+			return
+		}
+
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			next.ServeHTTP(w, r)
 			return
 		}
+
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
+		// Reject cross-site browser requests (CSRF / cross-origin fetch protection).
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !s.isAllowedOrigin(origin) {
+				writeError(w, http.StatusForbidden, "cross-origin API request denied")
+				return
+			}
+		}
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+			writeError(w, http.StatusForbidden, "cross-site API request denied")
+			return
+		}
+
+		// Require application/json on mutating requests carrying a body (blocks text/plain simple CSRF).
+		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) && r.ContentLength != 0 {
+			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+			if !strings.HasPrefix(ct, "application/json") {
+				writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+				return
+			}
+		}
+
 		token := strings.TrimSpace(s.engine.Config().API.Token)
 		if token != "" {
 			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if auth == "" {
+			if auth == "" && r.Method == http.MethodGet && r.URL.Path == "/api/events" {
+				// EventSource in browsers cannot set Authorization headers; allow token only on GET SSE.
 				auth = r.URL.Query().Get("token")
 			}
 			if subtle.ConstantTimeCompare([]byte(auth), []byte(token)) != 1 {
@@ -90,6 +157,49 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isLoopbackAddr(addrPort string) bool {
+	host, _, err := net.SplitHostPort(addrPort)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func (s *Server) isAllowedHost(rawHost string) bool {
+	if rawHost == "" {
+		return false
+	}
+	host := rawHost
+	if h, _, err := net.SplitHostPort(rawHost); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		return true
+	}
+	if s.addr != "" {
+		if lh, _, err := net.SplitHostPort(s.addr); err == nil {
+			lh = strings.ToLower(strings.Trim(lh, "[]"))
+			if lh != "" && host == lh {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) isAllowedOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return s.isAllowedHost(u.Host)
 }
 
 func (s *Server) registerRoutes(mux *http.ServeMux) {
@@ -115,6 +225,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/routing", s.handleGetRouting)
 	mux.HandleFunc("PUT /api/routing", s.handlePutRouting)
 
+	mux.HandleFunc("GET /api/dns", s.handleGetDNS)
+	mux.HandleFunc("PUT /api/dns", s.handlePutDNS)
+
 	mux.HandleFunc("GET /api/health-config", s.handleGetHealthConfig)
 	mux.HandleFunc("PUT /api/health-config", s.handlePutHealthConfig)
 
@@ -126,6 +239,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/updates", s.handlePutUpdates)
 	mux.HandleFunc("POST /api/updates/core", s.handleRunCoreUpdate)
 	mux.HandleFunc("POST /api/updates/rules", s.handleRunRulesUpdate)
+
+	mux.HandleFunc("GET /api/daemon/status", s.handleDaemonStatus)
+	mux.HandleFunc("POST /api/daemon/install", s.handleDaemonInstall)
+	mux.HandleFunc("POST /api/daemon/uninstall", s.handleDaemonUninstall)
 
 	mux.HandleFunc("POST /api/core/start", s.handleCoreStart)
 	mux.HandleFunc("POST /api/core/stop", s.handleCoreStop)
@@ -144,7 +261,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Config())
+	writeJSON(w, http.StatusOK, s.engine.Config().Redacted())
 }
 
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +271,41 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		// Preserve redacted secrets and immutable binary path override when omitted.
+		if next.API.Token == "" {
+			next.API.Token = c.API.Token
+		}
+		if next.API.Listen == "" {
+			next.API.Listen = c.API.Listen
+		}
+		// Never allow clearing API token while the live server socket is bound non-loopback.
+		if s.addr != "" && !isLoopbackAddr(s.addr) && strings.TrimSpace(next.API.Token) == "" {
+			return errors.New("cannot clear api.token while live API server listens on non-loopback address")
+		}
+		next.Updates.CoreBinaryPath = c.Updates.CoreBinaryPath
+
+		prevNodes := make(map[string]config.Node, len(c.Nodes))
+		for _, n := range c.Nodes {
+			prevNodes[n.ID] = n
+		}
+		for i := range next.Nodes {
+			if next.Nodes[i].Password == "" {
+				if prev, ok := prevNodes[next.Nodes[i].ID]; ok {
+					next.Nodes[i].Password = prev.Password
+				}
+			}
+		}
+		prevEPs := make(map[string]config.Endpoint, len(c.Endpoints))
+		for _, ep := range c.Endpoints {
+			prevEPs[ep.ID] = ep
+		}
+		for i := range next.Endpoints {
+			if next.Endpoints[i].Auth.Enabled && next.Endpoints[i].Auth.Password == "" {
+				if prev, ok := prevEPs[next.Endpoints[i].ID]; ok {
+					next.Endpoints[i].Auth.Password = prev.Auth.Password
+				}
+			}
+		}
 		*c = next
 		return nil
 	}, true)
@@ -161,7 +313,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, saved)
+	writeJSON(w, http.StatusOK, saved.Redacted())
 }
 
 func (s *Server) handlePutLanguage(w http.ResponseWriter, r *http.Request) {
@@ -194,6 +346,7 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		config.Node
+		EnabledPtr     *bool  `json:"enabled"`
 		BindEndpointID string `json:"bind_endpoint_id,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -204,14 +357,24 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 	if node.ID == "" {
 		node.ID = config.NewID("node")
 	}
-	node.Enabled = true
+	if req.EnabledPtr != nil {
+		node.Enabled = *req.EnabledPtr
+	} else {
+		node.Enabled = true
+	}
 	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		c.Nodes = append(c.Nodes, node)
 		if req.BindEndpointID != "" {
+			found := false
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == req.BindEndpointID {
 					c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, node.ID)
+					found = true
+					break
 				}
+			}
+			if !found {
+				return fmt.Errorf("bind_endpoint_id %q not found", req.BindEndpointID)
 			}
 		}
 		return nil
@@ -312,15 +475,30 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 
 	var parsed []config.Node
 	var err error
-	if strings.TrimSpace(req.URL) != "" {
-		parsed, err = config.FetchSubscription(r.Context(), req.URL, &http.Client{Timeout: 20 * time.Second})
-	} else {
+	subURL := strings.TrimSpace(req.URL)
+	if subURL == "" {
 		trimmed := strings.TrimSpace(req.Input)
 		if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
-			parsed, err = config.FetchSubscription(r.Context(), trimmed, &http.Client{Timeout: 20 * time.Second})
-		} else {
-			parsed, err = config.ParseNodesInput(trimmed)
+			subURL = trimmed
 		}
+	}
+	if subURL != "" {
+		if err := validateSubscriptionURL(subURL); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		client := &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("too many redirects")
+				}
+				return validateSubscriptionURL(req.URL.String())
+			},
+		}
+		parsed, err = config.FetchSubscription(r.Context(), subURL, client)
+	} else {
+		parsed, err = config.ParseNodesInput(req.Input)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -330,12 +508,18 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 	_, err = s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		c.Nodes = append(c.Nodes, parsed...)
 		if req.BindEndpointID != "" {
+			found := false
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == req.BindEndpointID {
 					for _, n := range parsed {
 						c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, n.ID)
 					}
+					found = true
+					break
 				}
+			}
+			if !found {
+				return fmt.Errorf("bind_endpoint_id %q not found", req.BindEndpointID)
 			}
 		}
 		return nil
@@ -356,13 +540,36 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func validateSubscriptionURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return errors.New("invalid subscription URL")
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return errors.New("subscription URL must use http:// or https://")
+	}
+	host := u.Hostname()
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+			return errors.New("subscription URL cannot target link-local/metadata addresses")
+		}
+	}
+	return nil
+}
+
 func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NodeID string `json:"node_id"`
 	}
-	_ = decodeJSON(r, &req)
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if req.NodeID != "" {
-		st, err := s.engine.Monitor().ProbeNode(r.Context(), req.NodeID)
+		st, err := s.engine.ProbeNode(req.NodeID)
 		res := map[string]any{"status": st}
 		if err != nil {
 			res["error"] = err.Error()
@@ -370,7 +577,7 @@ func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
-	all := s.engine.Monitor().ProbeAll(r.Context())
+	all := s.engine.ProbeAll()
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": all})
 }
 
@@ -411,7 +618,9 @@ func (s *Server) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		for i := range c.Endpoints {
 			if c.Endpoints[i].ID == id {
 				req.ID = id
-				if req.Auth.Enabled && req.Auth.Password == "" {
+				if !req.Auth.Enabled {
+					req.Auth.Password = ""
+				} else if req.Auth.Password == "" && c.Endpoints[i].Auth.Enabled {
 					req.Auth.Password = c.Endpoints[i].Auth.Password
 				}
 				c.Endpoints[i] = req
@@ -489,6 +698,27 @@ func (s *Server) handlePutRouting(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved.Routing)
 }
 
+func (s *Server) handleGetDNS(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.engine.Config().DNS)
+}
+
+func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
+	var dnsCfg config.DNSConfig
+	if err := decodeJSON(r, &dnsCfg); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		c.DNS = dnsCfg
+		return nil
+	}, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, saved.DNS)
+}
+
 func (s *Server) handleGetHealthConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.engine.Config().Health)
 }
@@ -535,7 +765,12 @@ func (s *Server) handleTestAlert(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Critical bool `json:"critical"`
 	}
-	_ = decodeJSON(r, &req)
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	cfg := s.engine.Config()
 	ev := notify.Event{
 		Type:     notify.TypeTest,
@@ -575,6 +810,8 @@ func (s *Server) handlePutUpdates(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		// CoreBinaryPath is never mutable over HTTP API (config-file only) to prevent local RCE.
+		uc.CoreBinaryPath = c.Updates.CoreBinaryPath
 		c.Updates = uc
 		return nil
 	}, false)
@@ -604,6 +841,47 @@ func (s *Server) handleRunRulesUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDaemonStatus(w http.ResponseWriter, r *http.Request) {
+	info, err := daemon.Status(false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleDaemonInstall(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	info, err := daemon.Install(exe, s.engine.Paths(), daemon.InstallOptions{Mode: req.Mode})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleDaemonUninstall(w http.ResponseWriter, r *http.Request) {
+	info, err := daemon.Uninstall(false)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleCoreStart(w http.ResponseWriter, r *http.Request) {
@@ -656,10 +934,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		ch, unsub := s.engine.Notifier().Subscribe()
 		defer unsub()
 
-		// Send initial snapshot so UI syncs immediately.
-		if snap, err := json.Marshal(s.engine.Status()); err == nil {
-			_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", snap)
+		writeSSE := func(eventName string, payload []byte) bool {
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, payload); err != nil {
+				return false
+			}
 			flusher.Flush()
+			return true
+		}
+
+		if snap, err := json.Marshal(s.engine.Status()); err == nil {
+			if !writeSSE("status", snap) {
+				return
+			}
 		}
 
 		heartbeat := time.NewTicker(15 * time.Second)
@@ -669,21 +955,27 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			select {
 			case <-r.Context().Done():
 				return
+			case <-s.shutdownCtx.Done():
+				return
 			case ev, open := <-ch:
 				if !open {
 					return
 				}
 				if b, err := json.Marshal(ev); err == nil {
-					_, _ = fmt.Fprintf(w, "event: alert\ndata: %s\n\n", b)
+					if !writeSSE("alert", b) {
+						return
+					}
 				}
 				if snap, err := json.Marshal(s.engine.Status()); err == nil {
-					_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", snap)
+					if !writeSSE("status", snap) {
+						return
+					}
 				}
-				flusher.Flush()
 			case <-heartbeat.C:
 				if snap, err := json.Marshal(s.engine.Status()); err == nil {
-					_, _ = fmt.Fprintf(w, "event: status\ndata: %s\n\n", snap)
-					flusher.Flush()
+					if !writeSSE("status", snap) {
+						return
+					}
 				}
 			}
 		}
@@ -705,6 +997,11 @@ func decodeJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20))
 	if err := dec.Decode(dst); err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)
+	}
+	// Reject trailing garbage after the first JSON object.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("unexpected trailing data after JSON body")
 	}
 	return nil
 }

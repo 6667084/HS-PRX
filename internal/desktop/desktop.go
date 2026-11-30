@@ -8,10 +8,11 @@ import (
 )
 
 type Options struct {
-	Engine *app.Engine
-	URL    string
-	Title  string
-	OnQuit func()
+	Engine    *app.Engine
+	URL       string
+	Title     string
+	Minimized bool
+	OnQuit    func()
 }
 
 type TrayModel struct {

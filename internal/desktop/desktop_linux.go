@@ -6,7 +6,7 @@ package desktop
 #cgo pkg-config: gtk+-3.0 webkit2gtk-4.1
 #include <stdlib.h>
 
-int hs_prx_linux_run(const char *url, const char *title);
+int hs_prx_linux_run(const char *url, const char *title, int minimized);
 void hs_prx_linux_update_tray(const char *tooltip);
 void hs_prx_linux_show_critical(const char *title, const char *message);
 void hs_prx_linux_quit(void);
@@ -14,7 +14,6 @@ void hs_prx_linux_quit(void);
 import "C"
 
 import (
-	"context"
 	"errors"
 	"os"
 	"runtime"
@@ -62,12 +61,16 @@ func Run(opts Options) error {
 	if title == "" {
 		title = "HS-PRX"
 	}
+	minimized := C.int(0)
+	if opts.Minimized {
+		minimized = 1
+	}
 	cURL := C.CString(opts.URL)
 	cTitle := C.CString(title)
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cTitle))
 
-	if rc := C.hs_prx_linux_run(cURL, cTitle); rc != 0 {
+	if rc := C.hs_prx_linux_run(cURL, cTitle, minimized); rc != 0 {
 		return errors.New("failed to initialize GTK desktop UI")
 	}
 	return nil
@@ -96,7 +99,7 @@ func hsPrxLinuxProbeNow() {
 		return
 	}
 	go func() {
-		eng.Monitor().ProbeAll(context.Background())
+		eng.ProbeAll()
 	}()
 }
 

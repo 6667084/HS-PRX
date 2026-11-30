@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,33 +19,41 @@ import (
 )
 
 var (
-	Version   = "0.1.0"
+	Version   = "0.1.1"
 	BuildMode = "cli"
 )
 
+const (
+	maxLogSizeBytes       = 10 << 20 // 10 MiB log rotation threshold
+	maxSupervisorFailures = 5
+	stableUptimeReset     = 60 * time.Second
+)
+
 type StatusSnapshot struct {
-	Version      string                            `json:"version"`
-	BuildMode    string                            `json:"build_mode"`
-	OS           string                            `json:"os"`
-	Arch         string                            `json:"arch"`
-	Language     string                            `json:"language"`
-	Core         singbox.Status                    `json:"core"`
-	Routing      config.RoutingConfig              `json:"routing"`
-	Endpoints    []EndpointRuntime                 `json:"endpoints"`
-	Nodes        []NodeRuntime                     `json:"nodes"`
-	HealthConfig config.HealthConfig               `json:"health_config"`
-	AlertConfig  config.AlertConfig                `json:"alert_config"`
-	UpdateConfig config.UpdateConfig               `json:"update_config"`
-	UpdateState  updater.State                     `json:"update_state"`
-	RecentEvents []notify.Event                    `json:"recent_events"`
-	CriticalDown []string                          `json:"critical_down,omitempty"`
-	Timestamp    time.Time                         `json:"timestamp"`
+	Version      string               `json:"version"`
+	BuildMode    string               `json:"build_mode"`
+	OS           string               `json:"os"`
+	Arch         string               `json:"arch"`
+	Language     string               `json:"language"`
+	Core         singbox.Status       `json:"core"`
+	Routing      config.RoutingConfig `json:"routing"`
+	DNS          config.DNSConfig     `json:"dns"`
+	Endpoints    []EndpointRuntime    `json:"endpoints"`
+	Nodes        []NodeRuntime        `json:"nodes"`
+	HealthConfig config.HealthConfig  `json:"health_config"`
+	AlertConfig  config.AlertConfig   `json:"alert_config"`
+	UpdateConfig config.UpdateConfig  `json:"update_config"`
+	UpdateState  updater.State        `json:"update_state"`
+	RecentEvents []notify.Event       `json:"recent_events"`
+	CriticalDown []string             `json:"critical_down,omitempty"`
+	Timestamp    time.Time            `json:"timestamp"`
 }
 
 type EndpointRuntime struct {
 	Endpoint       config.Endpoint `json:"endpoint"`
 	ActiveNodeID   string          `json:"active_node_id,omitempty"`
 	ActiveNodeName string          `json:"active_node_name,omitempty"`
+	ManualPinned   bool            `json:"manual_pinned,omitempty"`
 	AllDown        bool            `json:"all_down"`
 	LastSwitchAt   time.Time       `json:"last_switch_at,omitempty"`
 	LastSwitchMsg  string          `json:"last_switch_msg,omitempty"`
@@ -56,18 +65,27 @@ type NodeRuntime struct {
 }
 
 type Engine struct {
-	mu         sync.RWMutex
-	store      *config.Store
-	cfg        config.Config
-	core       *singbox.Manager
-	monitor    *health.Monitor
-	notifier   *notify.Dispatcher
-	updater    *updater.Manager
-	logFile    *os.File
-	ctx        context.Context
-	cancel     context.CancelFunc
-	onChange   func()
-	autoBooted bool
+	lifeMu sync.Mutex // Serializes lifecycle operations (Start/Stop/Reload/UpdateConfig).
+
+	mu             sync.RWMutex
+	store          *config.Store
+	cfg            config.Config
+	core           *singbox.Manager
+	monitor        *health.Monitor
+	notifier       *notify.Dispatcher
+	updater        *updater.Manager
+	logFile        *os.File
+	ctx            context.Context
+	cancel         context.CancelFunc
+	onChange       func()
+	desiredRunning bool
+	shuttingDown   bool
+
+	supMu       sync.Mutex
+	supCancel   context.CancelFunc
+	crashStreak int
+	lastStartAt time.Time
+	lastCrashAt time.Time
 }
 
 func NewEngine(paths config.Paths) (*Engine, error) {
@@ -80,7 +98,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		return nil, err
 	}
 
-	logFile, _ := os.OpenFile(paths.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	logFile := openRotatedLog(paths.LogFile)
 	var logSink io.Writer
 	if logFile != nil {
 		logSink = logFile
@@ -107,6 +125,9 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	upd := updater.NewManager(paths, eng.Config)
 	upd.SetCallbacks(
 		func(ver string) {
+			if eng.isShuttingDown() {
+				return
+			}
 			c := eng.Config()
 			title, msg := "HS-PRX 内核已更新", fmt.Sprintf("sing-box 已更新至 %s", ver)
 			if c.Language == "en" {
@@ -119,11 +140,16 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 				Message:  msg,
 			}, c.Alerts)
 			if coreMgr.Status().Running {
-				_ = eng.ReloadCore(context.Background())
+				_ = eng.ReloadCore(eng.baseContext())
+			} else if eng.isDesiredRunning() {
+				_ = eng.StartCore(eng.baseContext())
 			}
 			eng.notifyChange()
 		},
 		func(changed []string) {
+			if eng.isShuttingDown() {
+				return
+			}
 			c := eng.Config()
 			title, msg := "HS-PRX 路由规则已更新", fmt.Sprintf("已更新规则集：%s", strings.Join(changed, ", "))
 			if c.Language == "en" {
@@ -136,7 +162,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 				Message:  msg,
 			}, c.Alerts)
 			if coreMgr.Status().Running {
-				_ = eng.ReloadCore(context.Background())
+				_ = eng.ReloadCore(eng.baseContext())
 			}
 			eng.notifyChange()
 		},
@@ -148,32 +174,21 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	})
 
 	coreMgr.SetOnUnexpectedExit(func(exitErr error) {
-		c := eng.Config()
-		title, msg := "HS-PRX 内核异常退出", fmt.Sprintf("sing-box 退出：%v，正在尝试自动重启", exitErr)
-		if c.Language == "en" {
-			title, msg = "HS-PRX Core Exited", fmt.Sprintf("sing-box exited: %v; attempting restart", exitErr)
-		}
-		notifier.Emit(notify.Event{
-			Type:     notify.TypeSystem,
-			Severity: notify.SeverityWarning,
-			Title:    title,
-			Message:  msg,
-		}, c.Alerts)
-		eng.notifyChange()
-
-		// Controlled single retry after brief backoff.
-		go func() {
-			time.Sleep(2 * time.Second)
-			eng.mu.RLock()
-			engCtx := eng.ctx
-			eng.mu.RUnlock()
-			if engCtx != nil && engCtx.Err() == nil && !coreMgr.Status().Running {
-				_ = eng.StartCore(engCtx)
-			}
-		}()
+		eng.handleCoreCrash(exitErr)
 	})
 
 	return eng, nil
+}
+
+func openRotatedLog(path string) *os.File {
+	if info, err := os.Stat(path); err == nil && info.Size() > maxLogSizeBytes {
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil
+	}
+	return f
 }
 
 func (e *Engine) SetOnChange(fn func()) {
@@ -191,11 +206,33 @@ func (e *Engine) notifyChange() {
 	}
 }
 
-func (e *Engine) Paths() config.Paths       { return e.store.Paths() }
+func (e *Engine) baseContext() context.Context {
+	e.mu.RLock()
+	ctx := e.ctx
+	e.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (e *Engine) isShuttingDown() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.shuttingDown
+}
+
+func (e *Engine) isDesiredRunning() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.desiredRunning
+}
+
+func (e *Engine) Paths() config.Paths          { return e.store.Paths() }
 func (e *Engine) Notifier() *notify.Dispatcher { return e.notifier }
-func (e *Engine) Monitor() *health.Monitor  { return e.monitor }
-func (e *Engine) Updater() *updater.Manager { return e.updater }
-func (e *Engine) Core() *singbox.Manager    { return e.core }
+func (e *Engine) Monitor() *health.Monitor     { return e.monitor }
+func (e *Engine) Updater() *updater.Manager    { return e.updater }
+func (e *Engine) Core() *singbox.Manager       { return e.core }
 
 func (e *Engine) Config() config.Config {
 	e.mu.RLock()
@@ -203,17 +240,18 @@ func (e *Engine) Config() config.Config {
 	return e.cfg.Clone()
 }
 
-// Start launches background schedulers, starts sing-box if available (or auto-bootstraps rules when enabled), and starts health monitoring.
+// Start launches background schedulers, starts sing-box if available, and starts health monitoring.
 func (e *Engine) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	e.ctx = runCtx
 	e.cancel = cancel
+	e.shuttingDown = false
+	e.desiredRunning = true
 	e.mu.Unlock()
 
 	e.updater.StartScheduler(runCtx)
 
-	// Start core if binary exists; do not fail daemon startup if user has not downloaded sing-box yet.
 	if err := e.StartCore(runCtx); err != nil {
 		e.notifier.Emit(notify.Event{
 			Type:     notify.TypeSystem,
@@ -226,83 +264,301 @@ func (e *Engine) Start(ctx context.Context) error {
 }
 
 func (e *Engine) Shutdown() error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+
 	e.mu.Lock()
+	e.shuttingDown = true
+	e.desiredRunning = false
 	cancel := e.cancel
 	e.cancel = nil
 	e.mu.Unlock()
+
+	e.cancelSupervisor()
 	if cancel != nil {
 		cancel()
 	}
 	e.updater.StopScheduler()
+	e.monitor.SetPaused(true)
 	e.monitor.Stop()
 	err := e.core.Stop()
+
+	// Clear log sinks BEFORE closing file descriptor to prevent writes to closed fd.
+	e.core.SetLogSink(nil)
+	e.notifier.SetLogSink(nil)
 	if e.logFile != nil {
 		_ = e.logFile.Close()
+		e.logFile = nil
 	}
 	return err
 }
 
-func (e *Engine) StartCore(ctx context.Context) error {
+func (e *Engine) StartCore(_ context.Context) error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.isShuttingDown() {
+		return errors.New("engine is shutting down")
+	}
+
+	e.mu.Lock()
+	e.desiredRunning = true
+	e.mu.Unlock()
+	e.cancelSupervisor()
+
+	return e.startCoreLocked()
+}
+
+func (e *Engine) startCoreLocked() error {
+	baseCtx := e.baseContext()
+	opCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+	defer cancel()
+
 	cfg := e.Config()
-	if err := e.core.Start(ctx, cfg, e.monitor.ActiveMap()); err != nil {
+	e.monitor.SetPaused(true)
+	if err := e.core.Start(opCtx, cfg, e.monitor.ActiveMap()); err != nil {
+		e.monitor.SetPaused(false)
 		e.notifyChange()
 		return err
 	}
-	e.monitor.Start(ctx)
+
+	e.supMu.Lock()
+	e.lastStartAt = time.Now()
+	e.supMu.Unlock()
+
+	e.monitor.SetPaused(false)
+	// Always bind monitor lifetime strictly to long-lived Engine context (NEVER an HTTP request ctx!).
+	e.monitor.Start(baseCtx)
 	e.notifyChange()
 	return nil
 }
 
 func (e *Engine) StopCore() error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+
+	e.mu.Lock()
+	e.desiredRunning = false
+	e.mu.Unlock()
+	e.cancelSupervisor()
+
+	e.monitor.SetPaused(true)
 	e.monitor.Stop()
 	err := e.core.Stop()
 	e.notifyChange()
 	return err
 }
 
-func (e *Engine) ReloadCore(ctx context.Context) error {
-	cfg := e.Config()
-	wasRunning := e.core.Status().Running
-	if !wasRunning {
-		return e.StartCore(ctx)
+func (e *Engine) ReloadCore(_ context.Context) error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.isShuttingDown() {
+		return errors.New("engine is shutting down")
 	}
-	if err := e.core.Reload(ctx, cfg, e.monitor.ActiveMap()); err != nil {
+	return e.reloadCoreLocked()
+}
+
+func (e *Engine) reloadCoreLocked() error {
+	baseCtx := e.baseContext()
+	opCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+	defer cancel()
+
+	cfg := e.Config()
+	if !e.core.Status().Running {
+		e.mu.Lock()
+		e.desiredRunning = true
+		e.mu.Unlock()
+		return e.startCoreLocked()
+	}
+
+	// Pause & stop health probing BEFORE restarting core so in-flight probes never trigger false failovers.
+	e.monitor.SetPaused(true)
+	e.monitor.Stop()
+
+	if err := e.core.Reload(opCtx, cfg, e.monitor.ActiveMap()); err != nil {
+		// If Reload rejected candidate during preflight, core is still running -> resume monitor cleanly.
+		if e.core.Status().Running {
+			e.monitor.SetPaused(false)
+			e.monitor.Start(baseCtx)
+		}
 		e.notifyChange()
 		return err
 	}
-	e.monitor.Start(ctx)
+
+	e.supMu.Lock()
+	e.lastStartAt = time.Now()
+	e.supMu.Unlock()
+
+	e.monitor.SetPaused(false)
+	e.monitor.Start(baseCtx)
 	e.notifyChange()
 	return nil
 }
 
-// UpdateConfig atomically validates, persists, updates monitor state, and reloads sing-box if core-affecting config changed.
-func (e *Engine) UpdateConfig(ctx context.Context, mutate func(*config.Config) error, reloadCore bool) (config.Config, error) {
-	e.mu.Lock()
-	next := e.cfg.Clone()
+// UpdateConfig atomically validates (including sing-box preflight when running), persists,
+// updates monitor state, and reloads sing-box if core-affecting config changed.
+func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) error, reloadCore bool) (config.Config, error) {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+
+	if e.isShuttingDown() {
+		return config.Config{}, errors.New("engine is shutting down")
+	}
+
+	prev := e.Config()
+	next := prev.Clone()
 	if err := mutate(&next); err != nil {
-		e.mu.Unlock()
 		return config.Config{}, err
 	}
 	next.Normalize()
 	if err := next.Validate(); err != nil {
-		e.mu.Unlock()
 		return config.Config{}, err
 	}
+
+	// Stage & validate against sing-box BEFORE persisting if core is running and reload is needed.
+	wasRunning := e.core.Status().Running
+	if reloadCore && wasRunning {
+		valCtx, cancel := context.WithTimeout(e.baseContext(), 10*time.Second)
+		valErr := e.core.ValidateConfig(valCtx, next, e.monitor.ActiveMap())
+		cancel()
+		if valErr != nil {
+			return config.Config{}, valErr
+		}
+	}
+
 	if err := e.store.Save(next); err != nil {
-		e.mu.Unlock()
 		return config.Config{}, err
 	}
+
+	e.mu.Lock()
 	e.cfg = next
 	e.mu.Unlock()
 
 	e.monitor.UpdateConfig(next)
-	if reloadCore && e.core.Status().Running {
-		if err := e.ReloadCore(ctx); err != nil {
-			return next, err
+	if reloadCore && wasRunning {
+		if err := e.reloadCoreLocked(); err != nil {
+			// Roll back persisted & active config and restore last-known-good core if live bind/start failed!
+			saveErr := e.store.Save(prev)
+			e.mu.Lock()
+			e.cfg = prev
+			e.mu.Unlock()
+			e.monitor.UpdateConfig(prev)
+			var restartErr error
+			if !e.core.Status().Running {
+				restartErr = e.startCoreLocked()
+			}
+			e.notifyChange()
+			if saveErr != nil || restartErr != nil {
+				return prev, fmt.Errorf("reload failed (%w); rollback errors: save=%v restart=%v", err, saveErr, restartErr)
+			}
+			return prev, fmt.Errorf("reload failed (rolled back to previous config): %w", err)
 		}
 	}
 	e.notifyChange()
 	return next, nil
+}
+
+// ProbeAll runs an on-demand probe using the Engine's long-lived context so a client HTTP disconnect
+// never cancels probes and poisons node health.
+func (e *Engine) ProbeAll() map[string]health.NodeStatus {
+	ctx, cancel := context.WithTimeout(e.baseContext(), 30*time.Second)
+	defer cancel()
+	return e.monitor.ProbeAll(ctx)
+}
+
+func (e *Engine) ProbeNode(nodeID string) (health.NodeStatus, error) {
+	ctx, cancel := context.WithTimeout(e.baseContext(), 15*time.Second)
+	defer cancel()
+	return e.monitor.ProbeNode(ctx, nodeID)
+}
+
+func (e *Engine) handleCoreCrash(exitErr error) {
+	// Immediately pause health probing so missing core does not produce false "All Nodes Down" alerts.
+	e.monitor.SetPaused(true)
+	e.monitor.Stop()
+
+	if e.isShuttingDown() || !e.isDesiredRunning() {
+		return
+	}
+
+	e.supMu.Lock()
+	now := time.Now()
+	// Reset crash streak ONLY if a successful start ran stably for >= stableUptimeReset AFTER the previous crash.
+	if e.lastStartAt.After(e.lastCrashAt) && now.Sub(e.lastStartAt) >= stableUptimeReset {
+		e.crashStreak = 0
+	}
+	e.lastCrashAt = now
+	e.crashStreak++
+	streak := e.crashStreak
+	if e.supCancel != nil {
+		e.supCancel()
+	}
+	supCtx, supCancel := context.WithCancel(e.baseContext())
+	e.supCancel = supCancel
+	e.supMu.Unlock()
+
+	c := e.Config()
+	if streak > maxSupervisorFailures {
+		title, msg := "HS-PRX 内核连续崩溃已停止重试", fmt.Sprintf("sing-box 连续异常退出 %d 次：%v，请检查日志并手动启动。", streak, exitErr)
+		if c.Language == "en" {
+			title, msg = "HS-PRX Core Crash Loop Stopped", fmt.Sprintf("sing-box crashed %d times consecutively: %v. Check logs and restart manually.", streak, exitErr)
+		}
+		e.notifier.Emit(notify.Event{
+			Type:     notify.TypeSystem,
+			Severity: notify.SeverityCritical,
+			Title:    title,
+			Message:  msg,
+		}, c.Alerts)
+		e.notifyChange()
+		return
+	}
+
+	backoff := time.Duration(1<<uint(streak-1)) * 2 * time.Second
+	if backoff > 30*time.Second {
+		backoff = 30 * time.Second
+	}
+
+	title, msg := "HS-PRX 内核异常退出", fmt.Sprintf("sing-box 退出：%v，将在 %s 后自动重启（第 %d/%d 次）", exitErr, backoff, streak, maxSupervisorFailures)
+	if c.Language == "en" {
+		title, msg = "HS-PRX Core Exited", fmt.Sprintf("sing-box exited: %v; restarting in %s (attempt %d/%d)", exitErr, backoff, streak, maxSupervisorFailures)
+	}
+	e.notifier.Emit(notify.Event{
+		Type:     notify.TypeSystem,
+		Severity: notify.SeverityWarning,
+		Title:    title,
+		Message:  msg,
+	}, c.Alerts)
+	e.notifyChange()
+
+	go func() {
+		timer := time.NewTimer(backoff)
+		defer timer.Stop()
+		select {
+		case <-supCtx.Done():
+			return
+		case <-timer.C:
+		}
+		if e.isShuttingDown() || !e.isDesiredRunning() {
+			return
+		}
+		e.lifeMu.Lock()
+		defer e.lifeMu.Unlock()
+		if e.isShuttingDown() || !e.isDesiredRunning() || e.core.Status().Running {
+			return
+		}
+		if err := e.startCoreLocked(); err != nil {
+			go e.handleCoreCrash(err)
+		}
+	}()
+}
+
+func (e *Engine) cancelSupervisor() {
+	e.supMu.Lock()
+	if e.supCancel != nil {
+		e.supCancel()
+		e.supCancel = nil
+	}
+	e.crashStreak = 0
+	e.supMu.Unlock()
 }
 
 func (e *Engine) Status() StatusSnapshot {
@@ -336,7 +592,8 @@ func (e *Engine) Status() StatusSnapshot {
 				activeName = n.Name
 			}
 		}
-		if st.AllDown {
+		// Only enabled endpoints contribute to active outage aggregation.
+		if ep.Enabled && st.AllDown {
 			criticalDown = append(criticalDown, fmt.Sprintf("%s (:%d)", ep.Name, ep.Port))
 		}
 		redactedEP := ep
@@ -345,7 +602,8 @@ func (e *Engine) Status() StatusSnapshot {
 			Endpoint:       redactedEP,
 			ActiveNodeID:   st.ActiveNodeID,
 			ActiveNodeName: activeName,
-			AllDown:        st.AllDown,
+			ManualPinned:   st.ManualPinned,
+			AllDown:        ep.Enabled && st.AllDown,
 			LastSwitchAt:   st.LastSwitchAt,
 			LastSwitchMsg:  st.LastSwitchMsg,
 		})
@@ -359,6 +617,7 @@ func (e *Engine) Status() StatusSnapshot {
 		Language:     cfg.Language,
 		Core:         e.core.Status(),
 		Routing:      cfg.Routing,
+		DNS:          cfg.DNS,
 		Endpoints:    epsRT,
 		Nodes:        nodesRT,
 		HealthConfig: cfg.Health,

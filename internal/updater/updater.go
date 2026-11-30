@@ -58,6 +58,16 @@ type State struct {
 	RulesInstalled []string          `json:"rules_installed,omitempty"`
 }
 
+func (s State) deepCopy() State {
+	cp := s
+	cp.RulesHashes = make(map[string]string, len(s.RulesHashes))
+	for k, v := range s.RulesHashes {
+		cp.RulesHashes[k] = v
+	}
+	cp.RulesInstalled = append([]string(nil), s.RulesInstalled...)
+	return cp
+}
+
 type CoreResult struct {
 	Updated bool   `json:"updated"`
 	Version string `json:"version"`
@@ -65,13 +75,14 @@ type CoreResult struct {
 }
 
 type RulesResult struct {
-	Updated   bool     `json:"updated"`
-	Files     []string `json:"files"`
-	Changed   []string `json:"changed,omitempty"`
+	Updated bool     `json:"updated"`
+	Files   []string `json:"files"`
+	Changed []string `json:"changed,omitempty"`
 }
 
 type Manager struct {
 	mu             sync.RWMutex
+	saveMu         sync.Mutex
 	paths          config.Paths
 	state          State
 	httpClient     *http.Client
@@ -80,6 +91,8 @@ type Manager struct {
 	onRulesUpdated func(changed []string)
 	ruleSources    []RuleSource
 	releaseAPIURL  string
+	lastCoreFail   time.Time
+	lastRulesFail  time.Time
 
 	schedMu     sync.Mutex
 	schedCancel context.CancelFunc
@@ -89,10 +102,10 @@ type Manager struct {
 
 func NewManager(paths config.Paths, getConfig func() config.Config) *Manager {
 	m := &Manager{
-		paths:       paths,
-		getConfig:   getConfig,
-		httpClient:  &http.Client{Timeout: 90 * time.Second},
-		ruleSources: DefaultRuleSources,
+		paths:         paths,
+		getConfig:     getConfig,
+		httpClient:    &http.Client{Timeout: 90 * time.Second},
+		ruleSources:   DefaultRuleSources,
 		releaseAPIURL: "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
 		state: State{
 			RulesHashes: map[string]string{},
@@ -118,20 +131,15 @@ func (m *Manager) SetEndpoints(releaseAPIURL string, ruleSources []RuleSource) {
 		m.releaseAPIURL = releaseAPIURL
 	}
 	if ruleSources != nil {
-		m.ruleSources = ruleSources
+		m.ruleSources = append([]RuleSource(nil), ruleSources...)
 	}
 }
 
 func (m *Manager) State() State {
-	m.refreshLocalInventory()
+	m.refreshRulesInventoryFast()
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	cp := m.state
-	cp.RulesHashes = make(map[string]string, len(m.state.RulesHashes))
-	for k, v := range m.state.RulesHashes {
-		cp.RulesHashes[k] = v
-	}
-	cp.RulesInstalled = append([]string(nil), m.state.RulesInstalled...)
+	cp := m.state.deepCopy()
+	m.mu.RUnlock()
 	return cp
 }
 
@@ -148,7 +156,6 @@ func (m *Manager) StartScheduler(ctx context.Context) {
 		ticker := time.NewTicker(15 * time.Minute)
 		defer ticker.Stop()
 
-		// Initial delayed check (only runs enabled auto-update tasks whose interval elapsed).
 		select {
 		case <-runCtx.Done():
 			return
@@ -183,14 +190,22 @@ func (m *Manager) runDueUpdates(ctx context.Context) {
 	cfg := m.getConfig()
 	st := m.State()
 
-	if cfg.Updates.RulesAutoUpdate {
+	m.mu.RLock()
+	ruleCount := len(m.ruleSources)
+	lastCoreFail := m.lastCoreFail
+	lastRulesFail := m.lastRulesFail
+	m.mu.RUnlock()
+
+	const failRetryBackoff = 30 * time.Minute
+
+	if cfg.Updates.RulesAutoUpdate && time.Since(lastRulesFail) >= failRetryBackoff {
 		interval := time.Duration(cfg.Updates.RulesIntervalHours) * time.Hour
-		if len(st.RulesInstalled) < len(m.ruleSources) || time.Since(st.RulesCheckedAt) >= interval {
+		if len(st.RulesInstalled) < ruleCount || time.Since(st.RulesCheckedAt) >= interval {
 			_, _ = m.UpdateRules(ctx)
 		}
 	}
 
-	if cfg.Updates.CoreAutoUpdate {
+	if cfg.Updates.CoreAutoUpdate && time.Since(lastCoreFail) >= failRetryBackoff {
 		interval := time.Duration(cfg.Updates.CoreIntervalHours) * time.Hour
 		if st.CoreVersion == "" || time.Since(st.CoreCheckedAt) >= interval {
 			_, _ = m.UpdateCore(ctx)
@@ -198,7 +213,8 @@ func (m *Manager) runDueUpdates(ctx context.Context) {
 	}
 }
 
-// UpdateCore downloads, verifies, and atomically installs the latest sing-box binary for the host OS/arch.
+// UpdateCore downloads, SHA-256 verifies (when GitHub provides asset digest), validates, and
+// atomically installs the latest sing-box binary for the host OS/arch.
 func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	m.coreOpMu.Lock()
 	defer m.coreOpMu.Unlock()
@@ -213,10 +229,16 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	apiURL := m.releaseAPIURL
 	m.mu.Unlock()
 
+	succeeded := false
 	defer func() {
 		m.mu.Lock()
 		m.state.CoreUpdating = false
-		m.state.CoreCheckedAt = time.Now()
+		if succeeded {
+			m.state.CoreCheckedAt = time.Now()
+			m.lastCoreFail = time.Time{}
+		} else {
+			m.lastCoreFail = time.Now()
+		}
 		m.mu.Unlock()
 		m.saveState()
 	}()
@@ -230,21 +252,26 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	ver := strings.TrimPrefix(rel.TagName, "v")
 	m.mu.Lock()
 	m.state.CoreLatest = ver
-	currentVer := m.state.CoreVersion
 	m.mu.Unlock()
 
 	destPath := filepath.Join(m.paths.BinDir, "sing-box")
-	if currentVer == ver {
-		if info, err := os.Stat(destPath); err == nil && info.Size() > 0 {
+	if info, err := os.Stat(destPath); err == nil && !info.IsDir() && info.Size() > 0 {
+		if installedVer, err := singbox.QueryBinaryVersion(ctx, destPath); err == nil && installedVer == ver {
+			m.mu.Lock()
+			m.state.CoreVersion = installedVer
+			m.mu.Unlock()
+			succeeded = true
 			return CoreResult{Updated: false, Version: ver, Path: destPath}, nil
 		}
 	}
 
 	assetName := fmt.Sprintf("sing-box-%s-%s-%s.tar.gz", ver, runtime.GOOS, runtime.GOARCH)
 	downloadURL := ""
+	expectedDigest := ""
 	for _, a := range rel.Assets {
 		if a.Name == assetName {
 			downloadURL = a.BrowserDownloadURL
+			expectedDigest = strings.TrimSpace(a.Digest)
 			break
 		}
 	}
@@ -253,9 +280,36 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
-	downloadURL = m.applyMirror(downloadURL)
+	mirrorPrefix := ""
+	if m.getConfig != nil {
+		mirrorPrefix = strings.TrimSpace(m.getConfig().Updates.GitHubMirror)
+	}
+	if mirrorPrefix != "" && !strings.HasPrefix(expectedDigest, "sha256:") {
+		err := errors.New("refusing mirror download without official SHA-256 asset digest")
+		m.setCoreErr(err)
+		return CoreResult{}, err
+	}
+	downloadURL = applyMirrorPrefix(downloadURL, mirrorPrefix)
 
-	binBytes, err := m.downloadAndExtractSingbox(ctx, downloadURL)
+	archiveBytes, err := m.downloadBytes(ctx, downloadURL, 128<<20)
+	if err != nil {
+		m.setCoreErr(err)
+		return CoreResult{}, err
+	}
+
+	// Verify official SHA-256 digest before extracting or executing a single byte!
+	if strings.HasPrefix(expectedDigest, "sha256:") {
+		want := strings.ToLower(strings.TrimPrefix(expectedDigest, "sha256:"))
+		sum := sha256.Sum256(archiveBytes)
+		got := hex.EncodeToString(sum[:])
+		if got != want {
+			err := fmt.Errorf("sing-box checksum mismatch: got %s want %s", got, want)
+			m.setCoreErr(err)
+			return CoreResult{}, err
+		}
+	}
+
+	binBytes, err := extractSingboxBinary(archiveBytes)
 	if err != nil {
 		m.setCoreErr(err)
 		return CoreResult{}, err
@@ -291,10 +345,14 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	}
 	_ = tmpFile.Close()
 
-	// Verify the downloaded binary executes properly before replacing.
 	verifiedVer, err := singbox.QueryBinaryVersion(ctx, tmpPath)
 	if err != nil {
 		m.setCoreErr(fmt.Errorf("downloaded sing-box failed verification: %w", err))
+		return CoreResult{}, err
+	}
+	if !strings.HasPrefix(verifiedVer, ver) {
+		err := fmt.Errorf("downloaded sing-box version mismatch: got %q expected %q", verifiedVer, ver)
+		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
 
@@ -303,6 +361,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		return CoreResult{}, err
 	}
 	cleanup = false
+	syncDir(m.paths.BinDir)
 
 	m.mu.Lock()
 	m.state.CoreVersion = verifiedVer
@@ -311,6 +370,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	m.state.CoreError = ""
 	cb := m.onCoreUpdated
 	m.mu.Unlock()
+	succeeded = true
 	m.saveState()
 
 	if cb != nil {
@@ -319,7 +379,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	return CoreResult{Updated: true, Version: verifiedVer, Path: destPath}, nil
 }
 
-// UpdateRules downloads official binary .srs rule-sets independently from the core binary.
+// UpdateRules stages and validates ALL binary .srs rule-sets before atomically swapping any file.
 func (m *Manager) UpdateRules(ctx context.Context) (RulesResult, error) {
 	m.rulesOpMu.Lock()
 	defer m.rulesOpMu.Unlock()
@@ -334,64 +394,94 @@ func (m *Manager) UpdateRules(ctx context.Context) (RulesResult, error) {
 	sources := append([]RuleSource(nil), m.ruleSources...)
 	m.mu.Unlock()
 
+	succeeded := false
 	defer func() {
 		m.mu.Lock()
 		m.state.RulesUpdating = false
-		m.state.RulesCheckedAt = time.Now()
+		if succeeded {
+			m.state.RulesCheckedAt = time.Now()
+			m.lastRulesFail = time.Time{}
+		} else {
+			m.lastRulesFail = time.Now()
+		}
 		m.mu.Unlock()
-		m.refreshLocalInventory()
+		m.refreshRulesInventoryFast()
 		m.saveState()
 	}()
 
-	var changed []string
-	var installed []string
+	type stagedRule struct {
+		name string
+		data []byte
+		hash string
+		dest string
+	}
+	staged := make([]stagedRule, 0, len(sources))
 
+	// Stage 1: Download & validate every rule-set BEFORE mutating RulesDir.
 	for _, src := range sources {
+		if filepath.Base(src.Filename) != src.Filename || strings.Contains(src.Filename, "..") {
+			err := fmt.Errorf("invalid rule filename %q", src.Filename)
+			m.setRulesErr(err)
+			return RulesResult{}, err
+		}
 		dlURL := m.applyMirror(src.URL)
 		data, err := m.downloadBytes(ctx, dlURL, 32<<20)
 		if err != nil {
 			m.setRulesErr(fmt.Errorf("download %s: %w", src.Filename, err))
 			return RulesResult{}, err
 		}
-		// Basic integrity guard: reject empty payloads or HTML error pages.
-		if len(data) < 16 || bytes.HasPrefix(bytes.TrimSpace(data), []byte("<")) {
-			err := fmt.Errorf("invalid rule-set payload for %s", src.Filename)
+		// sing-box binary rule-set (.srs) files always start with the 3-byte magic header "SRS".
+		if len(data) < 16 || !bytes.HasPrefix(data, []byte("SRS")) {
+			err := fmt.Errorf("invalid binary .srs rule-set payload for %s", src.Filename)
 			m.setRulesErr(err)
 			return RulesResult{}, err
 		}
-
 		sum := sha256.Sum256(data)
-		hexSum := hex.EncodeToString(sum[:])
-		dest := filepath.Join(m.paths.RulesDir, src.Filename)
+		staged = append(staged, stagedRule{
+			name: src.Filename,
+			data: data,
+			hash: hex.EncodeToString(sum[:]),
+			dest: filepath.Join(m.paths.RulesDir, src.Filename),
+		})
+	}
 
-		existingSum := fileSHA256(dest)
-		if existingSum != hexSum {
-			if err := writeAtomicBytes(dest, data, 0o644); err != nil {
+	// Stage 2: Commit changed files atomically.
+	var changed []string
+	var installed []string
+	newHashes := make(map[string]string, len(staged))
+	for _, item := range staged {
+		if fileSHA256(item.dest) != item.hash {
+			if err := writeAtomicBytes(item.dest, item.data, 0o644); err != nil {
 				m.setRulesErr(err)
 				return RulesResult{}, err
 			}
-			changed = append(changed, src.Filename)
+			changed = append(changed, item.name)
 		}
-
-		m.mu.Lock()
-		if m.state.RulesHashes == nil {
-			m.state.RulesHashes = map[string]string{}
-		}
-		m.state.RulesHashes[src.Filename] = hexSum
-		m.mu.Unlock()
-		installed = append(installed, src.Filename)
+		newHashes[item.name] = item.hash
+		installed = append(installed, item.name)
+	}
+	if len(changed) > 0 {
+		syncDir(m.paths.RulesDir)
 	}
 
+	m.mu.Lock()
+	if m.state.RulesHashes == nil {
+		m.state.RulesHashes = map[string]string{}
+	}
+	for k, v := range newHashes {
+		m.state.RulesHashes[k] = v
+	}
 	if len(changed) > 0 {
-		m.mu.Lock()
 		m.state.RulesUpdatedAt = time.Now()
 		m.state.RulesError = ""
-		cb := m.onRulesUpdated
-		m.mu.Unlock()
-		m.saveState()
-		if cb != nil {
-			cb(changed)
-		}
+	}
+	cb := m.onRulesUpdated
+	m.mu.Unlock()
+	succeeded = true
+	m.saveState()
+
+	if len(changed) > 0 && cb != nil {
+		cb(changed)
 	}
 
 	return RulesResult{
@@ -406,6 +496,7 @@ type ghRelease struct {
 	Assets  []struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
+		Digest             string `json:"digest"`
 	} `json:"assets"`
 }
 
@@ -424,18 +515,16 @@ func (m *Manager) fetchLatestRelease(ctx context.Context, apiURL string) (ghRele
 	return rel, nil
 }
 
-func (m *Manager) downloadAndExtractSingbox(ctx context.Context, dlURL string) ([]byte, error) {
-	raw, err := m.downloadBytes(ctx, dlURL, 128<<20)
-	if err != nil {
-		return nil, err
-	}
-	gz, err := gzip.NewReader(bytes.NewReader(raw))
+func extractSingboxBinary(archiveBytes []byte) ([]byte, error) {
+	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
 	if err != nil {
 		return nil, fmt.Errorf("open sing-box gzip: %w", err)
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
+	const maxDecompressedTotal int64 = 256 << 20
+	tr := tar.NewReader(io.LimitReader(gz, maxDecompressedTotal))
+	var binBytes []byte
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -444,11 +533,19 @@ func (m *Manager) downloadAndExtractSingbox(ctx context.Context, dlURL string) (
 		if err != nil {
 			return nil, fmt.Errorf("read sing-box tar: %w", err)
 		}
-		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == "sing-box" {
-			return io.ReadAll(io.LimitReader(tr, 200<<20))
+		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == "sing-box" && binBytes == nil {
+			const maxBin int64 = 180 << 20
+			data, err := readAllStrict(tr, maxBin)
+			if err != nil {
+				return nil, err
+			}
+			binBytes = data
 		}
 	}
-	return nil, errors.New("sing-box binary not found inside release archive")
+	if len(binBytes) == 0 {
+		return nil, errors.New("sing-box binary not found inside release archive")
+	}
+	return binBytes, nil
 }
 
 func (m *Manager) downloadBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
@@ -465,15 +562,29 @@ func (m *Manager) downloadBytes(ctx context.Context, rawURL string, maxBytes int
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("HTTP %d for %s", resp.StatusCode, rawURL)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	return readAllStrict(resp.Body, maxBytes)
+}
+
+func readAllStrict(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("download exceeded size limit (%d bytes)", maxBytes)
+	}
+	return data, nil
 }
 
 func (m *Manager) applyMirror(rawURL string) string {
 	if m.getConfig == nil {
 		return rawURL
 	}
-	mirror := strings.TrimSpace(m.getConfig().Updates.GitHubMirror)
-	if mirror == "" {
+	return applyMirrorPrefix(rawURL, strings.TrimSpace(m.getConfig().Updates.GitHubMirror))
+}
+
+func applyMirrorPrefix(rawURL, mirror string) string {
+	if mirror == "" || !strings.HasPrefix(mirror, "https://") {
 		return rawURL
 	}
 	if !strings.HasPrefix(rawURL, "https://github.com/") && !strings.HasPrefix(rawURL, "https://raw.githubusercontent.com/") {
@@ -497,28 +608,34 @@ func (m *Manager) setRulesErr(err error) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) refreshLocalInventory() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Manager) refreshRulesInventoryFast() {
+	m.mu.RLock()
+	sources := append([]RuleSource(nil), m.ruleSources...)
+	m.mu.RUnlock()
 
 	var installed []string
-	for _, src := range m.ruleSources {
+	for _, src := range sources {
 		p := filepath.Join(m.paths.RulesDir, src.Filename)
-		if info, err := os.Stat(p); err == nil && info.Size() > 0 {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
 			installed = append(installed, src.Filename)
 		}
 	}
+
+	m.mu.Lock()
 	m.state.RulesInstalled = installed
+	m.mu.Unlock()
+}
+
+// refreshLocalInventory runs once on startup (never under lock during exec).
+func (m *Manager) refreshLocalInventory() {
+	m.refreshRulesInventoryFast()
 
 	binPath := filepath.Join(m.paths.BinDir, "sing-box")
-	if m.getConfig != nil {
-		if override := strings.TrimSpace(m.getConfig().Updates.CoreBinaryPath); override != "" {
-			binPath = override
-		}
-	}
-	if info, err := os.Stat(binPath); err == nil && info.Size() > 0 && m.state.CoreVersion == "" {
+	if info, err := os.Stat(binPath); err == nil && !info.IsDir() && info.Size() > 0 {
 		if ver, err := singbox.QueryBinaryVersion(context.Background(), binPath); err == nil {
+			m.mu.Lock()
 			m.state.CoreVersion = ver
+			m.mu.Unlock()
 		}
 	}
 }
@@ -540,9 +657,13 @@ func (m *Manager) loadState() {
 }
 
 func (m *Manager) saveState() {
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+
 	m.mu.RLock()
-	st := m.state
+	st := m.state.deepCopy()
 	m.mu.RUnlock()
+
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return
@@ -593,4 +714,11 @@ func writeAtomicBytes(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }

@@ -15,13 +15,6 @@ permissions:
 
 jobs:
   build-macos:
-    strategy:
-      matrix:
-        include:
-          - arch: arm64
-            cgo_arch: arm64
-          - arch: amd64
-            cgo_arch: x86_64
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -46,16 +39,15 @@ jobs:
           esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      - name: Build macOS .app (${{ matrix.arch }})
+      - name: Build macOS .app (arm64 & amd64)
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-          GOARCH: ${{ matrix.arch }}
-          CGO_CFLAGS: -arch ${{ matrix.cgo_arch }}
-          CGO_LDFLAGS: -arch ${{ matrix.cgo_arch }}
-        run: ./scripts/build-macos-app.sh
+        run: |
+          GOARCH=arm64 CGO_CFLAGS="-arch arm64" CGO_LDFLAGS="-arch arm64" ./scripts/build-macos-app.sh
+          GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" ./scripts/build-macos-app.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: macos-${{ matrix.arch }}
+          name: macos
           path: dist/hs-prx-*.tar.gz
 
   build-linux-amd64:

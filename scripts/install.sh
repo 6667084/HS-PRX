@@ -101,6 +101,10 @@ elif [ "$OS" = "linux" ]; then
     mkdir -p "$HOME/.local/share/applications"
     sed "s|^Exec=.*|Exec=\"${BIN_DIR}/hs-prx\" app|" "$TMP/hs-prx.desktop" > "$HOME/.local/share/applications/hs-prx.desktop"
   fi
+  if [ -f "$TMP/hs-prx.svg" ]; then
+    mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
+    install -m 0644 "$TMP/hs-prx.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/hs-prx.svg"
+  fi
   echo "Installed CLI: $BIN_DIR/hs-prx"
 else
   echo "Unsupported OS: $OS" >&2

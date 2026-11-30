@@ -39,8 +39,8 @@ func TestCLIEndToEndOfflineAndJSON(t *testing.T) {
 		"HS_PRX_DATA_DIR":   filepath.Join(dir, "data"),
 	}
 
-	// 1. Version JSON
-	code, out, errOut := captureRun(t, env, "version", "--json")
+	// 1. Version JSON (also confirm macOS LaunchServices -psn_* arg is safely ignored)
+	code, out, errOut := captureRun(t, env, "-psn_0_123456", "version", "--json")
 	if code != 0 {
 		t.Fatalf("version failed: code=%d err=%s", code, errOut)
 	}

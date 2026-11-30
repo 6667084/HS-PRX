@@ -45,6 +45,7 @@ func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
 	s.registerRoutes(mux)
 	s.http = &http.Server{
 		Handler:           s.securityMiddleware(mux),
+		BaseContext:       func(net.Listener) context.Context { return sCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 	}
@@ -88,13 +89,14 @@ func (s *Server) URL() string {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	// Cancel SSE streams immediately so Shutdown returns cleanly in milliseconds!
+	// Cancel SSE streams and in-flight contexts immediately so Shutdown returns cleanly.
 	if s.shutdownFn != nil {
 		s.shutdownFn()
 	}
 	if s.http == nil {
 		return nil
 	}
+	s.http.SetKeepAlivesEnabled(false)
 	if err := s.http.Shutdown(ctx); err != nil {
 		_ = s.http.Close()
 		return err

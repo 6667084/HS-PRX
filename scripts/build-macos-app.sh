@@ -2,21 +2,74 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-1.1.0}"
 GOARCH="${GOARCH:-$(go env GOARCH)}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
-APP_DIR="$DIST_DIR/HS-PRX.app"
+APP_DIR="${APP_DIR:-$DIST_DIR/HS-PRX.app}"
+CREATE_TARBALL="${CREATE_TARBALL:-1}"
 
+build_icns() {
+  local src_png="$ROOT_DIR/assets/icon-1024.png"
+  local out_icns="$1"
+  if [ ! -f "$src_png" ]; then
+    echo "Warning: $src_png not found; skipping AppIcon.icns" >&2
+    return 0
+  fi
+  if ! command -v sips >/dev/null 2>&1 || ! command -v iconutil >/dev/null 2>&1; then
+    echo "Warning: sips/iconutil unavailable; skipping AppIcon.icns" >&2
+    return 0
+  fi
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  local iconset="$tmp_dir/AppIcon.iconset"
+  mkdir -p "$iconset"
+
+  sips -z 16 16     "$src_png" --out "$iconset/icon_16x16.png" >/dev/null
+  sips -z 32 32     "$src_png" --out "$iconset/icon_16x16@2x.png" >/dev/null
+  sips -z 32 32     "$src_png" --out "$iconset/icon_32x32.png" >/dev/null
+  sips -z 64 64     "$src_png" --out "$iconset/icon_32x32@2x.png" >/dev/null
+  sips -z 128 128   "$src_png" --out "$iconset/icon_128x128.png" >/dev/null
+  sips -z 256 256   "$src_png" --out "$iconset/icon_128x128@2x.png" >/dev/null
+  sips -z 256 256   "$src_png" --out "$iconset/icon_256x256.png" >/dev/null
+  sips -z 512 512   "$src_png" --out "$iconset/icon_256x256@2x.png" >/dev/null
+  sips -z 512 512   "$src_png" --out "$iconset/icon_512x512.png" >/dev/null
+  cp "$src_png" "$iconset/icon_512x512@2x.png"
+
+  iconutil -c icns "$iconset" -o "$out_icns"
+  rm -rf "$tmp_dir"
+}
+
+rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 LDFLAGS="-s -w -X github.com/6667084/HS-PRX/internal/app.Version=${VERSION} -X github.com/6667084/HS-PRX/internal/app.BuildMode=desktop"
 
-echo "Building HS-PRX macOS desktop binary (${GOARCH})..."
-(
-  cd "$ROOT_DIR"
-  CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" \
-    go build -tags desktop -ldflags "$LDFLAGS" -o "$APP_DIR/Contents/MacOS/hs-prx" ./cmd/hs-prx
-)
+if [ "$GOARCH" = "universal" ]; then
+  echo "Building HS-PRX macOS universal desktop binary (arm64 + amd64)..."
+  TMP_BIN="$(mktemp -d)"
+  trap 'rm -rf "$TMP_BIN"' EXIT
+  (
+    cd "$ROOT_DIR"
+    CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 CGO_CFLAGS="-arch arm64" CGO_LDFLAGS="-arch arm64" \
+      go build -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-arm64" ./cmd/hs-prx
+    CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" \
+      go build -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-amd64" ./cmd/hs-prx
+  )
+  lipo -create -output "$APP_DIR/Contents/MacOS/hs-prx" "$TMP_BIN/hs-prx-arm64" "$TMP_BIN/hs-prx-amd64"
+else
+  echo "Building HS-PRX macOS desktop binary (${GOARCH})..."
+  C_ARCH="$GOARCH"
+  if [ "$GOARCH" = "amd64" ]; then
+    C_ARCH="x86_64"
+  fi
+  (
+    cd "$ROOT_DIR"
+    CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" CGO_CFLAGS="-arch ${C_ARCH}" CGO_LDFLAGS="-arch ${C_ARCH}" \
+      go build -tags desktop -ldflags "$LDFLAGS" -o "$APP_DIR/Contents/MacOS/hs-prx" ./cmd/hs-prx
+  )
+fi
+
+build_icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,8 +88,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>${VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>hs-prx</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key>
   <string>12.0</string>
   <key>NSHighResolutionCapable</key>
@@ -55,7 +112,9 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 fi
 
-cp "$APP_DIR/Contents/MacOS/hs-prx" "$DIST_DIR/hs-prx-darwin-${GOARCH}"
-tar -C "$DIST_DIR" -czf "$DIST_DIR/hs-prx-${VERSION}-darwin-${GOARCH}.tar.gz" HS-PRX.app
+if [ "$CREATE_TARBALL" = "1" ] && [ "$GOARCH" != "universal" ]; then
+  mkdir -p "$DIST_DIR"
+  tar -C "$(dirname "$APP_DIR")" -czf "$DIST_DIR/hs-prx-${VERSION}-darwin-${GOARCH}.tar.gz" "$(basename "$APP_DIR")"
+  echo "Archive: $DIST_DIR/hs-prx-${VERSION}-darwin-${GOARCH}.tar.gz"
+fi
 echo "Built: $APP_DIR"
-echo "Archive: $DIST_DIR/hs-prx-${VERSION}-darwin-${GOARCH}.tar.gz"

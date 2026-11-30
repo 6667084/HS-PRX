@@ -10,7 +10,8 @@
 
 ### 1. macOS 桌面应用与菜单栏托盘
 
-- **应用包**：`HS-PRX.app` 内置完整 `hs-prx` 二进制。启动后常驻 macOS 顶部菜单栏，展示实时状态点与各端口激活节点。
+- **系统安装包**：提供 Universal `.dmg`（Apple Silicon + Intel 通用，拖入「应用程序」）与 Universal `.pkg`（一键安装 `/Applications/HS-PRX.app` 并自动链接 `/usr/local/bin/hs-prx`），完整安装与 Gatekeeper 说明见 [安装指南](install.md)。
+- **应用包**：`HS-PRX.app` 内置完整 `hs-prx` 通用二进制与高清 `AppIcon.icns`。启动后常驻 macOS 顶部菜单栏，展示实时状态点与各端口激活节点。
 - **独立窗口**：原生 `NSWindow` + `WKWebView` 渲染内嵌极简控制面板；关闭窗口仅隐藏至托盘，代理服务持续在后台运行。
 - **提醒机制**：
   - 节点切换 / 自动恢复：发送 macOS 系统通知。
@@ -26,6 +27,7 @@
 
 ### 2. Linux 桌面版与无头服务器版
 
+- **系统安装包**：提供原生 `.deb`（Debian / Ubuntu / Mint）与 `.rpm`（Fedora / RHEL / Rocky / openSUSE），均区分 `hs-prx-desktop`（桌面版）与 `hs-prx`（无头服务器版），内置应用图标、`.desktop` 入口与 `/usr/lib/systemd/{system,user}/hs-prx.service`；详情见 [安装指南](install.md)。
 - **桌面版（Desktop）**：使用 GTK3 + WebKitGTK 4.1 提供原生窗口、系统托盘与强提醒对话框（`GtkMessageDialog` / `zenity` / `notify-send`），附 `.desktop` 菜单项；支持 `hs-prx daemon install --mode app` 写入 `~/.config/autostart/hs-prx.desktop`。
 - **无头服务器版（Headless）**：纯静态编译（`CGO_ENABLED=0`），零图形依赖，通过 `hs-prx serve` 或 `systemd` 运行；当无桌面会话时，全节点故障告警自动记录至结构化日志、推送 Web UI 置顶警告栏，并可转发至自定义 HTTP Webhook。
 - **系统重启自动启动**：
@@ -58,13 +60,15 @@
 
 ### 1. macOS Desktop App & Menu Bar Tray
 
-- **App Bundle**: `HS-PRX.app` wraps the native `hs-prx` binary with a macOS menu bar icon showing live core status, per-endpoint active nodes, and quick routing-mode switching.
+- **Native Installers**: Distributed as Universal `.dmg` (Apple Silicon + Intel) and Universal `.pkg` (installs `/Applications/HS-PRX.app` + `/usr/local/bin/hs-prx` CLI). See [Installation Guide](install.md).
+- **App Bundle**: `HS-PRX.app` wraps the native universal `hs-prx` binary and `AppIcon.icns` with a macOS menu bar icon showing live core status, per-endpoint active nodes, and quick routing-mode switching.
 - **Window**: Native `NSWindow` + `WKWebView` displaying the embedded UI. Closing the window hides it to the menu bar while proxy ports stay active.
 - **Alerts**: macOS system notifications on failover/recovery; native `NSAlert` critical dialog (or `osascript display alert` in headless daemon mode) when all nodes on an endpoint fail.
 - **LaunchAgent**: `hs-prx daemon install|status|logs|uninstall` manages `~/Library/LaunchAgents/io.hsprx.daemon.plist`.
 
 ### 2. Linux Desktop & Headless Server Builds
 
+- **Native Packages**: Distributed as `.deb` (Debian / Ubuntu) and `.rpm` (Fedora / RHEL / Rocky / openSUSE) in both `hs-prx-desktop` and zero-GUI `hs-prx` variants with systemd unit files, desktop launcher, and SVG/PNG icons. See [Installation Guide](install.md).
 - **Desktop Build**: Native GTK3 + WebKitGTK 4.1 window, tray integration, `.desktop` menu entry, and `GtkMessageDialog` / `notify-send` alerts.
 - **Headless Build**: Zero-dependency static binary (`CGO_ENABLED=0`) for servers. On systems without a graphical session, critical alerts degrade cleanly to persistent Web UI banners, structured logs, SSE events, and optional JSON Webhooks.
 - **Systemd User Service**: `hs-prx daemon install|status|logs|uninstall` manages `~/.config/systemd/user/hs-prx.service`.

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.1)"
+        description: "Release tag (e.g. v1.1.0)"
         required: true
 
 permissions:
@@ -39,16 +39,17 @@ jobs:
           esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      - name: Build macOS .app (arm64 & amd64)
+      - name: Build macOS installers (.dmg, .pkg, .tar.gz)
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          GOARCH=arm64 CGO_CFLAGS="-arch arm64" CGO_LDFLAGS="-arch arm64" ./scripts/build-macos-app.sh
-          GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" ./scripts/build-macos-app.sh
+        run: ./scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: dist/hs-prx-*.tar.gz
+          path: |
+            dist/HS-PRX-*.dmg
+            dist/HS-PRX-*.pkg
+            dist/hs-prx-*.tar.gz
 
   build-linux-amd64:
     runs-on: ubuntu-24.04
@@ -58,10 +59,12 @@ jobs:
         with:
           go-version: "1.24"
           cache: false
-      - name: Install desktop headers
+      - name: Install desktop headers & nfpm
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Determine version
         id: ver
         env:
@@ -78,16 +81,19 @@ jobs:
             *) echo "invalid release tag: $TAG" >&2; exit 1 ;;
           esac
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      - name: Build Linux amd64 (headless + desktop) & arm64 (headless)
+      - name: Build Linux amd64 (headless + desktop) & arm64 (headless) packages
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          MODE=both GOARCH=amd64 ./scripts/build-linux.sh
-          MODE=headless GOARCH=arm64 ./scripts/build-linux.sh
+          MODE=both PACKAGE=1 GOARCH=amd64 ./scripts/build-linux.sh
+          MODE=headless PACKAGE=1 GOARCH=arm64 ./scripts/build-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: linux-amd64
-          path: dist/hs-prx-*.tar.gz
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/hs-prx-*.tar.gz
 
   build-linux-arm64-desktop:
     runs-on: ubuntu-24.04-arm
@@ -97,10 +103,12 @@ jobs:
         with:
           go-version: "1.24"
           cache: false
-      - name: Install desktop headers
+      - name: Install desktop headers & nfpm
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Determine version
         id: ver
         env:
@@ -117,14 +125,17 @@ jobs:
             *) echo "invalid release tag: $TAG" >&2; exit 1 ;;
           esac
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      - name: Build Linux arm64 desktop
+      - name: Build Linux arm64 desktop packages
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-        run: MODE=desktop GOARCH=arm64 ./scripts/build-linux.sh
+        run: MODE=desktop PACKAGE=1 GOARCH=arm64 ./scripts/build-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: linux-arm64-desktop
-          path: dist/hs-prx-*.tar.gz
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/hs-prx-*.tar.gz
 
   publish:
     needs: [build-macos, build-linux-amd64, build-linux-arm64-desktop]
@@ -139,7 +150,7 @@ jobs:
       - name: Generate checksums
         run: |
           cd release-assets
-          sha256sum hs-prx-*.tar.gz > SHA256SUMS.txt
+          LC_ALL=C sha256sum *.dmg *.pkg *.deb *.rpm *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create GitHub Release
         env:

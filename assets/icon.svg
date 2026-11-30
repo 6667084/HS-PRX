@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#27272a"/>
+      <stop offset="100%" stop-color="#111113"/>
+    </linearGradient>
+    <linearGradient id="primaryLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#22c55e" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#22c55e" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- macOS-proportioned rounded squircle -->
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="url(#bg)"/>
+  <rect x="70" y="70" width="884" height="884" rx="202" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="6"/>
+
+  <!-- Standby failover branches (N2, N3) -->
+  <path d="M 290 512 C 410 512, 430 512, 684 512" fill="none" stroke="#71717a" stroke-width="34" stroke-linecap="round"/>
+  <path d="M 290 512 C 410 512, 420 676, 540 676 L 684 676" fill="none" stroke="#3f3f46" stroke-width="34" stroke-linecap="round"/>
+
+  <!-- Primary active failover path (N1) -->
+  <path d="M 290 512 C 410 512, 420 348, 540 348 L 684 348" fill="none" stroke="url(#primaryLine)" stroke-width="40" stroke-linecap="round"/>
+
+  <!-- Incoming proxy gateway port node -->
+  <circle cx="290" cy="512" r="70" fill="#18181b" stroke="#fafafa" stroke-width="34"/>
+  <circle cx="290" cy="512" r="22" fill="#fafafa"/>
+
+  <!-- Standby node dots -->
+  <circle cx="716" cy="512" r="46" fill="#27272a" stroke="#a1a1aa" stroke-width="24"/>
+  <circle cx="716" cy="676" r="46" fill="#18181b" stroke="#52525b" stroke-width="24"/>
+
+  <!-- Active primary AnyTLS node with subtle halo -->
+  <circle cx="716" cy="348" r="118" fill="url(#glow)"/>
+  <circle cx="716" cy="348" r="56" fill="#22c55e"/>
+  <circle cx="716" cy="348" r="22" fill="#f0fdf4"/>
+</svg>

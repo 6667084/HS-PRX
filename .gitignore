@@ -1,6 +1,9 @@
 dist/
 *.app
 *.dmg
+*.pkg
+*.deb
+*.rpm
 *.tar.gz
 *.log
 .DS_Store

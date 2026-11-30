@@ -167,6 +167,8 @@ func extractGlobalFlags(raw []string, ctx *cliContext) ([]string, error) {
 			ctx.token = raw[i]
 		case strings.HasPrefix(a, "--token="):
 			ctx.token = strings.TrimPrefix(a, "--token=")
+		case strings.HasPrefix(a, "-psn_"):
+			// macOS LaunchServices may pass a Process Serial Number when launching .app bundles.
 		default:
 			out = append(out, a)
 		}

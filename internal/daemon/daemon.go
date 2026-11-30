@@ -83,6 +83,9 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 	if err != nil {
 		return Info{}, err
 	}
+	if resolved, err := filepath.EvalSymlinks(absBin); err == nil && resolved != "" {
+		absBin = resolved
+	}
 
 	svcPath, err := ServiceFilePath(opts.System)
 	if err != nil {
@@ -369,15 +372,19 @@ func installLinuxDesktopAutostart(absBin string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	iconName := "network-transmit-receive"
+	if _, err := os.Stat("/usr/share/icons/hicolor/scalable/apps/hs-prx.svg"); err == nil {
+		iconName = "hs-prx"
+	}
 	entry := fmt.Sprintf(`[Desktop Entry]
 Type=Application
 Name=HS-PRX
 Comment=AnyTLS Proxy Gateway
 Exec="%s" app --minimized
-Icon=network-transmit-receive
+Icon=%s
 Terminal=false
 X-GNOME-Autostart-enabled=true
-`, strings.ReplaceAll(absBin, `"`, `\"`))
+`, strings.ReplaceAll(absBin, `"`, `\"`), iconName)
 	return os.WriteFile(filepath.Join(dir, "hs-prx.desktop"), []byte(entry), 0o644)
 }
 

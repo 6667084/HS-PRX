@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=HS-PRX
+GenericName=AnyTLS Proxy Gateway
+Comment=AnyTLS HTTP/SOCKS5 Proxy Gateway with Failover and Routing
+Comment[zh_CN]=AnyTLS 代理网关（故障转移、自动恢复与分流路由）
+Exec=/usr/bin/hs-prx app
+Icon=hs-prx
+Terminal=false
+Type=Application
+Categories=Network;Utility;
+Keywords=proxy;anytls;socks5;http;sing-box;
+StartupWMClass=hs-prx

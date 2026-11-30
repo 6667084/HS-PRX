@@ -53,12 +53,19 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 
 	client := &http.Client{Timeout: 5 * time.Second}
 
+	drainClose := func(r *http.Response) {
+		if r != nil && r.Body != nil {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+		}
+	}
+
 	// Unauthorized request must fail with 401.
 	resp, err := client.Get(base + "/api/status")
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	drainClose(resp)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
 	}
@@ -98,11 +105,12 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		"input":            "anytls://supersecret@hk.example.com:443/?sni=hk.example.com#HK-01\nanytls://pass2@jp.example.com:443/#JP-02",
 		"bind_endpoint_id": "ep-default",
 	})
-	defer impResp.Body.Close()
 	if impResp.StatusCode != http.StatusCreated {
 		b, _ := io.ReadAll(impResp.Body)
+		impResp.Body.Close()
 		t.Fatalf("import failed: %d %s", impResp.StatusCode, string(b))
 	}
+	drainClose(impResp)
 
 	// Verify /api/status redacts passwords.
 	stResp := authReq(http.MethodGet, "/api/status", nil)
@@ -133,7 +141,7 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rebindResp.Body.Close()
+	drainClose(rebindResp)
 	if rebindResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for forbidden Host header, got %d", rebindResp.StatusCode)
 	}
@@ -146,7 +154,7 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	csrfResp.Body.Close()
+	drainClose(csrfResp)
 	if csrfResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-origin request, got %d", csrfResp.StatusCode)
 	}
@@ -159,7 +167,7 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plainResp.Body.Close()
+	drainClose(plainResp)
 	if plainResp.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("expected 415 for text/plain body, got %d", plainResp.StatusCode)
 	}
@@ -172,7 +180,7 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		HijackDNS:         true,
 		ResolveForIPRules: true,
 	})
-	dnsResp.Body.Close()
+	drainClose(dnsResp)
 	if dnsResp.StatusCode != http.StatusOK || eng.Config().DNS.RemoteDNS != "https://8.8.8.8/dns-query" {
 		t.Fatalf("PUT /api/dns failed: %d", dnsResp.StatusCode)
 	}
@@ -185,7 +193,7 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		RulesIntervalHours: 48,
 		CoreBinaryPath:     "/bin/sh",
 	})
-	updResp.Body.Close()
+	drainClose(updResp)
 	if updResp.StatusCode != http.StatusOK {
 		t.Fatalf("PUT /api/updates failed: %d", updResp.StatusCode)
 	}
@@ -207,6 +215,7 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 	if !strings.Contains(string(buf[:n]), "event: status") {
 		t.Fatalf("expected SSE status event, got %q", string(buf[:n]))
 	}
+	client.CloseIdleConnections()
 	shutStart := time.Now()
 	if err := srv.Shutdown(context.Background()); err != nil {
 		t.Fatalf("Shutdown failed: %v", err)

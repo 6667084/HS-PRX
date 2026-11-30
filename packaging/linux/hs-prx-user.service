@@ -1,0 +1,14 @@
+[Unit]
+Description=HS-PRX AnyTLS Proxy Gateway (User)
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hs-prx serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

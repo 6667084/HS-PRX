@@ -165,6 +165,11 @@ int hs_prx_linux_run(const char *url, const char *title, int minimized) {
     g_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(g_window), title ? title : "HS-PRX");
     gtk_window_set_default_size(GTK_WINDOW(g_window), 1040, 700);
+    GtkIconTheme *theme = gtk_icon_theme_get_default();
+    const char *icon_name = (theme && gtk_icon_theme_has_icon(theme, "hs-prx"))
+        ? "hs-prx"
+        : "network-transmit-receive";
+    gtk_window_set_icon_name(GTK_WINDOW(g_window), icon_name);
     g_signal_connect(g_window, "delete-event", G_CALLBACK(on_delete_event), NULL);
 
     GtkWidget *web = webkit_web_view_new();
@@ -175,7 +180,7 @@ int hs_prx_linux_run(const char *url, const char *title, int minimized) {
     }
 
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    g_tray = gtk_status_icon_new_from_icon_name("network-transmit-receive");
+    g_tray = gtk_status_icon_new_from_icon_name(icon_name);
     gtk_status_icon_set_tooltip_text(g_tray, "HS-PRX");
     gtk_status_icon_set_visible(g_tray, TRUE);
     g_signal_connect(g_tray, "activate", G_CALLBACK(on_tray_activate), NULL);

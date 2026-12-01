@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	Version   = "1.3.0"
+	Version   = "1.4.0"
 	BuildMode = "cli"
 )
 
@@ -36,14 +36,17 @@ type StatusSnapshot struct {
 	OS           string               `json:"os"`
 	Arch         string               `json:"arch"`
 	Language     string               `json:"language"`
+	Desktop      config.DesktopConfig `json:"desktop"`
 	Core         singbox.Status       `json:"core"`
 	Routing      config.RoutingConfig `json:"routing"`
 	DNS          config.DNSConfig     `json:"dns"`
+	DNSStatus    []DNSServerStatus    `json:"dns_status,omitempty"`
 	Endpoints    []EndpointRuntime    `json:"endpoints"`
 	Nodes        []NodeRuntime        `json:"nodes"`
-	HealthConfig config.HealthConfig  `json:"health_config"`
-	AlertConfig  config.AlertConfig   `json:"alert_config"`
-	UpdateConfig config.UpdateConfig  `json:"update_config"`
+	HealthConfig           config.HealthConfig   `json:"health_config"`
+	AlertConfig            config.AlertConfig    `json:"alert_config"`
+	NotificationPermission notify.PermissionInfo `json:"notification_permission"`
+	UpdateConfig           config.UpdateConfig   `json:"update_config"`
 	UpdateState  updater.State        `json:"update_state"`
 	RecentEvents []notify.Event       `json:"recent_events"`
 	CriticalDown []string             `json:"critical_down,omitempty"`
@@ -76,12 +79,18 @@ type Engine struct {
 	notifier       *notify.Dispatcher
 	updater        *updater.Manager
 	logFile        *os.File
-	ctx            context.Context
-	cancel         context.CancelFunc
+	ctx             context.Context
+	cancel          context.CancelFunc
 	onChange        func()
+	changeSubs      map[chan struct{}]struct{}
 	desiredRunning  bool
 	shuttingDown    bool
 	hadHealthyNodes bool
+	dnsStates       map[string]DNSServerStatus
+	dnsFailStreak   int
+
+	dnsMonMu     sync.Mutex
+	dnsMonCancel context.CancelFunc
 
 	supMu       sync.Mutex
 	supCancel   context.CancelFunc
@@ -119,12 +128,14 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	monitor := health.NewMonitor(cfg, prober, coreMgr, notifier)
 
 	eng := &Engine{
-		store:    store,
-		cfg:      cfg,
-		core:     coreMgr,
-		monitor:  monitor,
-		notifier: notifier,
-		logFile:  logFile,
+		store:      store,
+		cfg:        cfg,
+		core:       coreMgr,
+		monitor:    monitor,
+		notifier:   notifier,
+		logFile:    logFile,
+		changeSubs: map[chan struct{}]struct{}{},
+		dnsStates:  map[string]DNSServerStatus{},
 	}
 
 	upd := updater.NewManager(paths, eng.Config)
@@ -135,15 +146,11 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 				return
 			}
 			c := eng.Config()
-			title, msg := "HS-PRX 内核已更新", fmt.Sprintf("sing-box 已更新至 %s", ver)
-			if c.Language == "en" {
-				title, msg = "HS-PRX Core Updated", fmt.Sprintf("sing-box updated to %s", ver)
-			}
 			notifier.Emit(notify.Event{
 				Type:     notify.TypeCoreUpdated,
 				Severity: notify.SeverityInfo,
-				Title:    title,
-				Message:  msg,
+				Title:    "HS-PRX 内核已更新",
+				Message:  fmt.Sprintf("sing-box 已更新至 %s", ver),
 			}, c.Alerts)
 			if coreMgr.Status().Running {
 				_ = eng.ReloadCore(eng.baseContext())
@@ -157,15 +164,11 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 				return
 			}
 			c := eng.Config()
-			title, msg := "HS-PRX 路由规则已更新", fmt.Sprintf("已更新规则集：%s", strings.Join(changed, ", "))
-			if c.Language == "en" {
-				title, msg = "HS-PRX Rules Updated", fmt.Sprintf("Updated rule-sets: %s", strings.Join(changed, ", "))
-			}
 			notifier.Emit(notify.Event{
 				Type:     notify.TypeRulesUpdated,
 				Severity: notify.SeverityInfo,
-				Title:    title,
-				Message:  msg,
+				Title:    "HS-PRX 路由规则已更新",
+				Message:  fmt.Sprintf("已更新规则集：%s", strings.Join(changed, ", ")),
 			}, c.Alerts)
 			if coreMgr.Status().Running {
 				_ = eng.ReloadCore(eng.baseContext())
@@ -184,6 +187,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		eng.mu.Unlock()
 		if !prevHealthy && hasHealthy && !shutting {
 			eng.updater.NotifyProxyReady(eng.baseContext())
+			eng.notifyDNSProxyReady(eng.baseContext())
 		}
 		eng.notifyChange()
 	})
@@ -212,13 +216,43 @@ func (e *Engine) SetOnChange(fn func()) {
 	e.onChange = fn
 }
 
+func (e *Engine) SubscribeChanges() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	e.mu.Lock()
+	if e.changeSubs == nil {
+		e.changeSubs = map[chan struct{}]struct{}{}
+	}
+	e.changeSubs[ch] = struct{}{}
+	e.mu.Unlock()
+	unsub := func() {
+		e.mu.Lock()
+		if _, ok := e.changeSubs[ch]; ok {
+			delete(e.changeSubs, ch)
+			close(ch)
+		}
+		e.mu.Unlock()
+	}
+	return ch, unsub
+}
+
 func (e *Engine) notifyChange() {
 	e.mu.RLock()
 	fn := e.onChange
+	for ch := range e.changeSubs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 	e.mu.RUnlock()
 	if fn != nil {
 		fn()
 	}
+}
+
+// NotifyChange triggers SSE subscribers and desktop tray listeners to re-read status.
+func (e *Engine) NotifyChange() {
+	e.notifyChange()
 }
 
 func (e *Engine) baseContext() context.Context {
@@ -336,6 +370,7 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Unlock()
 
 	e.updater.StartScheduler(runCtx)
+	e.startDNSMonitor(runCtx)
 
 	if err := e.StartCore(runCtx); err != nil {
 		e.notifier.Emit(notify.Event{
@@ -364,6 +399,7 @@ func (e *Engine) Shutdown() error {
 		cancel()
 	}
 	e.updater.StopScheduler()
+	e.stopDNSMonitor()
 	e.monitor.SetPaused(true)
 	e.monitor.Stop()
 	err := e.core.Stop()
@@ -382,7 +418,7 @@ func (e *Engine) StartCore(_ context.Context) error {
 	e.lifeMu.Lock()
 	defer e.lifeMu.Unlock()
 	if e.isShuttingDown() {
-		return errors.New("engine is shutting down")
+		return errors.New("服务正在停止")
 	}
 
 	e.mu.Lock()
@@ -437,7 +473,7 @@ func (e *Engine) ReloadCore(_ context.Context) error {
 	e.lifeMu.Lock()
 	defer e.lifeMu.Unlock()
 	if e.isShuttingDown() {
-		return errors.New("engine is shutting down")
+		return errors.New("服务正在停止")
 	}
 	return e.reloadCoreLocked()
 }
@@ -486,7 +522,7 @@ func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) err
 	defer e.lifeMu.Unlock()
 
 	if e.isShuttingDown() {
-		return config.Config{}, errors.New("engine is shutting down")
+		return config.Config{}, errors.New("服务正在停止")
 	}
 
 	prev := e.Config()
@@ -533,9 +569,9 @@ func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) err
 			}
 			e.notifyChange()
 			if saveErr != nil || restartErr != nil {
-				return prev, fmt.Errorf("reload failed (%w); rollback errors: save=%v restart=%v", err, saveErr, restartErr)
+				return prev, fmt.Errorf("内核重载失败（%w）；回滚异常：保存=%v 重启=%v", err, saveErr, restartErr)
 			}
-			return prev, fmt.Errorf("reload failed (rolled back to previous config): %w", err)
+			return prev, fmt.Errorf("内核重载失败（已自动回滚到上一份配置）：%w", err)
 		}
 	} else if reloadCore && !wasRunning && e.isDesiredRunning() {
 		if _, binErr := e.core.ResolveBinary(next.Updates.CoreBinaryPath); binErr == nil {
@@ -587,15 +623,11 @@ func (e *Engine) handleCoreCrash(exitErr error) {
 
 	c := e.Config()
 	if streak > maxSupervisorFailures {
-		title, msg := "HS-PRX 内核连续崩溃已停止重试", fmt.Sprintf("sing-box 连续异常退出 %d 次：%v，请检查日志并手动启动。", streak, exitErr)
-		if c.Language == "en" {
-			title, msg = "HS-PRX Core Crash Loop Stopped", fmt.Sprintf("sing-box crashed %d times consecutively: %v. Check logs and restart manually.", streak, exitErr)
-		}
 		e.notifier.Emit(notify.Event{
 			Type:     notify.TypeSystem,
 			Severity: notify.SeverityCritical,
-			Title:    title,
-			Message:  msg,
+			Title:    "HS-PRX 内核连续崩溃已停止重试",
+			Message:  fmt.Sprintf("sing-box 连续异常退出 %d 次：%v，请检查日志并手动启动。", streak, exitErr),
 		}, c.Alerts)
 		e.notifyChange()
 		return
@@ -606,15 +638,11 @@ func (e *Engine) handleCoreCrash(exitErr error) {
 		backoff = 30 * time.Second
 	}
 
-	title, msg := "HS-PRX 内核异常退出", fmt.Sprintf("sing-box 退出：%v，将在 %s 后自动重启（第 %d/%d 次）", exitErr, backoff, streak, maxSupervisorFailures)
-	if c.Language == "en" {
-		title, msg = "HS-PRX Core Exited", fmt.Sprintf("sing-box exited: %v; restarting in %s (attempt %d/%d)", exitErr, backoff, streak, maxSupervisorFailures)
-	}
 	e.notifier.Emit(notify.Event{
 		Type:     notify.TypeSystem,
 		Severity: notify.SeverityWarning,
-		Title:    title,
-		Message:  msg,
+		Title:    "HS-PRX 内核异常退出",
+		Message:  fmt.Sprintf("sing-box 退出：%v，将在 %s 后自动重启（第 %d/%d 次）", exitErr, backoff, streak, maxSupervisorFailures),
 	}, c.Alerts)
 	e.notifyChange()
 
@@ -698,20 +726,27 @@ func (e *Engine) Status() StatusSnapshot {
 		})
 	}
 
+	e.mu.RLock()
+	dnsStatus := e.dnsStatusesLocked(cfg)
+	e.mu.RUnlock()
+
 	return StatusSnapshot{
 		Version:      Version,
 		BuildMode:    BuildMode,
 		OS:           runtime.GOOS,
 		Arch:         runtime.GOARCH,
 		Language:     cfg.Language,
+		Desktop:      cfg.Desktop,
 		Core:         e.core.Status(),
 		Routing:      cfg.Routing,
 		DNS:          cfg.DNS,
+		DNSStatus:    dnsStatus,
 		Endpoints:    epsRT,
 		Nodes:        nodesRT,
-		HealthConfig: cfg.Health,
-		AlertConfig:  cfg.Alerts,
-		UpdateConfig: cfg.Updates,
+		HealthConfig:           cfg.Health,
+		AlertConfig:            cfg.Alerts,
+		NotificationPermission: e.notifier.NotificationPermissionCached(),
+		UpdateConfig:           cfg.Updates,
 		UpdateState:  e.updater.State(),
 		RecentEvents: e.notifier.Events(40),
 		CriticalDown: criticalDown,

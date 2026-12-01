@@ -9,7 +9,7 @@ func Supported() bool {
 }
 
 func Run(opts Options) error {
-	return errors.New("binary built without desktop UI support; use `hs-prx serve` or build with `-tags desktop`")
+	return errors.New("当前程序为无头服务器版（不含桌面界面），请使用 `hs-prx serve` 运行")
 }
 
 func Quit() {}

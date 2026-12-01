@@ -14,12 +14,24 @@ static GtkStatusIcon *g_tray = NULL;
 G_GNUC_END_IGNORE_DEPRECATIONS
 static gboolean g_quitting = FALSE;
 static gboolean g_dialog_open = FALSE;
+static gboolean g_hide_tray = FALSE;
+static gboolean g_hide_taskbar = FALSE;
 
 static void show_window(GtkWidget *w, gpointer data) {
     (void)w; (void)data;
     if (g_window) {
         gtk_widget_show_all(g_window);
         gtk_window_present(GTK_WINDOW(g_window));
+    }
+}
+
+static void toggle_window(GtkWidget *w, gpointer data) {
+    (void)w; (void)data;
+    if (!g_window) return;
+    if (gtk_widget_get_visible(g_window)) {
+        gtk_widget_hide(g_window);
+    } else {
+        show_window(NULL, NULL);
     }
 }
 
@@ -42,8 +54,8 @@ static gboolean on_delete_event(GtkWidget *widget, GdkEvent *event, gpointer dat
         return FALSE;
     }
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    // Only hide to tray if the tray icon is actually embedded (avoids unreachable hidden window on Wayland/GNOME).
-    if (g_tray && gtk_status_icon_is_embedded(g_tray)) {
+    // Only hide to tray if the tray icon is visible and embedded.
+    if (!g_hide_tray && g_tray && gtk_status_icon_is_embedded(g_tray)) {
         gtk_widget_hide(widget);
         return TRUE;
     }
@@ -60,17 +72,18 @@ static void destroy_popup_menu(GtkMenuShell *menu, gpointer data) {
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 static void on_tray_activate(GtkStatusIcon *icon, gpointer data) {
     (void)icon; (void)data;
-    show_window(NULL, NULL);
+    toggle_window(NULL, NULL);
 }
 
 static void on_tray_popup(GtkStatusIcon *icon, guint button, guint activate_time, gpointer data) {
     (void)data;
     GtkWidget *menu = gtk_menu_new();
-    GtkWidget *openItem = gtk_menu_item_new_with_label("Open HS-PRX");
-    GtkWidget *probeItem = gtk_menu_item_new_with_label("Probe Nodes");
-    GtkWidget *quitItem = gtk_menu_item_new_with_label("Quit");
+    const char *toggle_lbl = (g_window && gtk_widget_get_visible(g_window)) ? "隐藏主界面" : "展开主界面";
+    GtkWidget *openItem = gtk_menu_item_new_with_label(toggle_lbl);
+    GtkWidget *probeItem = gtk_menu_item_new_with_label("立即检测节点（真实延迟 + TCP）");
+    GtkWidget *quitItem = gtk_menu_item_new_with_label("退出 HS-PRX");
 
-    g_signal_connect(openItem, "activate", G_CALLBACK(show_window), NULL);
+    g_signal_connect(openItem, "activate", G_CALLBACK(toggle_window), NULL);
     g_signal_connect(probeItem, "activate", G_CALLBACK(on_probe), NULL);
     g_signal_connect(quitItem, "activate", G_CALLBACK(on_quit), NULL);
     g_signal_connect(menu, "selection-done", G_CALLBACK(destroy_popup_menu), NULL);
@@ -90,11 +103,24 @@ typedef struct {
     char *message;
 } CriticalArgs;
 
+typedef struct {
+    char *tooltip;
+    int hide_taskbar;
+    int hide_tray;
+} TrayUpdateArgs;
+
 static void free_critical_args(gpointer user_data) {
     CriticalArgs *args = (CriticalArgs *)user_data;
     if (!args) return;
     free(args->title);
     free(args->message);
+    free(args);
+}
+
+static void free_tray_args(gpointer user_data) {
+    TrayUpdateArgs *args = (TrayUpdateArgs *)user_data;
+    if (!args) return;
+    free(args->tooltip);
     free(args);
 }
 
@@ -110,7 +136,7 @@ static gboolean idle_show_critical(gpointer user_data) {
         GTK_MESSAGE_ERROR,
         GTK_BUTTONS_OK,
         "%s",
-        args->title ? args->title : "HS-PRX Alert"
+        args->title ? args->title : "HS-PRX 严重告警"
     );
     if (args->message && args->message[0] != '\0') {
         gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", args->message);
@@ -123,10 +149,24 @@ static gboolean idle_show_critical(gpointer user_data) {
 }
 
 static gboolean idle_update_tray(gpointer user_data) {
-    char *tip = (char *)user_data;
+    TrayUpdateArgs *args = (TrayUpdateArgs *)user_data;
+    if (!args) return G_SOURCE_REMOVE;
+
+    g_hide_tray = (args->hide_tray != 0);
+    g_hide_taskbar = (args->hide_taskbar != 0 && !g_hide_tray);
+
+    if (g_window) {
+        gtk_window_set_skip_taskbar_hint(GTK_WINDOW(g_window), g_hide_taskbar);
+        if (g_hide_tray && !gtk_widget_get_visible(g_window)) {
+            show_window(NULL, NULL);
+        }
+    }
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    if (g_tray && tip) {
-        gtk_status_icon_set_tooltip_text(g_tray, tip);
+    if (g_tray) {
+        if (args->tooltip) {
+            gtk_status_icon_set_tooltip_text(g_tray, args->tooltip);
+        }
+        gtk_status_icon_set_visible(g_tray, !g_hide_tray);
     }
 G_GNUC_END_IGNORE_DEPRECATIONS
     return G_SOURCE_REMOVE;
@@ -155,16 +195,20 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
     return FALSE;
 }
 
-int hs_prx_linux_run(const char *url, const char *title, int minimized) {
+int hs_prx_linux_run(const char *url, const char *title, int minimized, int hide_taskbar, int hide_tray) {
     int argc = 0;
     char **argv = NULL;
     if (!gtk_init_check(&argc, &argv)) {
         return 1;
     }
 
+    g_hide_tray = (hide_tray != 0);
+    g_hide_taskbar = (hide_taskbar != 0 && !g_hide_tray);
+
     g_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(g_window), title ? title : "HS-PRX");
-    gtk_window_set_default_size(GTK_WINDOW(g_window), 1040, 700);
+    gtk_window_set_default_size(GTK_WINDOW(g_window), 1020, 700);
+    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(g_window), g_hide_taskbar);
     GtkIconTheme *theme = gtk_icon_theme_get_default();
     const char *icon_name = (theme && gtk_icon_theme_has_icon(theme, "hs-prx"))
         ? "hs-prx"
@@ -182,21 +226,25 @@ int hs_prx_linux_run(const char *url, const char *title, int minimized) {
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
     g_tray = gtk_status_icon_new_from_icon_name(icon_name);
     gtk_status_icon_set_tooltip_text(g_tray, "HS-PRX");
-    gtk_status_icon_set_visible(g_tray, TRUE);
+    gtk_status_icon_set_visible(g_tray, !g_hide_tray);
     g_signal_connect(g_tray, "activate", G_CALLBACK(on_tray_activate), NULL);
     g_signal_connect(g_tray, "popup-menu", G_CALLBACK(on_tray_popup), NULL);
 G_GNUC_END_IGNORE_DEPRECATIONS
 
-    if (!minimized) {
+    if (!minimized || g_hide_tray) {
         gtk_widget_show_all(g_window);
     }
     gtk_main();
     return 0;
 }
 
-void hs_prx_linux_update_tray(const char *tooltip) {
-    if (!tooltip) return;
-    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, idle_update_tray, strdup(tooltip), free);
+void hs_prx_linux_update_tray(const char *tooltip, int hide_taskbar, int hide_tray) {
+    TrayUpdateArgs *args = (TrayUpdateArgs *)malloc(sizeof(TrayUpdateArgs));
+    if (!args) return;
+    args->tooltip = tooltip ? strdup(tooltip) : NULL;
+    args->hide_taskbar = hide_taskbar;
+    args->hide_tray = hide_tray;
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, idle_update_tray, args, free_tray_args);
 }
 
 void hs_prx_linux_show_critical(const char *title, const char *message) {

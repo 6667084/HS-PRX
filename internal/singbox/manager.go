@@ -151,7 +151,7 @@ func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (Binar
 		ver, _ := cachedBinaryVersion(ctx, p)
 		return BinaryInfo{Path: p, Source: SourceSystem, Version: ver}, nil
 	}
-	return BinaryInfo{}, errors.New("sing-box binary not installed; run `hs-prx update core` or click Update Core")
+	return BinaryInfo{}, errors.New("未找到 sing-box 内核，请在设置页点击「立即更新」或执行 hs-prx update core")
 }
 
 func QueryBinaryVersion(ctx context.Context, binPath string) (string, error) {
@@ -485,7 +485,7 @@ func (m *Manager) SelectOutbound(ctx context.Context, endpointID, nodeID string)
 	ready := m.running && m.ready
 	m.mu.RUnlock()
 	if !ready || clash == nil {
-		return errors.New("sing-box is not running")
+		return errors.New("sing-box 内核未运行")
 	}
 	return clash.SelectOutbound(ctx, EndpointPoolTag(endpointID), NodeTag(nodeID))
 }

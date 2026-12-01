@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -241,5 +242,81 @@ func TestDownHysteresisAndManualPinAndCoreNotRunningIgnored(t *testing.T) {
 	mon.ProbeAll(ctx)
 	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n1" {
 		t.Fatalf("expected failover from failed manual node n2 -> n1, got %s", got)
+	}
+}
+
+type dualProber struct {
+	*fakeProber
+}
+
+func (d *dualProber) TCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error) {
+	return MeasureTCPPing(ctx, server, port, timeout)
+}
+
+func TestDualRealLatencyAndTCPPing(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	openPort := ln.Addr().(*net.TCPAddr).Port
+
+	// Allocate and immediately close a port so TCP ping deterministically gets connection refused.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n-ok", Name: "Node-OK", Server: "127.0.0.1", Port: openPort, Password: "p", Enabled: true},
+		{ID: "n-authfail", Name: "Node-AuthFail", Server: "127.0.0.1", Port: openPort, Password: "bad", Enabled: true},
+		{ID: "n-refused", Name: "Node-Refused", Server: "127.0.0.1", Port: closedPort, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].NodeIDs = []string{"n-ok", "n-authfail", "n-refused"}
+	cfg.Health.TimeoutMS = 2000
+
+	fp := &fakeProber{
+		up:  map[string]bool{"n-ok": true, "n-authfail": false, "n-refused": false},
+		lat: map[string]int64{"n-ok": 88},
+	}
+	mon := NewMonitor(cfg, &dualProber{fakeProber: fp}, &fakeSwitcher{selected: map[string]string{}}, nil)
+
+	statuses := mon.ProbeAll(context.Background())
+
+	// 1. Healthy node records BOTH real proxy latency and TCP ping > 0.
+	stOK := statuses["n-ok"]
+	if stOK.Status != StatusHealthy || stOK.LatencyMS != 88 || stOK.TCPPingMS < 1 || stOK.TCPPingError != "" {
+		t.Fatalf("unexpected healthy dual probe status: %+v", stOK)
+	}
+
+	// 2. Node with open TCP port but failing real proxy probe still reports TCP Ping > 0 while failing proxy status!
+	stAuth := statuses["n-authfail"]
+	if stAuth.LatencyMS != 0 || stAuth.TCPPingMS < 1 || stAuth.TCPPingError != "" || stAuth.LastError == "" {
+		t.Fatalf("expected TCP ping OK + real proxy error, got %+v", stAuth)
+	}
+
+	// 3. Closed TCP port records TCP ping failure in Chinese.
+	stRefused := statuses["n-refused"]
+	if stRefused.TCPPingMS != 0 || stRefused.TCPPingError == "" {
+		t.Fatalf("expected TCP ping error on closed port, got %+v", stRefused)
+	}
+
+	// 4. Even when monitor is paused (core stopped), ProbeNode still records TCP Ping cleanly.
+	mon.SetPaused(true)
+	stPaused, probeErr := mon.ProbeNode(context.Background(), "n-ok")
+	if !errors.Is(probeErr, ErrCoreNotRunning) || stPaused.TCPPingMS < 1 {
+		t.Fatalf("expected TCP ping while paused + ErrCoreNotRunning, got st=%+v err=%v", stPaused, probeErr)
 	}
 }

@@ -107,6 +107,12 @@ func TestCompileModesAndUnmatchedDefaultProxy(t *testing.T) {
 		if dnsObj["final"] != TagDNSRemote {
 			t.Fatalf("mode %s expected dns.final=%s, got %v", mode, TagDNSRemote, dnsObj["final"])
 		}
+		if dnsObj["cache_capacity"] != float64(8192) {
+			t.Fatalf("mode %s expected dns.cache_capacity=8192, got %v", mode, dnsObj["cache_capacity"])
+		}
+		if dnsObj["optimistic"] != true {
+			t.Fatalf("mode %s expected dns.optimistic=true, got %v", mode, dnsObj["optimistic"])
+		}
 		dnsServers := dnsObj["servers"].([]any)
 		foundRemoteDetour := false
 		for _, item := range dnsServers {
@@ -145,5 +151,58 @@ func TestCompileModesAndUnmatchedDefaultProxy(t *testing.T) {
 		if lastRule["action"] != "reject" {
 			t.Fatalf("mode %s expected fail-closed final reject rule, got %v", mode, lastRule)
 		}
+	}
+}
+
+func TestCompileRemoteDNSDoH3AndCustomCache(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "N1", Server: "n1.example.com", Port: 443, Password: "p1", SNI: "n1.example.com", Enabled: true},
+	}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-default", Name: "默认端口", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: 23333, NodeIDs: []string{"n1"}, Enabled: true},
+	}
+	cfg.DNS.RemoteDNS = "h3://1.1.1.1/dns-query"
+	cfg.DNS.CacheCapacity = 4096
+	cfg.DNS.OptimisticCache = false
+
+	raw, meta, err := Compile(CompileOptions{
+		Config:      cfg,
+		RulesDir:    t.TempDir(),
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+		ProbeAddr:   "127.0.0.1:19091",
+		ProbeSecret: "psec",
+	})
+	if err != nil {
+		t.Fatalf("Compile DoH3 failed: %v", err)
+	}
+	if !meta.RemoteDNSEnabled {
+		t.Fatalf("expected RemoteDNSEnabled=true")
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	dnsObj := doc["dns"].(map[string]any)
+	if dnsObj["cache_capacity"] != float64(4096) {
+		t.Fatalf("expected cache_capacity=4096, got %v", dnsObj["cache_capacity"])
+	}
+	if _, hasOpt := dnsObj["optimistic"]; hasOpt {
+		t.Fatalf("expected optimistic omitted when false, got %v", dnsObj["optimistic"])
+	}
+
+	foundH3 := false
+	for _, item := range dnsObj["servers"].([]any) {
+		s := item.(map[string]any)
+		if s["tag"] == TagDNSRemote {
+			if s["type"] == "h3" && s["server"] == "1.1.1.1" && s["path"] == "/dns-query" && s["detour"] == "pool-ep-default" {
+				foundH3 = true
+			}
+		}
+	}
+	if !foundH3 {
+		t.Fatalf("expected h3 remote DNS server detoured via pool-ep-default, got %v", dnsObj["servers"])
 	}
 }

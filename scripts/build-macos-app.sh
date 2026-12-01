@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-1.4.0}"
 GOARCH="${GOARCH:-$(go env GOARCH)}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_DIR="${APP_DIR:-$DIST_DIR/HS-PRX.app}"
@@ -162,6 +162,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key>
   <string>${MACOSX_DEPLOYMENT_TARGET}</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSUserNotificationAlertStyle</key>
+  <string>alert</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAppTransportSecurity</key>

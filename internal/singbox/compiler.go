@@ -274,7 +274,8 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 	dnsFinal := TagDNSDirect
 
 	if primaryPoolTag != "" {
-		remoteServer, err := buildDNSServer(TagDNSRemote, cfg.DNS.RemoteDNS, primaryPoolTag, TagDNSDirect)
+		remoteAddr := strings.TrimSpace(cfg.DNS.RemoteDNS)
+		remoteServer, err := buildDNSServer(TagDNSRemote, remoteAddr, primaryPoolTag, TagDNSDirect)
 		if err != nil {
 			return nil, nil, fmt.Errorf("compile remote_dns: %w", err)
 		}
@@ -291,7 +292,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				continue
 			}
 			tag := TagDNSRemote + "-" + ep.ID
-			srv, err := buildDNSServer(tag, cfg.DNS.RemoteDNS, meta.EndpointSelectors[ep.ID], TagDNSDirect)
+			srv, err := buildDNSServer(tag, remoteAddr, meta.EndpointSelectors[ep.ID], TagDNSDirect)
 			if err != nil {
 				return nil, nil, fmt.Errorf("compile remote_dns for %s: %w", ep.ID, err)
 			}
@@ -351,6 +352,12 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 	}
 	if cfg.DNS.Strategy != "" {
 		dnsObj["strategy"] = cfg.DNS.Strategy
+	}
+	if cfg.DNS.CacheCapacity > 0 {
+		dnsObj["cache_capacity"] = cfg.DNS.CacheCapacity
+	}
+	if cfg.DNS.OptimisticCache {
+		dnsObj["optimistic"] = true
 	}
 
 	// Build route rules (fail-closed, domain rules before resolve, IP rules after resolve).
@@ -643,7 +650,7 @@ func buildDNSServer(tag, rawAddr, detour, domainResolver string) (map[string]any
 	if port > 0 {
 		srv["server_port"] = port
 	}
-	if scheme == "https" && u.Path != "" && u.Path != "/" {
+	if (scheme == "https" || scheme == "h3") && u.Path != "" && u.Path != "/" {
 		srv["path"] = u.Path
 	}
 	if detour != "" {

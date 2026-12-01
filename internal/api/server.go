@@ -209,6 +209,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
 	mux.HandleFunc("PUT /api/language", s.handlePutLanguage)
+	mux.HandleFunc("GET /api/desktop", s.handleGetDesktop)
+	mux.HandleFunc("PUT /api/desktop", s.handlePutDesktop)
 
 	mux.HandleFunc("GET /api/nodes", s.handleListNodes)
 	mux.HandleFunc("POST /api/nodes", s.handleAddNode)
@@ -229,6 +231,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/dns", s.handleGetDNS)
 	mux.HandleFunc("PUT /api/dns", s.handlePutDNS)
+	mux.HandleFunc("POST /api/dns/probe", s.handleProbeDNS)
+	mux.HandleFunc("POST /api/dns/select-fastest", s.handleSelectFastestDNS)
 
 	mux.HandleFunc("GET /api/health-config", s.handleGetHealthConfig)
 	mux.HandleFunc("PUT /api/health-config", s.handlePutHealthConfig)
@@ -236,6 +240,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/alerts", s.handleGetAlerts)
 	mux.HandleFunc("PUT /api/alerts", s.handlePutAlerts)
 	mux.HandleFunc("POST /api/alerts/test", s.handleTestAlert)
+	mux.HandleFunc("GET /api/alerts/permission", s.handleGetAlertPermission)
+	mux.HandleFunc("POST /api/alerts/request-permission", s.handleRequestAlertPermission)
 
 	mux.HandleFunc("GET /api/updates", s.handleGetUpdates)
 	mux.HandleFunc("PUT /api/updates", s.handlePutUpdates)
@@ -327,7 +333,7 @@ func (s *Server) handlePutLanguage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Language != "zh" && req.Language != "en" {
-		writeError(w, http.StatusBadRequest, "language must be zh or en")
+		writeError(w, http.StatusBadRequest, "语言仅支持 zh 或 en")
 		return
 	}
 	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
@@ -339,6 +345,27 @@ func (s *Server) handlePutLanguage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"language": req.Language})
+}
+
+func (s *Server) handleGetDesktop(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.engine.Config().Desktop)
+}
+
+func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
+	var req config.DesktopConfig
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		c.Desktop = req
+		return nil
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, saved.Desktop)
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
@@ -574,7 +601,11 @@ func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 		st, err := s.engine.ProbeNode(req.NodeID)
 		res := map[string]any{"status": st}
 		if err != nil {
-			res["error"] = err.Error()
+			if st.LastError != "" {
+				res["error"] = st.LastError
+			} else {
+				res["error"] = err.Error()
+			}
 		}
 		writeJSON(w, http.StatusOK, res)
 		return
@@ -721,6 +752,24 @@ func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, saved.DNS)
 }
 
+func (s *Server) handleProbeDNS(w http.ResponseWriter, r *http.Request) {
+	sum, err := s.engine.ProbeRemoteDNS(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleSelectFastestDNS(w http.ResponseWriter, r *http.Request) {
+	sum, err := s.engine.SelectFastestRemoteDNS(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
 func (s *Server) handleGetHealthConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.engine.Config().Health)
 }
@@ -780,22 +829,23 @@ func (s *Server) handleTestAlert(w http.ResponseWriter, r *http.Request) {
 		Title:    "HS-PRX 测试通知",
 		Message:  "故障转移系统通知工作正常。",
 	}
-	if cfg.Language == "en" {
-		ev.Title = "HS-PRX Test Notification"
-		ev.Message = "Failover desktop notifications are working."
-	}
 	if req.Critical {
 		ev.Severity = notify.SeverityCritical
-		if cfg.Language == "en" {
-			ev.Title = "HS-PRX Critical Alert Test"
-			ev.Message = "This is a simulated all-nodes-down critical popup alert."
-		} else {
-			ev.Title = "HS-PRX 全部节点故障强提醒测试"
-			ev.Message = "这是一条模拟全节点故障的置顶强提醒弹窗。"
-		}
+		ev.Title = "HS-PRX 全部节点故障强提醒测试"
+		ev.Message = "这是一条模拟全节点故障的置顶强提醒弹窗。"
 	}
 	emitted := s.engine.Notifier().Emit(ev, cfg.Alerts)
 	writeJSON(w, http.StatusOK, emitted)
+}
+
+func (s *Server) handleGetAlertPermission(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.engine.Notifier().NotificationPermission())
+}
+
+func (s *Server) handleRequestAlertPermission(w http.ResponseWriter, r *http.Request) {
+	info := s.engine.Notifier().RequestNotificationPermission()
+	s.engine.NotifyChange()
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleGetUpdates(w http.ResponseWriter, r *http.Request) {
@@ -846,7 +896,7 @@ func (s *Server) handleRunRulesUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDaemonStatus(w http.ResponseWriter, r *http.Request) {
-	info, err := daemon.Status(false)
+	info, err := daemon.CombinedStatus()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -856,7 +906,8 @@ func (s *Server) handleDaemonStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDaemonInstall(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Mode string `json:"mode"`
+		Mode   string `json:"mode"`
+		System *bool  `json:"system,omitempty"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &req); err != nil {
@@ -864,23 +915,47 @@ func (s *Server) handleDaemonInstall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	mode := strings.TrimSpace(req.Mode)
+	if mode == "" {
+		mode = "serve"
+	}
+	useSystem := mode == "serve"
+	if req.System != nil {
+		useSystem = *req.System
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	info, err := daemon.Install(exe, s.engine.Paths(), daemon.InstallOptions{Mode: req.Mode})
+	info, err := daemon.InstallPrivileged(exe, s.engine.Paths(), daemon.InstallOptions{
+		Mode:   mode,
+		System: useSystem,
+	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		code := http.StatusInternalServerError
+		if errors.Is(err, daemon.ErrAuthCanceled) {
+			code = http.StatusBadRequest
+		}
+		writeError(w, code, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
 }
 
 func (s *Server) handleDaemonUninstall(w http.ResponseWriter, r *http.Request) {
-	info, err := daemon.Uninstall(false)
+	exe, err := os.Executable()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	info, err := daemon.UninstallPrivileged(exe)
+	if err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, daemon.ErrAuthCanceled) {
+			code = http.StatusBadRequest
+		}
+		writeError(w, code, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
@@ -935,6 +1010,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 		ch, unsub := s.engine.Notifier().Subscribe()
 		defer unsub()
+		changeCh, unsubChanges := s.engine.SubscribeChanges()
+		defer unsubChanges()
 
 		writeSSE := func(eventName string, payload []byte) bool {
 			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, payload); err != nil {
@@ -967,6 +1044,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 					if !writeSSE("alert", b) {
 						return
 					}
+				}
+				if snap, err := json.Marshal(s.engine.Status()); err == nil {
+					if !writeSSE("status", snap) {
+						return
+					}
+				}
+			case _, open := <-changeCh:
+				if !open {
+					return
 				}
 				if snap, err := json.Marshal(s.engine.Status()); err == nil {
 					if !writeSSE("status", snap) {

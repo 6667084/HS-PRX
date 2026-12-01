@@ -189,21 +189,28 @@ func normalizeAPIURL(v string) string {
 
 func cmdApp(ctx *cliContext, args []string) int {
 	fs := flag.NewFlagSet("app", flag.ContinueOnError)
-	listen := fs.String("listen", "", "override API/UI listen address")
-	minimized := fs.Bool("minimized", false, "start hidden in tray / menu bar")
+	listen := fs.String("listen", "", "覆盖管理 API 与界面监听地址")
+	minimized := fs.Bool("minimized", false, "启动后静默驻留顶部菜单栏")
 	if err := parseFlagsFlexible(fs, args, map[string]bool{"minimized": true}); err != nil {
 		return 2
 	}
 
 	if !desktop.Supported() {
-		fmt.Fprintln(os.Stderr, "desktop UI unavailable in this build/session; starting serve mode...")
+		fmt.Fprintln(os.Stderr, "当前环境不支持图形桌面界面，自动切换为后台服务模式...")
 		return cmdServe(ctx, args)
 	}
 
 	lock, eng, srv, uiURL, attached, err := startOrAttachRuntime(ctx, *listen, true)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 		return 1
+	}
+
+	apiBase := ctx.apiURL
+	apiTok := ctx.token
+	if !attached && srv != nil {
+		apiBase = srv.URL()
+		apiTok = strings.TrimSpace(eng.Config().API.Token)
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -215,6 +222,8 @@ func cmdApp(ctx *cliContext, args []string) int {
 
 	err = desktop.Run(desktop.Options{
 		Engine:    eng,
+		APIURL:    apiBase,
+		APIToken:  apiTok,
 		URL:       uiURL,
 		Title:     "HS-PRX",
 		Minimized: *minimized,
@@ -229,11 +238,11 @@ func cmdApp(ctx *cliContext, args []string) int {
 		},
 	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "desktop UI failed (%v); degrading to headless serve mode\n", err)
+		fmt.Fprintf(os.Stderr, "桌面界面启动失败（%v），自动降级为后台服务模式\n", err)
 		if attached {
 			return 0
 		}
-		fmt.Printf("HS-PRX v%s serving UI & API at %s\n", app.Version, srv.URL())
+		fmt.Printf("HS-PRX v%s 已启动，管理界面与 API 地址：%s\n", app.Version, srv.URL())
 		<-sigCh
 		shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
@@ -246,23 +255,44 @@ func cmdApp(ctx *cliContext, args []string) int {
 
 func cmdServe(ctx *cliContext, args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	listen := fs.String("listen", "", "override API/UI listen address")
-	if err := parseFlagsFlexible(fs, args, nil); err != nil {
+	listen := fs.String("listen", "", "覆盖管理 API 与界面监听地址")
+	daemonMode := fs.Bool("daemon", false, "以守护服务模式运行（若桌面端正在运行则静默待机接管）")
+	if err := parseFlagsFlexible(fs, args, map[string]bool{"daemon": true}); err != nil {
 		return 2
 	}
 
-	lock, eng, srv, _, _, err := startOrAttachRuntime(ctx, *listen, false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	var (
+		lock *daemon.InstanceLock
+		eng  *app.Engine
+		srv  *api.Server
+		err  error
+	)
+	for {
+		lock, eng, srv, _, _, err = startOrAttachRuntime(ctx, *listen, false)
+		if err == nil {
+			break
+		}
+		if *daemonMode && errors.Is(err, daemon.ErrAlreadyRunning) {
+			timer := time.NewTimer(2 * time.Second)
+			select {
+			case <-sigCh:
+				timer.Stop()
+				return 0
+			case <-timer.C:
+				continue
+			}
+		}
+		fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 		return 1
 	}
 	defer lock.Release()
 
 	// Never log API tokens to stdout/stderr or launchd logs.
-	fmt.Printf("HS-PRX v%s serving UI & API at %s\n", app.Version, srv.URL())
+	fmt.Printf("HS-PRX v%s 已启动，管理界面与 API 地址：%s\n", app.Version, srv.URL())
 
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	<-sigCh
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -387,15 +417,22 @@ func cmdNode(ctx *cliContext, args []string) int {
 				return printJSON(list)
 			}
 			if len(list) == 0 {
-				fmt.Println("(no nodes)")
+				fmt.Println("（暂无节点）")
 				return 0
 			}
 			for _, nr := range list {
-				lat := "-"
+				realLat := "-"
 				if nr.Health.LatencyMS > 0 {
-					lat = fmt.Sprintf("%dms", nr.Health.LatencyMS)
+					realLat = fmt.Sprintf("%dms", nr.Health.LatencyMS)
 				}
-				fmt.Printf("%-14s %-18s %s:%d  %-8s %s\n", nr.Node.ID, nr.Node.Name, nr.Node.Server, nr.Node.Port, nr.Health.Status, lat)
+				tcpLat := "-"
+				if nr.Health.TCPPingMS > 0 {
+					tcpLat = fmt.Sprintf("%dms", nr.Health.TCPPingMS)
+				} else if nr.Health.TCPPingError != "" {
+					tcpLat = "失败"
+				}
+				fmt.Printf("%-14s %-18s %s:%d  %-8s 真实:%-7s TCP:%s\n",
+					nr.Node.ID, nr.Node.Name, nr.Node.Server, nr.Node.Port, nr.Health.Status, realLat, tcpLat)
 			}
 			return 0
 		}
@@ -606,7 +643,23 @@ func cmdNode(ctx *cliContext, args []string) int {
 		if err := ctx.apiDo(http.MethodPost, "/api/nodes/probe", body, &resp); err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, resp, "probe completed")
+		if ctx.jsonOut {
+			return printJSON(resp)
+		}
+		if rawSt, ok := resp["status"].(map[string]any); ok {
+			printProbeStatusLine(rawSt)
+			return 0
+		}
+		if nodesMap, ok := resp["nodes"].(map[string]any); ok {
+			for _, v := range nodesMap {
+				if st, ok := v.(map[string]any); ok {
+					printProbeStatusLine(st)
+				}
+			}
+			return 0
+		}
+		fmt.Println("节点测速完成")
+		return 0
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown node subcommand %q\n", args[0])
@@ -1034,20 +1087,81 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		if ctx.jsonOut {
 			return printJSON(d)
 		}
-		fmt.Printf("remote=%s direct=%s strategy=%s hijack=%v resolve_for_ip_rules=%v\n",
-			d.RemoteDNS, d.DirectDNS, d.Strategy, d.HijackDNS, d.ResolveForIPRules)
+		fmt.Printf("当前远端 DNS：%s\n候选厂商池：%s\n直连 DNS：%s | 策略：%s | 缓存：%d（乐观缓存=%v）| 自动故障切换=%v | 劫持 DNS=%v | IP 规则预解析=%v\n",
+			d.RemoteDNS, strings.Join(d.RemoteDNSList, ", "), d.DirectDNS, d.Strategy,
+			d.CacheCapacity, d.OptimisticCache, d.AutoFailover, d.HijackDNS, d.ResolveForIPRules)
 		return 0
 	}
-	if args[0] != "set" {
-		fmt.Fprintln(os.Stderr, "usage: hs-prx dns <get|set> [--remote ...] [--direct ...] [--strategy ...] [--hijack true|false]")
+
+	switch args[0] {
+	case "probe":
+		var sum app.DNSProbeSummary
+		if err := ctx.apiDo(http.MethodPost, "/api/dns/probe", map[string]string{}, &sum); err != nil {
+			return fail(err)
+		}
+		if ctx.jsonOut {
+			return printJSON(sum)
+		}
+		for _, srv := range sum.Servers {
+			mark := "  "
+			if srv.Active {
+				mark = "* "
+			}
+			lat := "-"
+			if srv.Status == "healthy" && srv.LatencyMS > 0 {
+				lat = fmt.Sprintf("%d ms", srv.LatencyMS)
+			} else if srv.LastError != "" {
+				lat = "失败（" + srv.LastError + "）"
+			}
+			fmt.Printf("%s%-12s %-38s %s\n", mark, srv.Provider, srv.Address, lat)
+		}
+		return 0
+
+	case "fastest":
+		var sum app.DNSProbeSummary
+		if err := ctx.apiDo(http.MethodPost, "/api/dns/select-fastest", map[string]string{}, &sum); err != nil {
+			return fail(err)
+		}
+		if ctx.jsonOut {
+			return printJSON(sum)
+		}
+		action := "保持当前最快"
+		if sum.Changed {
+			action = "已自动切换至最快"
+		}
+		fmt.Printf("%s远端加密 DNS：%s（%s，%d ms）\n", action, app.DNSProviderName(sum.Active), sum.Active, sum.LatencyMS)
+		for _, srv := range sum.Servers {
+			mark := "  "
+			if srv.Active {
+				mark = "* "
+			}
+			lat := "-"
+			if srv.Status == "healthy" && srv.LatencyMS > 0 {
+				lat = fmt.Sprintf("%d ms", srv.LatencyMS)
+			} else if srv.LastError != "" {
+				lat = "失败（" + srv.LastError + "）"
+			}
+			fmt.Printf("%s%-12s %-38s %s\n", mark, srv.Provider, srv.Address, lat)
+		}
+		return 0
+
+	case "set":
+		// handled below
+	default:
+		fmt.Fprintln(os.Stderr, "用法：hs-prx dns <get|set|probe|fastest> [--remote ...] [--fallbacks 逗号分隔] [--direct ...] [--strategy ...] [--optimistic true|false] [--auto-failover true|false] [--cache-capacity 8192] [--hijack true|false] [--resolve-ip true|false]")
 		return 2
 	}
+
 	fs := flag.NewFlagSet("dns set", flag.ContinueOnError)
-	remote := fs.String("remote", "", "remote encrypted DNS (via proxy)")
-	direct := fs.String("direct", "", "direct DNS (local or IP/DoH)")
+	remote := fs.String("remote", "", "当前主远端加密 DNS（经代理出口）")
+	fallbacks := fs.String("fallbacks", "", "逗号分隔的多厂商远端加密 DNS 候选列表")
+	direct := fs.String("direct", "", "直连 DNS（local 或国内 IP/DoH）")
 	strategy := fs.String("strategy", "", "prefer_ipv4 | ipv4_only | prefer_ipv6")
 	hijack := fs.String("hijack", "", "true | false")
 	resolveIP := fs.String("resolve-ip", "", "true | false")
+	optimistic := fs.String("optimistic", "", "RFC 8767 乐观缓存：true | false")
+	autoFailover := fs.String("auto-failover", "", "多厂商自动故障切换：true | false")
+	cacheCap := fs.Int("cache-capacity", 0, "DNS 缓存条目上限（512-65536）")
 	if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 		return 2
 	}
@@ -1055,6 +1169,15 @@ func cmdDNS(ctx *cliContext, args []string) int {
 	apply := func(d *config.DNSConfig) error {
 		if *remote != "" {
 			d.RemoteDNS = *remote
+		}
+		if *fallbacks != "" {
+			var list []string
+			for _, item := range strings.Split(*fallbacks, ",") {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					list = append(list, trimmed)
+				}
+			}
+			d.RemoteDNSList = list
 		}
 		if *direct != "" {
 			d.DirectDNS = *direct
@@ -1076,6 +1199,23 @@ func cmdDNS(ctx *cliContext, args []string) int {
 			}
 			d.ResolveForIPRules = v
 		}
+		if *optimistic != "" {
+			v, err := parseStrictBool(*optimistic)
+			if err != nil {
+				return fmt.Errorf("--optimistic: %w", err)
+			}
+			d.OptimisticCache = v
+		}
+		if *autoFailover != "" {
+			v, err := parseStrictBool(*autoFailover)
+			if err != nil {
+				return fmt.Errorf("--auto-failover: %w", err)
+			}
+			d.AutoFailover = v
+		}
+		if *cacheCap > 0 {
+			d.CacheCapacity = *cacheCap
+		}
 		return nil
 	}
 
@@ -1089,7 +1229,7 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		if err := ctx.apiDo(http.MethodPut, "/api/dns", cur, &saved); err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, saved, "DNS updated: remote="+saved.RemoteDNS)
+		return printResult(ctx, saved, fmt.Sprintf("DNS 已更新：主远端=%s（候选池 %d 家）", saved.RemoteDNS, len(saved.RemoteDNSList)))
 	}
 	if !isDaemonUnreachable(err) {
 		return fail(err)
@@ -1104,7 +1244,7 @@ func cmdDNS(ctx *cliContext, args []string) int {
 	}); err != nil {
 		return fail(err)
 	}
-	return printResult(ctx, saved, "DNS updated (offline): remote="+saved.RemoteDNS)
+	return printResult(ctx, saved, fmt.Sprintf("DNS 已更新（离线）：主远端=%s（候选池 %d 家）", saved.RemoteDNS, len(saved.RemoteDNSList)))
 }
 
 func cmdUpdate(ctx *cliContext, args []string) int {
@@ -1290,62 +1430,117 @@ func cmdAlerts(ctx *cliContext, args []string) int {
 
 func cmdDaemon(ctx *cliContext, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hs-prx daemon <install|uninstall|status|logs>")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx daemon <install|uninstall|status|logs>")
 		return 2
 	}
 	switch args[0] {
 	case "install":
 		fs := flag.NewFlagSet("daemon install", flag.ContinueOnError)
-		mode := fs.String("mode", "serve", "serve | app")
-		system := fs.Bool("system", false, "Linux: install system-wide /etc/systemd/system unit (requires root)")
+		mode := fs.String("mode", "serve", "serve（后台代理服务）| app（登录后托盘自启）")
+		system := fs.Bool("system", false, "安装系统级开机自启服务（重启无需登录即运行，自动弹窗获取管理员权限）")
+		targetUser := fs.String("user", "", "系统级服务运行用户名（默认当前用户）")
+		cfgDir := fs.String("config-dir", "", "覆盖配置目录路径")
+		dataDir := fs.String("data-dir", "", "覆盖数据目录路径")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
 			return 2
+		}
+		paths := ctx.paths
+		if strings.TrimSpace(*cfgDir) != "" || strings.TrimSpace(*dataDir) != "" {
+			if strings.TrimSpace(*cfgDir) != "" {
+				_ = os.Setenv("HS_PRX_CONFIG_DIR", strings.TrimSpace(*cfgDir))
+			}
+			if strings.TrimSpace(*dataDir) != "" {
+				_ = os.Setenv("HS_PRX_DATA_DIR", strings.TrimSpace(*dataDir))
+			}
+			if resolved, err := config.ResolvePaths(); err == nil {
+				paths = resolved
+			}
 		}
 		exe, err := os.Executable()
 		if err != nil {
 			return fail(err)
 		}
-		info, err := daemon.Install(exe, ctx.paths, daemon.InstallOptions{Mode: *mode, System: *system})
+		opts := daemon.InstallOptions{Mode: *mode, System: *system, User: *targetUser}
+		var info daemon.Info
+		if *system && os.Geteuid() != 0 {
+			info, err = daemon.InstallPrivileged(exe, paths, opts)
+		} else {
+			info, err = daemon.Install(exe, paths, opts)
+		}
 		if err != nil {
 			return fail(err)
 		}
-		msg := fmt.Sprintf("installed daemon (%s, mode=%s, reboot_ready=%v): %s", info.Platform, info.Mode, info.RebootReady, info.ServiceFile)
+		msg := fmt.Sprintf("开机自启已安装（范围：%s，模式：%s，重启就绪：%v）：%s", info.Scope, info.Mode, info.RebootReady, info.ServiceFile)
+		if info.Detail != "" {
+			msg += "\n状态：" + info.Detail
+		}
 		if info.Warning != "" {
-			msg += "\nwarning: " + info.Warning
+			msg += "\n提示：" + info.Warning
 		}
 		return printResult(ctx, info, msg)
 
 	case "uninstall":
 		fs := flag.NewFlagSet("daemon uninstall", flag.ContinueOnError)
-		system := fs.Bool("system", false, "Linux: remove system-wide unit")
+		system := fs.Bool("system", false, "卸载系统级开机自启服务")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
 			return 2
 		}
-		info, err := daemon.Uninstall(*system)
+		var (
+			info daemon.Info
+			err  error
+		)
+		if *system {
+			if os.Geteuid() == 0 {
+				info, err = daemon.Uninstall(true)
+			} else {
+				exe, eerr := os.Executable()
+				if eerr != nil {
+					return fail(eerr)
+				}
+				info, err = daemon.UninstallPrivileged(exe)
+			}
+		} else {
+			exe, eerr := os.Executable()
+			if eerr != nil {
+				return fail(eerr)
+			}
+			info, err = daemon.UninstallPrivileged(exe)
+		}
 		if err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, info, "uninstalled daemon")
+		return printResult(ctx, info, "已卸载开机自启服务")
 
 	case "status":
 		fs := flag.NewFlagSet("daemon status", flag.ContinueOnError)
-		system := fs.Bool("system", false, "Linux: check system-wide unit")
+		system := fs.Bool("system", false, "仅查询系统级开机自启服务")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
 			return 2
 		}
-		info, err := daemon.Status(*system)
+		var (
+			info daemon.Info
+			err  error
+		)
+		if *system {
+			info, err = daemon.Status(true)
+		} else {
+			info, err = daemon.CombinedStatus()
+		}
 		if err != nil {
 			return fail(err)
 		}
-		msg := fmt.Sprintf("installed=%v running=%v reboot_ready=%v file=%s", info.Installed, info.Running, info.RebootReady, info.ServiceFile)
+		msg := fmt.Sprintf("已安装=%v 运行中=%v 重启就绪=%v 范围=%s 文件=%s", info.Installed, info.Running, info.RebootReady, info.Scope, info.ServiceFile)
+		if info.Detail != "" {
+			msg += "\n状态：" + info.Detail
+		}
 		if info.Warning != "" {
-			msg += "\nwarning: " + info.Warning
+			msg += "\n提示：" + info.Warning
 		}
 		return printResult(ctx, info, msg)
 
 	case "logs":
 		fs := flag.NewFlagSet("daemon logs", flag.ContinueOnError)
-		lines := fs.Int("n", 100, "lines to display")
+		lines := fs.Int("n", 100, "显示最后行数")
 		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 			return 2
 		}
@@ -1505,28 +1700,54 @@ func printJSON(v any) int {
 	return 0
 }
 
+func printProbeStatusLine(st map[string]any) {
+	id, _ := st["node_id"].(string)
+	status, _ := st["status"].(string)
+	realMS, _ := st["latency_ms"].(float64)
+	tcpMS, _ := st["tcp_ping_ms"].(float64)
+	lastErr, _ := st["last_error"].(string)
+	tcpErr, _ := st["tcp_ping_error"].(string)
+
+	realStr := "-"
+	if realMS > 0 {
+		realStr = fmt.Sprintf("%.0fms", realMS)
+	} else if lastErr != "" {
+		realStr = "失败（" + lastErr + "）"
+	}
+	tcpStr := "-"
+	if tcpMS > 0 {
+		tcpStr = fmt.Sprintf("%.0fms", tcpMS)
+	} else if tcpErr != "" {
+		tcpStr = "失败（" + tcpErr + "）"
+	}
+	fmt.Printf("%-14s 状态:%-8s 真实延迟:%-18s TCP Ping:%s\n", id, status, realStr, tcpStr)
+}
+
 func fail(err error) int {
-	fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 	return 1
 }
 
 func printHelp() {
-	fmt.Print(`HS-PRX — AnyTLS Proxy Gateway & Desktop App
+	fmt.Print(`HS-PRX — AnyTLS 代理网关与原生菜单栏桌面应用
 
-Usage:
-  hs-prx [command] [--json] [--api http://127.0.0.1:23330]
+用法：
+  hs-prx [命令] [--json] [--api http://127.0.0.1:23330]
 
-Commands:
-  app [--minimized]           Launch desktop tray & window app (attaches if daemon running)
-  serve [--listen addr]       Run proxy engine, API and embedded Web UI
-  status                      Show core, port, node, DNS and routing status
+常用命令：
+  app [--minimized]           启动 Magpie 风格菜单栏桌面应用（如后台服务已运行则自动附着）
+  serve [--listen 地址]        运行代理引擎、本地 API 与内嵌管理界面
+  status                      查看内核、端口、节点、分流与 DNS 状态
   node <ls|add|import|rm|probe>
+                              管理 AnyTLS 节点与执行真实延迟 + TCP Ping 测速
   port <ls|add|set|bind|use|rm>
-  routing <get|mode|add|rm>
-  dns <get|set>               Configure leak-free split remote/direct DNS
-  update <status|core|rules>  Manage independent core & rules updates
-  alerts <test|events>        Test notifications or inspect alert history
+                              管理多端口代理监听、认证与故障转移队列
+  routing <get|mode|add|rm>   管理绕过中国大陆 / 白名单 / 黑名单分流规则
+  dns <get|set|probe|fastest> 配置多厂商加密 DNS、经代理测速优选与 RFC 8767 乐观缓存
+  update <status|core|rules>  管理 sing-box 内核与 .srs 规则集独立自动更新
+  alerts <test|events>        测试通知 / 强提醒弹窗或查看告警事件流
   daemon <install|uninstall|status|logs> [--mode serve|app] [--system]
-  version                     Print version and build mode
+                              管理系统开机自启（--system 自动弹窗获取管理员权限）
+  version                     查看版本号与构建模式
 `)
 }

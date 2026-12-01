@@ -354,7 +354,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		}
 	}
 	if officialURL == "" {
-		err := fmt.Errorf("release %s missing asset %s", rel.TagName, assetName)
+		err := fmt.Errorf("版本 %s 缺少适配当前架构的文件 %s", rel.TagName, assetName)
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
@@ -363,7 +363,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		mirrorPrefix = strings.TrimSpace(m.getConfig().Updates.GitHubMirror)
 	}
 	if mirrorPrefix != "" && !strings.HasPrefix(expectedDigest, "sha256:") {
-		err := errors.New("refusing mirror download without official SHA-256 asset digest")
+		err := errors.New("官方未提供 SHA-256 校验摘要，出于安全原因拒绝通过镜像下载内核")
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
@@ -381,7 +381,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		sum := sha256.Sum256(archiveBytes)
 		got := hex.EncodeToString(sum[:])
 		if got != want {
-			err := fmt.Errorf("sing-box checksum mismatch: got %s want %s", got, want)
+			err := fmt.Errorf("sing-box 安装包 SHA-256 校验不匹配（实得 %s，期望 %s）", got, want)
 			m.setCoreErr(err)
 			return CoreResult{}, err
 		}
@@ -582,14 +582,14 @@ type ghRelease struct {
 func (m *Manager) fetchLatestRelease(ctx context.Context, apiURL string) (ghRelease, error) {
 	data, err := m.downloadWithFallback(ctx, apiURL, apiURL, 4<<20)
 	if err != nil {
-		return ghRelease{}, fmt.Errorf("query latest sing-box release: %w", err)
+		return ghRelease{}, fmt.Errorf("查询 sing-box 最新版本失败：%w", err)
 	}
 	var rel ghRelease
 	if err := json.Unmarshal(data, &rel); err != nil {
-		return ghRelease{}, fmt.Errorf("parse release metadata: %w", err)
+		return ghRelease{}, fmt.Errorf("解析版本信息失败：%w", err)
 	}
 	if rel.TagName == "" {
-		return ghRelease{}, errors.New("empty release tag")
+		return ghRelease{}, errors.New("未获取到有效版本号")
 	}
 	return rel, nil
 }
@@ -657,7 +657,7 @@ func (m *Manager) downloadWithFallback(ctx context.Context, officialURL, mirrorU
 		if directErr == nil {
 			return directData, nil
 		}
-		return nil, fmt.Errorf("via proxy (%v); direct fallback (%w)", err, directErr)
+		return nil, fmt.Errorf("代理通道下载失败（%v），直连回退也失败（%w）", err, directErr)
 	}
 
 	return m.downloadBytesWithClient(ctx, m.httpClient, officialURL, maxBytes)
@@ -685,7 +685,7 @@ func (m *Manager) downloadBytesWithClient(ctx context.Context, cl *http.Client, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HS-PRX/1.3")
+	req.Header.Set("User-Agent", "HS-PRX/1.4")
 	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, err

@@ -37,10 +37,20 @@ const (
 	DefaultDirectDNS = "local"
 )
 
+// DefaultRemoteDNSList provides multiple independent encrypted DNS vendors using literal-IP DoH
+// so there is zero bootstrap lookup overhead and no single-provider point of failure.
+var DefaultRemoteDNSList = []string{
+	"https://1.1.1.1/dns-query",    // Cloudflare
+	"https://8.8.8.8/dns-query",    // Google
+	"https://9.9.9.9/dns-query",    // Quad9
+	"https://94.140.14.14/dns-query", // AdGuard
+}
+
 type Config struct {
 	Version   int           `json:"version"`
 	Language  string        `json:"language"`
 	API       APIConfig     `json:"api"`
+	Desktop   DesktopConfig `json:"desktop"`
 	Nodes     []Node        `json:"nodes"`
 	Endpoints []Endpoint    `json:"endpoints"`
 	Routing   RoutingConfig `json:"routing"`
@@ -48,6 +58,13 @@ type Config struct {
 	Health    HealthConfig  `json:"health"`
 	Alerts    AlertConfig   `json:"alerts"`
 	Updates   UpdateConfig  `json:"updates"`
+}
+
+type DesktopConfig struct {
+	PopoverMode     bool `json:"popover_mode"`
+	HideDockIcon    bool `json:"hide_dock_icon"`
+	HideMenuBarIcon bool `json:"hide_menu_bar_icon"`
+	HideStatusBar   bool `json:"hide_status_bar"`
 }
 
 type APIConfig struct {
@@ -98,11 +115,15 @@ type RoutingConfig struct {
 }
 
 type DNSConfig struct {
-	RemoteDNS         string `json:"remote_dns"`          // Encrypted DoH/DoT or udp:// routed via proxy pool (default https://1.1.1.1/dns-query)
-	DirectDNS         string `json:"direct_dns"`          // "local" or udp://IP / https://... used only for CN/LAN/bootstrap
-	Strategy          string `json:"strategy"`            // "" | prefer_ipv4 | ipv4_only | prefer_ipv6
-	HijackDNS         bool   `json:"hijack_dns"`          // Intercept raw DNS traffic sent through proxy ports
-	ResolveForIPRules bool   `json:"resolve_for_ip_rules"` // Resolve domain via leak-free split DNS before geoip-cn / ip_cidr / ip_is_private
+	RemoteDNS         string   `json:"remote_dns"`           // Active/preferred encrypted DoH/DoH3/DoT routed via proxy pool
+	RemoteDNSList     []string `json:"remote_dns_list"`      // Multi-vendor backup encrypted DNS pool for failover & fastest selection
+	DirectDNS         string   `json:"direct_dns"`           // "local" or udp://IP / https://... used only for CN/LAN/bootstrap
+	Strategy          string   `json:"strategy"`             // "" | prefer_ipv4 | ipv4_only | prefer_ipv6
+	HijackDNS         bool     `json:"hijack_dns"`           // Intercept raw DNS traffic sent through proxy ports
+	ResolveForIPRules bool     `json:"resolve_for_ip_rules"` // Resolve domain via leak-free split DNS before geoip-cn / ip_cidr / ip_is_private
+	CacheCapacity     int      `json:"cache_capacity"`       // DNS in-memory cache capacity (default 8192)
+	OptimisticCache   bool     `json:"optimistic_cache"`     // RFC 8767 optimistic cache: instant 0ms hit with background refresh
+	AutoFailover      bool     `json:"auto_failover"`        // Automatically fail over to healthy backup DNS vendor on outage
 }
 
 type HealthConfig struct {
@@ -193,11 +214,17 @@ func DefaultConfig() Config {
 		API: APIConfig{
 			Listen: "127.0.0.1:23330",
 		},
+		Desktop: DesktopConfig{
+			PopoverMode:     true,
+			HideDockIcon:    true,
+			HideMenuBarIcon: false,
+			HideStatusBar:   false,
+		},
 		Nodes: []Node{},
 		Endpoints: []Endpoint{
 			{
 				ID:       "ep-default",
-				Name:     "Default",
+				Name:     "默认端口",
 				Protocol: ProtocolMixed,
 				Listen:   "127.0.0.1",
 				Port:     23333,
@@ -216,10 +243,14 @@ func DefaultConfig() Config {
 		},
 		DNS: DNSConfig{
 			RemoteDNS:         DefaultRemoteDNS,
+			RemoteDNSList:     append([]string(nil), DefaultRemoteDNSList...),
 			DirectDNS:         DefaultDirectDNS,
 			Strategy:          "prefer_ipv4",
 			HijackDNS:         true,
 			ResolveForIPRules: true,
+			CacheCapacity:     8192,
+			OptimisticCache:   true,
+			AutoFailover:      true,
 		},
 		Health: HealthConfig{
 			IntervalSec:      10,
@@ -268,6 +299,11 @@ func (c *Config) Normalize() {
 	if strings.TrimSpace(c.API.Listen) == "" {
 		c.API.Listen = "127.0.0.1:23330"
 	}
+	// Safety invariant: never hide both the top menu bar icon and Dock icon simultaneously.
+	if c.Desktop.HideMenuBarIcon {
+		c.Desktop.HideDockIcon = false
+		c.Desktop.PopoverMode = false
+	}
 	if c.Nodes == nil {
 		c.Nodes = []Node{}
 	}
@@ -296,7 +332,7 @@ func (c *Config) Normalize() {
 		}
 		c.Endpoints[i].Name = strings.TrimSpace(c.Endpoints[i].Name)
 		if c.Endpoints[i].Name == "" {
-			c.Endpoints[i].Name = fmt.Sprintf("Port %d", c.Endpoints[i].Port)
+			c.Endpoints[i].Name = fmt.Sprintf("端口 %d", c.Endpoints[i].Port)
 		}
 		c.Endpoints[i].Protocol = strings.ToLower(strings.TrimSpace(c.Endpoints[i].Protocol))
 		if c.Endpoints[i].Protocol == "" {
@@ -333,11 +369,20 @@ func (c *Config) Normalize() {
 	if c.DNS.RemoteDNS == "" {
 		c.DNS.RemoteDNS = DefaultRemoteDNS
 	}
+	if len(c.DNS.RemoteDNSList) == 0 {
+		c.DNS.RemoteDNSList = append([]string{c.DNS.RemoteDNS}, DefaultRemoteDNSList...)
+	} else {
+		c.DNS.RemoteDNSList = append([]string{c.DNS.RemoteDNS}, c.DNS.RemoteDNSList...)
+	}
+	c.DNS.RemoteDNSList = dedupeStrings(c.DNS.RemoteDNSList)
 	c.DNS.DirectDNS = strings.TrimSpace(c.DNS.DirectDNS)
 	if c.DNS.DirectDNS == "" {
 		c.DNS.DirectDNS = DefaultDirectDNS
 	}
 	c.DNS.Strategy = strings.TrimSpace(c.DNS.Strategy)
+	if c.DNS.CacheCapacity <= 0 {
+		c.DNS.CacheCapacity = 8192
+	}
 	if c.Health.IntervalSec <= 0 {
 		c.Health.IntervalSec = 10
 	}
@@ -364,54 +409,54 @@ func (c *Config) Normalize() {
 func (c Config) Validate() error {
 	apiHost, apiPortStr, err := net.SplitHostPort(c.API.Listen)
 	if err != nil {
-		return fmt.Errorf("invalid api.listen %q: %w", c.API.Listen, err)
+		return fmt.Errorf("无效的管理 API 监听地址 %q：%w", c.API.Listen, err)
 	}
 	apiPort, err := strconv.Atoi(apiPortStr)
 	if err != nil || apiPort < 0 || apiPort > 65535 {
-		return fmt.Errorf("invalid api.listen port %q", apiPortStr)
+		return fmt.Errorf("无效的管理 API 端口 %q", apiPortStr)
 	}
 	if apiHost != "" && apiHost != "localhost" {
 		addr, err := netip.ParseAddr(apiHost)
 		if err != nil {
-			return fmt.Errorf("invalid api.listen host %q", apiHost)
+			return fmt.Errorf("无效的管理 API 监听主机 %q", apiHost)
 		}
 		if !addr.Unmap().IsLoopback() && strings.TrimSpace(c.API.Token) == "" {
-			return fmt.Errorf("api.token is required when api.listen (%s) binds non-loopback", c.API.Listen)
+			return fmt.Errorf("管理 API 监听非本机地址（%s）时必须配置 api.token", c.API.Listen)
 		}
 	} else if apiHost == "" && strings.TrimSpace(c.API.Token) == "" {
-		return fmt.Errorf("api.token is required when api.listen (%s) binds all interfaces", c.API.Listen)
+		return fmt.Errorf("管理 API 监听全部网卡（%s）时必须配置 api.token", c.API.Listen)
 	}
 
 	nodeSet := make(map[string]struct{}, len(c.Nodes))
 	for _, n := range c.Nodes {
 		if n.ID == "" {
-			return errors.New("node id is required")
+			return errors.New("节点 ID 不能为空")
 		}
 		if _, dup := nodeSet[n.ID]; dup {
-			return fmt.Errorf("duplicate node id %q", n.ID)
+			return fmt.Errorf("节点 ID 重复：%q", n.ID)
 		}
 		nodeSet[n.ID] = struct{}{}
 		if n.Server == "" {
-			return fmt.Errorf("node %q: server is required", n.ID)
+			return fmt.Errorf("节点 %q 缺少服务器地址", n.ID)
 		}
 		if n.Port < 1 || n.Port > 65535 {
-			return fmt.Errorf("node %q: port %d out of range (1-65535)", n.ID, n.Port)
+			return fmt.Errorf("节点 %q 端口 %d 超出范围（1-65535）", n.ID, n.Port)
 		}
 		if n.Password == "" {
-			return fmt.Errorf("node %q: password is required", n.ID)
+			return fmt.Errorf("节点 %q 缺少密码", n.ID)
 		}
 		if n.IdleSessionCheckInterval != "" {
 			if _, err := time.ParseDuration(n.IdleSessionCheckInterval); err != nil {
-				return fmt.Errorf("node %q: invalid idle_session_check_interval: %w", n.ID, err)
+				return fmt.Errorf("节点 %q 空闲会话检测间隔格式无效：%w", n.ID, err)
 			}
 		}
 		if n.IdleSessionTimeout != "" {
 			if _, err := time.ParseDuration(n.IdleSessionTimeout); err != nil {
-				return fmt.Errorf("node %q: invalid idle_session_timeout: %w", n.ID, err)
+				return fmt.Errorf("节点 %q 空闲会话超时格式无效：%w", n.ID, err)
 			}
 		}
 		if n.MinIdleSession < 0 {
-			return fmt.Errorf("node %q: min_idle_session cannot be negative", n.ID)
+			return fmt.Errorf("节点 %q 最小空闲会话数不能为负数", n.ID)
 		}
 	}
 
@@ -424,41 +469,41 @@ func (c Config) Validate() error {
 	var binds []bindEntry
 	if apiPort > 0 {
 		apiAddr := canonicalListenAddr(apiHost)
-		binds = append(binds, bindEntry{owner: "api", addr: apiAddr, port: apiPort})
+		binds = append(binds, bindEntry{owner: "管理 API", addr: apiAddr, port: apiPort})
 	}
 
 	for _, ep := range c.Endpoints {
 		if ep.ID == "" {
-			return errors.New("endpoint id is required")
+			return errors.New("代理端口 ID 不能为空")
 		}
 		if _, dup := epSet[ep.ID]; dup {
-			return fmt.Errorf("duplicate endpoint id %q", ep.ID)
+			return fmt.Errorf("代理端口 ID 重复：%q", ep.ID)
 		}
 		epSet[ep.ID] = struct{}{}
 		switch ep.Protocol {
 		case ProtocolMixed, ProtocolHTTP, ProtocolSOCKS5:
 		default:
-			return fmt.Errorf("endpoint %q: unsupported protocol %q", ep.ID, ep.Protocol)
+			return fmt.Errorf("代理端口 %q 不支持的协议 %q", ep.ID, ep.Protocol)
 		}
 		if ep.Port < 1 || ep.Port > 65535 {
-			return fmt.Errorf("endpoint %q: port %d out of range (1-65535)", ep.ID, ep.Port)
+			return fmt.Errorf("代理端口 %q 端口号 %d 超出范围（1-65535）", ep.ID, ep.Port)
 		}
 		addr, err := netip.ParseAddr(ep.Listen)
 		if err != nil {
-			return fmt.Errorf("endpoint %q: invalid listen IP %q", ep.ID, ep.Listen)
+			return fmt.Errorf("代理端口 %q 监听地址无效：%q", ep.ID, ep.Listen)
 		}
 		addr = addr.Unmap()
 		if ep.Auth.Enabled {
 			if strings.TrimSpace(ep.Auth.Username) == "" {
-				return fmt.Errorf("endpoint %q: auth.username is required when auth is enabled", ep.ID)
+				return fmt.Errorf("代理端口 %q 开启认证后必须填写用户名", ep.ID)
 			}
 			if ep.Auth.Password == "" {
-				return fmt.Errorf("endpoint %q: auth.password is required when auth is enabled", ep.ID)
+				return fmt.Errorf("代理端口 %q 开启认证后必须填写密码", ep.ID)
 			}
 		}
 		for _, nid := range ep.NodeIDs {
 			if _, ok := nodeSet[nid]; !ok {
-				return fmt.Errorf("endpoint %q: references unknown node %q", ep.ID, nid)
+				return fmt.Errorf("代理端口 %q 引用了不存在的节点 %q", ep.ID, nid)
 			}
 		}
 		if ep.Enabled {
@@ -467,7 +512,7 @@ func (c Config) Validate() error {
 					continue
 				}
 				if addrsConflict(prev.addr, addr) {
-					return fmt.Errorf("endpoint %q (%s:%d) conflicts with %s (%s:%d)", ep.ID, addr, ep.Port, prev.owner, prev.addr, prev.port)
+					return fmt.Errorf("代理端口 %q（%s:%d）与 %s（%s:%d）监听冲突", ep.ID, addr, ep.Port, prev.owner, prev.addr, prev.port)
 				}
 			}
 			binds = append(binds, bindEntry{owner: ep.ID, addr: addr, port: ep.Port})
@@ -477,69 +522,77 @@ func (c Config) Validate() error {
 	switch c.Routing.Mode {
 	case RouteBypassCN, RouteWhitelist, RouteBlacklist:
 	default:
-		return fmt.Errorf("unsupported routing.mode %q", c.Routing.Mode)
+		return fmt.Errorf("不支持的分流模式 %q", c.Routing.Mode)
 	}
 	switch c.Routing.BlacklistAction {
 	case BlacklistActionProxy, BlacklistActionBlock:
 	default:
-		return fmt.Errorf("unsupported routing.blacklist_action %q", c.Routing.BlacklistAction)
+		return fmt.Errorf("不支持的黑名单动作 %q", c.Routing.BlacklistAction)
 	}
 	if _, err := ParseRuleLines(c.Routing.Whitelist); err != nil {
-		return fmt.Errorf("routing.whitelist: %w", err)
+		return fmt.Errorf("白名单规则格式错误：%w", err)
 	}
 	if _, err := ParseRuleLines(c.Routing.Blacklist); err != nil {
-		return fmt.Errorf("routing.blacklist: %w", err)
+		return fmt.Errorf("黑名单规则格式错误：%w", err)
 	}
 	if _, err := ParseRuleLines(c.Routing.Block); err != nil {
-		return fmt.Errorf("routing.block: %w", err)
+		return fmt.Errorf("拦截规则格式错误：%w", err)
 	}
 
 	if err := validateDNSAddress(c.DNS.RemoteDNS, false); err != nil {
-		return fmt.Errorf("dns.remote_dns: %w", err)
+		return fmt.Errorf("远端加密 DNS 无效：%w", err)
+	}
+	for _, r := range c.DNS.RemoteDNSList {
+		if err := validateDNSAddress(r, false); err != nil {
+			return fmt.Errorf("备选远端加密 DNS %q 无效：%w", r, err)
+		}
+	}
+	if c.DNS.CacheCapacity < 0 || c.DNS.CacheCapacity > 65536 {
+		return fmt.Errorf("DNS 缓存容量必须在 0 到 65536 之间")
 	}
 	if err := validateDNSAddress(c.DNS.DirectDNS, true); err != nil {
-		return fmt.Errorf("dns.direct_dns: %w", err)
+		return fmt.Errorf("直连 DNS 无效：%w", err)
 	}
 	switch c.DNS.Strategy {
 	case "", "prefer_ipv4", "ipv4_only", "prefer_ipv6", "ipv6_only":
 	default:
-		return fmt.Errorf("unsupported dns.strategy %q", c.DNS.Strategy)
+		return fmt.Errorf("不支持的 DNS 解析策略 %q", c.DNS.Strategy)
 	}
 
 	if c.Health.IntervalSec < 1 || c.Health.IntervalSec > 3600 {
-		return fmt.Errorf("health.interval_sec must be between 1 and 3600")
+		return fmt.Errorf("健康检测间隔必须在 1 到 3600 秒之间")
 	}
 	if c.Health.TimeoutMS < 200 || c.Health.TimeoutMS > 60000 {
-		return fmt.Errorf("health.timeout_ms must be between 200 and 60000")
+		return fmt.Errorf("健康检测超时必须在 200 到 60000 毫秒之间")
 	}
 	if c.Health.FailThreshold < 1 || c.Health.FailThreshold > 20 {
-		return fmt.Errorf("health.fail_threshold must be between 1 and 20")
+		return fmt.Errorf("故障阈值必须在 1 到 20 之间")
 	}
 	if c.Health.RecoverThreshold < 1 || c.Health.RecoverThreshold > 20 {
-		return fmt.Errorf("health.recover_threshold must be between 1 and 20")
+		return fmt.Errorf("恢复阈值必须在 1 到 20 之间")
 	}
 	probeU, err := url.Parse(c.Health.ProbeURL)
 	if err != nil || (probeU.Scheme != "http" && probeU.Scheme != "https") || probeU.Host == "" {
-		return fmt.Errorf("health.probe_url must be a valid http:// or https:// URL")
+		return fmt.Errorf("探测 URL 必须是有效的 http:// 或 https:// 地址")
 	}
 
 	if wh := strings.TrimSpace(c.Alerts.WebhookURL); wh != "" {
 		u, err := url.Parse(wh)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("alerts.webhook_url must be a valid http:// or https:// URL")
+			return fmt.Errorf("Webhook URL 必须是有效的 http:// 或 https:// 地址")
 		}
 	}
 
 	if c.Updates.CoreIntervalHours < 1 || c.Updates.CoreIntervalHours > 8760 {
-		return fmt.Errorf("updates.core_interval_hours must be between 1 and 8760")
+		return fmt.Errorf("内核更新间隔必须在 1 到 8760 小时之间")
 	}
 	if c.Updates.RulesIntervalHours < 1 || c.Updates.RulesIntervalHours > 8760 {
-		return fmt.Errorf("updates.rules_interval_hours must be between 1 and 8760")
+		return fmt.Errorf("规则更新间隔必须在 1 到 8760 小时之间")
 	}
 	if mirror := strings.TrimSpace(c.Updates.GitHubMirror); mirror != "" {
 		u, err := url.Parse(mirror)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
-			return fmt.Errorf("updates.github_mirror must use https://")
+			return fmt.Errorf("GitHub 镜像前缀必须使用 https://")
 		}
 	}
 
@@ -549,7 +602,7 @@ func (c Config) Validate() error {
 func validateDNSAddress(raw string, allowLocal bool) error {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return errors.New("cannot be empty")
+		return errors.New("不能为空")
 	}
 	if allowLocal && s == "local" {
 		return nil
@@ -559,13 +612,13 @@ func validateDNSAddress(raw string, allowLocal bool) error {
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
-		return fmt.Errorf("invalid DNS endpoint %q", raw)
+		return fmt.Errorf("地址格式无效 %q", raw)
 	}
 	switch strings.ToLower(u.Scheme) {
-	case "https", "tls", "udp", "tcp":
+	case "https", "h3", "tls", "udp", "tcp":
 		return nil
 	default:
-		return fmt.Errorf("unsupported DNS scheme %q (use https://, tls://, udp://, tcp://, or local)", u.Scheme)
+		return fmt.Errorf("不支持的协议 %q（仅支持 https://、h3://、tls://、udp://、tcp:// 或 local）", u.Scheme)
 	}
 }
 

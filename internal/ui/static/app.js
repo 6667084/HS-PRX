@@ -1,242 +1,72 @@
-const I18N = {
-  zh: {
-    'tab.ports': '端口',
-    'tab.nodes': '节点',
-    'tab.routing': '分流',
-    'tab.system': '设置',
-    'action.probe': '立即检测',
-    'action.probeAll': '全部检测',
-    'action.save': '保存',
-    'action.cancel': '取消',
-    'action.edit': '编辑',
-    'action.delete': '删除',
-    'action.copy': '复制',
-    'ports.topology': '实时故障转移',
-    'ports.section': '代理端口',
-    'ports.add': '+ 添加端口',
-    'ports.empty': '暂无代理端口',
-    'ports.noNodes': '未绑定节点',
-    'ports.bindAdd': '+ 绑定备用节点',
-    'ports.lan': '局域网',
-    'ports.local': '本机',
-    'ports.authOn': '已认证',
-    'ports.allDown': '全部节点故障',
-    'ports.disabled': '已停用',
-    'ports.serving': '当前出口',
-    'ports.standby': '备用',
-    'ports.down': '故障',
-    'ports.inOrder': '按序转移',
-    'ports.live': '按优先级热切',
-    'ports.metricPorts': '代理端口',
-    'ports.metricHealthy': '在线节点',
-    'ports.metricDown': '故障端口',
-    'ports.headSub': '按序故障转移 · 异常自动切至下一节点 · 恢复自动切回',
-    'nodes.section': 'ANYTLS 节点',
-    'nodes.import': '导入链接 / 订阅',
-    'nodes.add': '+ 添加节点',
-    'nodes.empty': '暂无节点',
-    'nodes.copyUri': '链接',
-    'nodes.probe': '测速',
-    'routing.section': '分流规则',
-    'routing.modeLabel': '分流模式',
-    'routing.bypass_cn': '绕过中国大陆',
-    'routing.whitelist': '白名单',
-    'routing.blacklist': '黑名单',
-    'routing.sub.bypass_cn': 'CN / LAN → 直连 · 其他 → 代理',
-    'routing.sub.whitelist': '白名单 / LAN → 直连 · 其他 → 代理',
-    'routing.sub.blacklist': '黑名单 → 规则动作 · 其他 → 代理',
-    'routing.bypassPrivate': '局域网与私有地址直连',
-    'routing.blAction': '黑名单动作',
-    'routing.proxy': '代理',
-    'routing.block': '拦截',
-    'routing.whiteListTitle': '白名单 · 直连',
-    'routing.blackListTitle': '黑名单 · 代理 / 拦截',
-    'routing.blockListTitle': '拦截 · 拒绝',
-    'sys.secUpdates': '内核与规则更新',
-    'sys.secFailover': '故障转移与提醒',
-    'sys.secInfra': 'DNS 防泄露与开机自启',
-    'sys.core': 'sing-box 内核',
-    'sys.rules': '路由规则集',
-    'sys.autoUpdate': '自动更新',
-    'sys.updateNow': '立即更新',
-    'sys.updating': '更新中…',
-    'sys.restart': '重启内核',
-    'sys.health': '健康检测与故障转移',
-    'sys.interval': '间隔 (s)',
-    'sys.timeout': '超时 (ms)',
-    'sys.failThr': '故障阈值',
-    'sys.recThr': '恢复阈值',
-    'sys.probeUrl': '探测 URL',
-    'sys.autoRecover': '高优先级节点恢复时自动切回',
-    'sys.alerts': '异常提醒与镜像',
-    'sys.desktopNotify': '切换 / 恢复系统通知',
-    'sys.criticalPopup': '全部节点故障强提醒弹窗',
-    'sys.mirror': 'GitHub 镜像前缀',
-    'sys.testNotify': '测试通知',
-    'sys.testCritical': '测试强弹窗',
-    'sys.dns': 'DNS 防泄露',
-    'sys.remoteDns': '远端加密 DNS（走代理出口）',
-    'sys.directDns': '直连 DNS（仅 CN / 局域网 / 引导）',
-    'sys.dnsStrategy': '解析策略',
-    'sys.dnsHijack': '劫持代理端口 DNS 请求',
-    'sys.dnsResolveIP': 'IP / GeoIP 规则前走加密分流解析',
-    'sys.autostart': '系统重启自启服务',
-    'sys.installServe': '后台自启',
-    'sys.installApp': '托盘自启',
-    'sys.uninstallDaemon': '卸载自启',
-    'sys.events': '事件流',
-    'core.running': '运行中',
-    'core.stopped': '已停止',
-    'msg.saved': '已保存',
-    'msg.copied': '已复制',
-    'msg.probed': '检测完成',
-    'msg.criticalPrefix': '全部节点故障：',
-    'modal.addPort': '添加代理端口',
-    'modal.editPort': '编辑代理端口',
-    'modal.addNode': '添加 AnyTLS 节点',
-    'modal.editNode': '编辑 AnyTLS 节点',
-    'modal.importNode': '导入 AnyTLS 链接或订阅',
-    'form.name': '名称',
-    'form.protocol': '协议',
-    'form.listen': '监听地址',
-    'form.port': '端口',
-    'form.authEnable': '开启账号密码认证',
-    'form.username': '用户名',
-    'form.password': '密码',
-    'form.passwordKeep': '密码（留空不修改）',
-    'form.enabled': '启用',
-    'form.bindNodes': '故障转移队列（按顺序）',
-    'form.server': '服务器地址',
-    'form.sni': 'SNI',
-    'form.insecure': '跳过证书校验 (insecure)',
-    'form.alpn': 'ALPN（逗号分隔）',
-    'form.fp': 'uTLS 指纹',
-    'form.bindTarget': '导入后绑定到端口',
-    'form.none': '不自动绑定',
-    'form.importInput': 'anytls:// 链接（可多行）、Base64、Clash YAML 或订阅 URL',
-    'form.importBtn': '导入',
-  },
-  en: {
-    'tab.ports': 'Ports',
-    'tab.nodes': 'Nodes',
-    'tab.routing': 'Routing',
-    'tab.system': 'Settings',
-    'action.probe': 'Probe',
-    'action.probeAll': 'Probe all',
-    'action.save': 'Save',
-    'action.cancel': 'Cancel',
-    'action.edit': 'Edit',
-    'action.delete': 'Delete',
-    'action.copy': 'Copy',
-    'ports.topology': 'LIVE FAILOVER',
-    'ports.section': 'PROXY ENDPOINTS',
-    'ports.add': '+ Add endpoint',
-    'ports.empty': 'No endpoints',
-    'ports.noNodes': 'No nodes bound',
-    'ports.bindAdd': '+ Bind fallback node',
-    'ports.lan': 'LAN',
-    'ports.local': 'Local',
-    'ports.authOn': 'Auth',
-    'ports.allDown': 'All nodes down',
-    'ports.disabled': 'Disabled',
-    'ports.serving': 'serving',
-    'ports.standby': 'standby',
-    'ports.down': 'down',
-    'ports.inOrder': 'In order',
-    'ports.live': 'ordered failover',
-    'ports.metricPorts': 'endpoints',
-    'ports.metricHealthy': 'healthy nodes',
-    'ports.metricDown': 'down ports',
-    'ports.headSub': 'In order: primary node until it fails, automatic recovery when healthy.',
-    'nodes.section': 'ANYTLS NODES',
-    'nodes.import': 'Import URI / Sub',
-    'nodes.add': '+ Add node',
-    'nodes.empty': 'No nodes',
-    'nodes.copyUri': 'URI',
-    'nodes.probe': 'Probe',
-    'routing.section': 'ROUTING',
-    'routing.modeLabel': 'Routing mode',
-    'routing.bypass_cn': 'Bypass CN',
-    'routing.whitelist': 'Whitelist',
-    'routing.blacklist': 'Blacklist',
-    'routing.sub.bypass_cn': 'CN / LAN → Direct · Unmatched → Proxy',
-    'routing.sub.whitelist': 'Whitelist / LAN → Direct · Unmatched → Proxy',
-    'routing.sub.blacklist': 'Blacklist → Action · Unmatched → Proxy',
-    'routing.bypassPrivate': 'Bypass LAN & private networks',
-    'routing.blAction': 'Blacklist action',
-    'routing.proxy': 'Proxy',
-    'routing.block': 'Block',
-    'routing.whiteListTitle': 'Whitelist · Direct',
-    'routing.blackListTitle': 'Blacklist · Proxy / Block',
-    'routing.blockListTitle': 'Block · Reject',
-    'sys.secUpdates': 'CORE & RULES UPDATES',
-    'sys.secFailover': 'FAILOVER & ALERTS',
-    'sys.secInfra': 'DNS LEAK PROTECTION & AUTO-START',
-    'sys.core': 'sing-box Core',
-    'sys.rules': 'Rule Sets',
-    'sys.autoUpdate': 'Auto update',
-    'sys.updateNow': 'Update now',
-    'sys.updating': 'Updating…',
-    'sys.restart': 'Restart',
-    'sys.health': 'Health & Failover',
-    'sys.interval': 'Interval (s)',
-    'sys.timeout': 'Timeout (ms)',
-    'sys.failThr': 'Fail threshold',
-    'sys.recThr': 'Recover threshold',
-    'sys.probeUrl': 'Probe URL',
-    'sys.autoRecover': 'Auto-recover to higher-priority node',
-    'sys.alerts': 'Alerts & Mirror',
-    'sys.desktopNotify': 'Desktop notify on switch / recovery',
-    'sys.criticalPopup': 'Critical popup when all nodes fail',
-    'sys.mirror': 'GitHub mirror prefix',
-    'sys.testNotify': 'Test notify',
-    'sys.testCritical': 'Test popup',
-    'sys.dns': 'DNS Leak Protection',
-    'sys.remoteDns': 'Remote encrypted DNS (via proxy)',
-    'sys.directDns': 'Direct DNS (CN / LAN / bootstrap)',
-    'sys.dnsStrategy': 'Resolve strategy',
-    'sys.dnsHijack': 'Hijack DNS queries on proxy ports',
-    'sys.dnsResolveIP': 'Split-resolve before IP / GeoIP rules',
-    'sys.autostart': 'Auto-Start on Reboot',
-    'sys.installServe': 'Daemon',
-    'sys.installApp': 'Tray Login',
-    'sys.uninstallDaemon': 'Uninstall',
-    'sys.events': 'ACTIVITY',
-    'core.running': 'Running',
-    'core.stopped': 'Stopped',
-    'msg.saved': 'Saved',
-    'msg.copied': 'Copied',
-    'msg.probed': 'Probe complete',
-    'msg.criticalPrefix': 'All nodes down: ',
-    'modal.addPort': 'Add Endpoint',
-    'modal.editPort': 'Edit Endpoint',
-    'modal.addNode': 'Add AnyTLS Node',
-    'modal.editNode': 'Edit AnyTLS Node',
-    'modal.importNode': 'Import AnyTLS URIs or Subscription',
-    'form.name': 'Name',
-    'form.protocol': 'Protocol',
-    'form.listen': 'Listen IP',
-    'form.port': 'Port',
-    'form.authEnable': 'Require username / password',
-    'form.username': 'Username',
-    'form.password': 'Password',
-    'form.passwordKeep': 'Password (blank = keep)',
-    'form.enabled': 'Enabled',
-    'form.bindNodes': 'Failover queue (ordered)',
-    'form.server': 'Server',
-    'form.sni': 'SNI',
-    'form.insecure': 'Skip cert verify (insecure)',
-    'form.alpn': 'ALPN (comma-separated)',
-    'form.fp': 'uTLS fingerprint',
-    'form.bindTarget': 'Bind imported nodes to endpoint',
-    'form.none': 'Do not auto-bind',
-    'form.importInput': 'anytls:// URIs (one per line), Base64, Clash YAML, or subscription URL',
-    'form.importBtn': 'Import',
-  }
+const TEXT = {
+  'action.probe': '立即检测',
+  'action.probeAll': '全部测速',
+  'action.probing': '测速中…',
+  'action.save': '保存',
+  'action.cancel': '取消',
+  'action.edit': '编辑',
+  'action.delete': '删除',
+  'action.copy': '复制',
+  'ports.empty': '暂无代理端口',
+  'ports.noNodes': '未绑定节点',
+  'ports.bindAdd': '+ 绑定备用节点',
+  'ports.lan': '局域网',
+  'ports.local': '本机',
+  'ports.authOn': '已认证',
+  'ports.allDown': '全部节点故障',
+  'ports.disabled': '已停用',
+  'ports.serving': '当前出口',
+  'ports.standby': '备用',
+  'ports.down': '故障',
+  'ports.inOrder': '按序转移',
+  'ports.live': '按优先级热切',
+  'ports.metricPorts': '代理端口',
+  'ports.metricHealthy': '在线节点',
+  'ports.metricDown': '故障端口',
+  'nodes.empty': '暂无节点，点击右上角导入链接或添加节点',
+  'nodes.copyUri': '链接',
+  'nodes.probe': '测速',
+  'routing.bypass_cn': '绕过中国大陆',
+  'routing.whitelist': '白名单',
+  'routing.blacklist': '黑名单',
+  'routing.sub.bypass_cn': '中国大陆 / 局域网 → 直连 · 其他流量 → 代理',
+  'routing.sub.whitelist': '白名单 / 局域网 → 直连 · 其他流量 → 代理',
+  'routing.sub.blacklist': '黑名单 → 命中动作 · 其他流量 → 代理',
+  'sys.updateNow': '立即更新',
+  'sys.updating': '更新中…',
+  'core.running': '运行中',
+  'core.stopped': '已停止',
+  'msg.saved': '已保存',
+  'msg.copied': '已复制到剪贴板',
+  'msg.probed': '测速完成',
+  'msg.criticalPrefix': '全部节点故障：',
+  'modal.addPort': '添加代理端口',
+  'modal.editPort': '编辑代理端口',
+  'modal.addNode': '添加 AnyTLS 节点',
+  'modal.editNode': '编辑 AnyTLS 节点',
+  'modal.importNode': '导入 AnyTLS 链接或订阅',
+  'form.name': '名称',
+  'form.protocol': '协议',
+  'form.listen': '监听地址',
+  'form.port': '端口',
+  'form.authEnable': '开启账号密码认证',
+  'form.username': '用户名',
+  'form.password': '密码',
+  'form.passwordKeep': '密码（留空不修改）',
+  'form.enabled': '启用',
+  'form.bindNodes': '故障转移队列（按优先级顺序）',
+  'form.server': '服务器地址',
+  'form.sni': 'SNI 域名',
+  'form.insecure': '跳过证书校验（insecure）',
+  'form.alpn': 'ALPN（逗号分隔）',
+  'form.fp': 'uTLS 指纹',
+  'form.bindTarget': '导入后自动绑定到端口',
+  'form.none': '暂不绑定',
+  'form.importInput': 'anytls:// 链接（可多行）、Base64、Clash YAML 或订阅地址',
+  'form.importBtn': '立即导入',
 };
 
 let status = null;
-let lang = 'zh';
 let activeTab = 'ports';
 let focusedEndpointId = '';
 let routingDirty = false;
@@ -272,7 +102,7 @@ function toggleTheme() {
 initTheme();
 
 function t(key) {
-  return (I18N[lang] && I18N[lang][key]) || key;
+  return TEXT[key] || key;
 }
 
 function esc(str) {
@@ -286,7 +116,7 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
 }
 
 const API_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
@@ -305,17 +135,9 @@ async function api(method, path, body) {
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (!resp.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+    throw new Error(data.error || `请求失败（HTTP ${resp.status}）`);
   }
   return data;
-}
-
-function applyI18n() {
-  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
-  document.querySelectorAll('[data-i18n]').forEach(el => {
-    el.textContent = t(el.dataset.i18n);
-  });
-  document.getElementById('langBtn').textContent = lang === 'zh' ? 'EN' : '中文';
 }
 
 function dotClass(st) {
@@ -325,29 +147,95 @@ function dotClass(st) {
   return '';
 }
 
+function latencyTierClass(ms, failed) {
+  if (failed) return 'down';
+  if (!ms || ms <= 0) return '';
+  if (ms < 180) return 'ok';
+  if (ms < 450) return 'warn';
+  return 'down';
+}
+
+function formatDualLatencyInline(h) {
+  const parts = [];
+  if (h.latency_ms > 0) {
+    parts.push(`真实 ${h.latency_ms}ms`);
+  }
+  if (h.tcp_ping_ms > 0) {
+    parts.push(`TCP ${h.tcp_ping_ms}ms`);
+  } else if (h.tcp_ping_error) {
+    parts.push('TCP 不通');
+  }
+  return parts.join(' / ');
+}
+
 function fmtTime(iso) {
   if (!iso || iso.startsWith('0001-')) return '—';
-  return new Date(iso).toLocaleTimeString([], { hour12: false });
+  return new Date(iso).toLocaleTimeString('zh-CN', { hour12: false });
 }
 
 function fmtDateTime(iso) {
   if (!iso || iso.startsWith('0001-')) return '—';
-  return new Date(iso).toLocaleString([], { hour12: false });
+  return new Date(iso).toLocaleString('zh-CN', { hour12: false });
 }
 
 function countNonEmptyLines(text) {
   return String(text || '').split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#')).length;
 }
 
+function protoLabel(p) {
+  if (p === 'mixed') return '混合端口';
+  if (p === 'http') return 'HTTP';
+  if (p === 'socks5') return 'SOCKS5';
+  return p || '混合端口';
+}
+
+function buildModeLabel(mode) {
+  if (mode === 'desktop') return '桌面版';
+  if (mode === 'headless') return '无头服务版';
+  return '命令行版';
+}
+
+function renderDesktopChrome() {
+  const desk = status.desktop || { popover_mode: true, hide_dock_icon: true, hide_menu_bar_icon: false, hide_status_bar: false };
+  const shell = document.getElementById('appShell');
+  shell.classList.toggle('hide-status-bar', !!desk.hide_status_bar);
+
+  const winBtn = document.getElementById('windowModeBtn');
+  if (status.build_mode === 'desktop' && status.os === 'darwin') {
+    winBtn.classList.remove('hidden');
+    if (desk.popover_mode && !desk.hide_menu_bar_icon) {
+      winBtn.dataset.mode = 'popover';
+      winBtn.title = '弹出为独立窗口';
+    } else {
+      winBtn.dataset.mode = 'window';
+      winBtn.title = '吸附到顶部菜单栏';
+    }
+  } else {
+    winBtn.classList.add('hidden');
+  }
+
+  document.getElementById('deskPopoverChk').checked = !!desk.popover_mode;
+  document.getElementById('deskHideDockChk').checked = !!desk.hide_dock_icon;
+  document.getElementById('deskHideMenuBarChk').checked = !!desk.hide_menu_bar_icon;
+  document.getElementById('deskHideStatusBarChk').checked = !!desk.hide_status_bar;
+
+  // 隐藏顶部菜单栏图标时，自动禁用“吸附顶部菜单栏”和“隐藏程序坞”，防止找不到入口
+  document.getElementById('deskPopoverChk').disabled = !!desk.hide_menu_bar_icon;
+  document.getElementById('deskHideDockChk').disabled = !!desk.hide_menu_bar_icon;
+}
+
 function renderAll() {
   if (!status) return;
-  lang = status.language === 'en' ? 'en' : 'zh';
-  applyI18n();
+  document.documentElement.lang = 'zh-CN';
+
+  renderDesktopChrome();
 
   const hasCrit = !!(status.critical_down && status.critical_down.length > 0);
   const coreDot = document.getElementById('coreDot');
   coreDot.className = 'dot ' + (status.core.running ? (hasCrit ? 'down' : 'ok') : '');
-  document.getElementById('coreVer').textContent = status.core.version ? `sing-box ${status.core.version}` : t('core.stopped');
+  document.getElementById('coreVer').textContent = status.core.running
+    ? (status.core.version ? `sing-box ${status.core.version}` : t('core.running'))
+    : t('core.stopped');
   document.getElementById('corePowerSwitch').checked = !!status.core.running;
   document.getElementById('routeQuickBtn').textContent = t('routing.' + status.routing.mode);
 
@@ -358,7 +246,7 @@ function renderAll() {
   const critBar = document.getElementById('criticalBar');
   if (hasCrit) {
     critBar.classList.remove('hidden');
-    document.getElementById('criticalText').textContent = t('msg.criticalPrefix') + status.critical_down.join(', ');
+    document.getElementById('criticalText').textContent = t('msg.criticalPrefix') + status.critical_down.join('、');
   } else {
     critBar.classList.add('hidden');
   }
@@ -367,6 +255,8 @@ function renderAll() {
   renderNodes();
   if (!routingDirty) renderRouting();
   if (!sysDirty) renderSystem();
+  renderDNSProviders();
+  if (status.notification_permission) renderNotifyPermission(status.notification_permission);
   renderEvents();
 }
 
@@ -392,20 +282,18 @@ function renderPorts() {
   const boundIds = fep.node_ids || [];
   const unboundNodes = nodes.filter(nr => nr.node.enabled && !boundIds.includes(nr.node.id));
 
-  // Topology header
   document.getElementById('flowHead').innerHTML = `
     <div class="flow-head-title">
       <span>${esc(fep.name)}</span>
-      <span class="mono muted small">${esc(fep.listen)}:${fep.port} · ${esc(fep.protocol)} · ${boundIds.length} ${lang === 'en' ? 'nodes' : '节点'}</span>
+      <span class="mono muted small">${esc(fep.listen)}:${fep.port} · ${esc(protoLabel(fep.protocol))} · 已绑定 ${boundIds.length} 个节点</span>
     </div>`;
 
-  // Left column: endpoints
   document.getElementById('flowEndpoints').innerHTML = eps.map(item => {
     const ep = item.endpoint;
     const isSel = ep.id === focused.endpoint.id;
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
     const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
-    const tags = [ep.protocol, isLan ? t('ports.lan') : t('ports.local'), ep.auth?.enabled ? t('ports.authOn') : ''].filter(Boolean).join(' · ');
+    const tags = [protoLabel(ep.protocol), isLan ? t('ports.lan') : t('ports.local'), ep.auth?.enabled ? t('ports.authOn') : ''].filter(Boolean).join(' · ');
     return `
       <div class="flow-ep-box ${isSel ? 'selected' : ''} ${item.all_down ? 'all-down' : ''}" data-focus-ep="${esc(ep.id)}">
         <div class="flow-ep-top">
@@ -417,7 +305,6 @@ function renderPorts() {
       </div>`;
   }).join('');
 
-  // Center column: HS-PRX hub
   document.getElementById('flowCenter').innerHTML = `
     <div class="flow-hub" id="flowHub">
       <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
@@ -430,20 +317,21 @@ function renderPorts() {
       <span class="flow-hub-pill">${esc(t('ports.inOrder'))}</span>
     </div>`;
 
-  // Right column: ordered failover stack for focused endpoint
   const nodeRowsHtml = boundIds.map((nid, idx) => {
     const nr = nodeById[nid];
     if (!nr) return '';
     const isActive = focused.active_node_id === nid && !focused.all_down;
     const isDown = nr.health.status === 'down';
-    const lat = nr.health.latency_ms > 0 ? `${nr.health.latency_ms} ms` : '';
+    const dual = formatDualLatencyInline(nr.health);
     let stateText = t('ports.standby');
     if (isActive) {
-      stateText = lat ? `${t('ports.serving')} · ${lat}` : t('ports.serving');
+      stateText = dual ? `${t('ports.serving')} · ${dual}` : t('ports.serving');
     } else if (isDown) {
-      stateText = nr.health.last_error ? `${t('ports.down')} · ${nr.health.last_error}` : t('ports.down');
-    } else if (lat) {
-      stateText = `${t('ports.standby')} · ${lat}`;
+      const tcpInfo = nr.health.tcp_ping_ms > 0 ? `TCP ${nr.health.tcp_ping_ms} ms` : (nr.health.tcp_ping_error ? 'TCP 不通' : '');
+      const reason = nr.health.last_error || tcpInfo;
+      stateText = reason ? `${t('ports.down')} · ${reason}` : t('ports.down');
+    } else if (dual) {
+      stateText = `${t('ports.standby')} · ${dual}`;
     }
     const leadDot = isActive ? 'dot ink' : (isDown ? 'dot down' : 'dot ring');
     return `
@@ -457,9 +345,9 @@ function renderPorts() {
         <div class="flow-node-right">
           <span class="flow-node-state mono">${esc(stateText)}</span>
           <span class="node-ops">
-            ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="Move up">↑</button>` : ''}
-            ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="1" title="Move down">↓</button>` : ''}
-            <button class="chip-op" data-unbind-ep="${esc(fep.id)}" data-unbind-node="${esc(nid)}" title="Unbind">×</button>
+            ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移优先级">↑</button>` : ''}
+            ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="1" title="下移优先级">↓</button>` : ''}
+            <button class="chip-op" data-unbind-ep="${esc(fep.id)}" data-unbind-node="${esc(nid)}" title="解绑该节点">×</button>
           </span>
         </div>
       </div>`;
@@ -474,16 +362,14 @@ function renderPorts() {
   document.getElementById('flowNodes').innerHTML =
     (nodeRowsHtml || `<div class="empty">${esc(t('ports.noNodes'))}</div>`) + bindSelect;
 
-  // Footer trace + KPIs
   const activeNr = focused.active_node_id ? nodeById[focused.active_node_id] : null;
   let leadLine = t('ports.noNodes');
   if (focused.all_down) {
     leadLine = `${fep.name} (:${fep.port}) · ${t('ports.allDown')}`;
   } else if (activeNr) {
-    const l = activeNr.health.latency_ms > 0 ? ` (${activeNr.health.latency_ms} ms)` : '';
-    leadLine = lang === 'en'
-      ? `${activeNr.node.name}${l} is serving ${fep.name} (:${fep.port}).`
-      : `${fep.name} (:${fep.port}) 当前由 ${activeNr.node.name}${l} 承载流量`;
+    const dual = formatDualLatencyInline(activeNr.health);
+    const l = dual ? `（${dual}）` : '';
+    leadLine = `${fep.name} (:${fep.port}) 当前由 ${activeNr.node.name}${l} 承载流量`;
   }
   const evs = (status.recent_events || []).slice(0, 3);
   const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
@@ -514,21 +400,20 @@ function renderPorts() {
       </div>
     </div>`;
 
-  // Inset Grouped Endpoints List
   document.getElementById('portsList').innerHTML = eps.map(item => {
     const ep = item.endpoint;
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
     const rawHost = isLan ? '127.0.0.1' : ep.listen;
     const hostForCopy = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
-    const authPrefix = ep.auth?.enabled ? `${encodeURIComponent(ep.auth.username)}:<password>@` : '';
+    const authPrefix = ep.auth?.enabled ? `${encodeURIComponent(ep.auth.username)}:<密码>@` : '';
     const httpUrl = `http://${authPrefix}${hostForCopy}:${ep.port}`;
     const socksUrl = `socks5h://${authPrefix}${hostForCopy}:${ep.port}`;
 
-    const protoIcon = ep.protocol === 'http' ? 'HTTP' : (ep.protocol === 'socks5' ? 'S5' : 'MIX');
+    const protoIcon = ep.protocol === 'http' ? 'HTTP' : (ep.protocol === 'socks5' ? 'S5' : '混合');
     const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
     const activeName = item.active_node_name || (item.all_down ? t('ports.allDown') : t('ports.noNodes'));
     const subParts = [
-      ep.protocol,
+      protoLabel(ep.protocol),
       isLan ? t('ports.lan') : t('ports.local'),
       ep.auth?.enabled ? t('ports.authOn') : '',
       ep.enabled ? activeName : t('ports.disabled')
@@ -552,11 +437,11 @@ function renderPorts() {
           </div>
         </div>
         <div class="row-trailing">
-          ${ep.protocol !== 'socks5' ? `<button class="copy-pill" data-copy="${esc(httpUrl)}">HTTP</button>` : ''}
-          ${ep.protocol !== 'http' ? `<button class="copy-pill" data-copy="${esc(socksUrl)}">SOCKS5</button>` : ''}
+          ${ep.protocol !== 'socks5' ? `<button class="copy-pill" data-copy="${esc(httpUrl)}" title="复制 HTTP 代理地址">HTTP</button>` : ''}
+          ${ep.protocol !== 'http' ? `<button class="copy-pill" data-copy="${esc(socksUrl)}" title="复制 SOCKS5 代理地址（防 DNS 泄露）">SOCKS5</button>` : ''}
           <button class="ghost-text" data-edit-ep="${esc(ep.id)}">${esc(t('action.edit'))}</button>
           <button class="ghost-text danger" data-del-ep="${esc(ep.id)}">${esc(t('action.delete'))}</button>
-          <label class="switch" data-stop-prop="1">
+          <label class="switch" data-stop-prop="1" title="启用 / 停用该代理端口">
             <input type="checkbox" data-toggle-ep="${esc(ep.id)}" ${ep.enabled ? 'checked' : ''} />
             <span class="switch-track"></span>
           </label>
@@ -637,13 +522,21 @@ function renderNodes() {
     const n = nr.node;
     const h = nr.health;
     const isDown = h.status === 'down';
-    const lat = h.latency_ms > 0 ? `${h.latency_ms} ms` : (isDown ? 'DOWN' : '—');
+    const realFailed = isDown || (h.latency_ms === 0 && !!h.last_error);
+    const tcpFailed = h.tcp_ping_ms === 0 && !!h.tcp_ping_error;
+
+    const realText = h.latency_ms > 0 ? `${h.latency_ms} ms` : (realFailed ? '故障' : '—');
+    const tcpText = h.tcp_ping_ms > 0 ? `${h.tcp_ping_ms} ms` : (tcpFailed ? '不通' : '—');
+    const realCls = latencyTierClass(h.latency_ms, realFailed);
+    const tcpCls = latencyTierClass(h.tcp_ping_ms, tcpFailed);
+
+    const errNotes = [h.last_error, (!h.last_error || h.last_error !== h.tcp_ping_error) ? h.tcp_ping_error : ''].filter(Boolean).join(' · ');
     const subMeta = [
       `${n.server}:${n.port}`,
-      n.sni && n.sni !== n.server ? `sni:${n.sni}` : '',
-      n.fingerprint || '',
-      n.insecure ? 'insecure' : '',
-      h.last_error ? h.last_error : ''
+      n.sni && n.sni !== n.server ? `SNI:${n.sni}` : '',
+      n.fingerprint ? `指纹:${n.fingerprint}` : '',
+      n.insecure ? '跳过证书校验' : '',
+      errNotes
     ].filter(Boolean).join(' · ');
 
     const boundPorts = eps
@@ -651,7 +544,7 @@ function renderNodes() {
       .map(e => `<span class="pill-badge mono">:${e.endpoint.port}</span>`)
       .join('');
 
-    const badgeTxt = (n.name || 'ND').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'ND';
+    const badgeTxt = (n.name || '节点').replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '节点';
 
     return `
       <div class="group-row clickable">
@@ -659,17 +552,24 @@ function renderNodes() {
           <span class="row-icon ${isDown ? 'down' : ''}">${esc(badgeTxt)}</span>
           <div class="row-main">
             <div class="row-title">
+              <span class="dot ${dotClass(h.status)}"></span>
               <span>${esc(n.name)}</span>
               ${boundPorts}
             </div>
-            <div class="row-sub mono">${esc(subMeta)}</div>
+            <div class="row-sub mono" title="${esc(subMeta)}">${esc(subMeta)}</div>
           </div>
         </div>
         <div class="row-trailing">
-          <span class="dot ${dotClass(h.status)}"></span>
-          <span class="mono small ${isDown ? 'danger' : ''}" style="min-width:48px;text-align:right;">${esc(lat)}</span>
-          <button class="ghost-text" data-probe-node="${esc(n.id)}">${esc(t('nodes.probe'))}</button>
-          <button class="ghost-text" data-uri-node="${esc(n.id)}">${esc(t('nodes.copyUri'))}</button>
+          <div class="latency-group mono">
+            <span class="lat-pill ${realCls}" title="经 AnyTLS 节点转发访问探测地址的端到端真实代理延迟${h.last_error ? '：' + h.last_error : ''}">
+              <span class="lat-k">真实</span>${esc(realText)}
+            </span>
+            <span class="lat-pill ${tcpCls}" title="本机直连节点服务器端口的 TCP 握手延迟${h.tcp_ping_error ? '：' + h.tcp_ping_error : ''}">
+              <span class="lat-k">TCP</span>${esc(tcpText)}
+            </span>
+          </div>
+          <button class="ghost-text" data-probe-node="${esc(n.id)}" title="测试真实延迟与 TCP Ping">${esc(t('nodes.probe'))}</button>
+          <button class="ghost-text" data-uri-node="${esc(n.id)}" title="复制 anytls:// 节点链接">${esc(t('nodes.copyUri'))}</button>
           <button class="ghost-text" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
           <button class="ghost-text danger" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
           <span class="chev" aria-hidden="true">›</span>
@@ -705,7 +605,7 @@ function renderRouting() {
   updateRuleCounts();
 
   const loaded = status.core.loaded_rule_sets || [];
-  document.getElementById('ruleSetsSummary').textContent = loaded.length ? loaded.join(' · ') : '0 .srs';
+  document.getElementById('ruleSetsSummary').textContent = loaded.length ? `已加载 ${loaded.length} 套规则` : '未加载规则集';
 }
 
 function renderSystem() {
@@ -720,18 +620,18 @@ function renderSystem() {
   const coreTimeText = fmtDateTime(us.core_updated_at || us.core_checked_at);
   const coreIsBundled = (status.core.binary_source || us.core_source) === 'bundled';
   document.getElementById('coreMetaLine').textContent = us.core_error || (
-    coreTimeText !== '—' ? coreTimeText : (
-      coreIsBundled ? (lang === 'en' ? 'Bundled · auto-updates once online' : '内置内核 · 接入节点后自动更新') : '—'
+    coreTimeText !== '—' ? `最近检查：${coreTimeText}` : (
+      coreIsBundled ? '内置内核 · 接入节点后自动更新' : '—'
     )
   );
 
-  document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3 .srs`;
+  document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3 套`;
   document.getElementById('rulesAutoChk').checked = !!uc.rules_auto_update;
   document.getElementById('rulesIntervalNum').value = uc.rules_interval_hours || 24;
   const rulesTimeText = fmtDateTime(us.rules_updated_at || us.rules_checked_at);
   document.getElementById('rulesMetaLine').textContent = us.rules_error || (
-    rulesTimeText !== '—' ? rulesTimeText : (
-      (us.rules_installed || []).length >= 3 ? (lang === 'en' ? 'Bundled · auto-updates once online' : '内置规则 · 接入节点后自动更新') : '—'
+    rulesTimeText !== '—' ? `最近检查：${rulesTimeText}` : (
+      (us.rules_installed || []).length >= 3 ? '内置规则 · 接入节点后自动更新' : '—'
     )
   );
 
@@ -748,30 +648,158 @@ function renderSystem() {
   document.getElementById('uMirror').value = uc.github_mirror || '';
 
   const dns = status.dns || {};
-  document.getElementById('dnsRemote').value = dns.remote_dns || 'https://1.1.1.1/dns-query';
   document.getElementById('dnsDirect').value = dns.direct_dns || 'local';
   document.getElementById('dnsStrategy').value = dns.strategy ?? 'prefer_ipv4';
+  document.getElementById('dnsCacheCapNum').value = dns.cache_capacity || 8192;
+  document.getElementById('dnsAutoFailoverChk').checked = dns.auto_failover !== false;
+  document.getElementById('dnsOptimisticChk').checked = dns.optimistic_cache !== false;
   document.getElementById('dnsHijackChk').checked = !!dns.hijack_dns;
   document.getElementById('dnsResolveIPChk').checked = !!dns.resolve_for_ip_rules;
-  document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.build_mode}`;
+  document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${buildModeLabel(status.build_mode)}`;
+}
+
+const DEFAULT_REMOTE_DNS_PRESETS = [
+  'https://1.1.1.1/dns-query',
+  'https://8.8.8.8/dns-query',
+  'https://9.9.9.9/dns-query',
+  'https://94.140.14.14/dns-query'
+];
+
+function guessDNSProviderName(addr) {
+  const low = String(addr || '').toLowerCase();
+  if (low.includes('1.1.1.1') || low.includes('1.0.0.1') || low.includes('cloudflare')) return 'Cloudflare';
+  if (low.includes('8.8.8.8') || low.includes('8.8.4.4') || low.includes('dns.google')) return 'Google';
+  if (low.includes('9.9.9.9') || low.includes('149.112.112.112') || low.includes('quad9')) return 'Quad9';
+  if (low.includes('94.140.14.14') || low.includes('94.140.15.15') || low.includes('adguard')) return 'AdGuard';
+  if (low.includes('208.67.222.222') || low.includes('opendns')) return 'OpenDNS';
+  if (low.includes('nextdns')) return 'NextDNS';
+  return '自定义 DNS';
+}
+
+function renderDNSProviders() {
+  const wrap = document.getElementById('dnsProvidersList');
+  if (!wrap || !status) return;
+  const dns = status.dns || {};
+  const activeAddr = dns.remote_dns || DEFAULT_REMOTE_DNS_PRESETS[0];
+  let rows = Array.isArray(status.dns_status) && status.dns_status.length ? status.dns_status : null;
+  if (!rows) {
+    const list = (Array.isArray(dns.remote_dns_list) && dns.remote_dns_list.length) ? dns.remote_dns_list : [activeAddr];
+    rows = list.map(addr => ({
+      address: addr,
+      provider: guessDNSProviderName(addr),
+      active: addr === activeAddr,
+      status: 'unknown',
+      latency_ms: 0
+    }));
+  }
+
+  wrap.innerHTML = rows.map(srv => {
+    const isActive = !!srv.active || srv.address === activeAddr;
+    const isDown = srv.status === 'down';
+    const isHealthy = srv.status === 'healthy';
+    const dCls = isDown ? 'down' : (isHealthy ? 'ok' : '');
+    let latCls = '';
+    let latText = '待测速';
+    if (isHealthy && srv.latency_ms > 0) {
+      latText = `${srv.latency_ms} ms`;
+      latCls = latencyTierClass(srv.latency_ms, false);
+    } else if (isDown) {
+      latText = srv.last_error ? `异常 · ${srv.last_error}` : '探测失败';
+      latCls = 'bad';
+    }
+    const canRemove = rows.length > 1;
+    return `
+      <div class="dns-row ${isActive ? 'is-active' : ''}">
+        <div class="dns-row-main">
+          <span class="dot ${dCls}"></span>
+          <span class="dns-vendor">${esc(srv.provider || guessDNSProviderName(srv.address))}</span>
+          <span class="dns-url mono" title="${esc(srv.address)}">${esc(srv.address)}</span>
+          ${isActive ? '<span class="pill-badge ok">当前生效</span>' : ''}
+        </div>
+        <div class="dns-row-right">
+          <span class="lat-pill mono ${latCls}" title="经代理出口真实 DNS 解析耗时">${esc(latText)}</span>
+          ${isActive ? '' : `<button type="button" class="ghost-text" data-dns-select="${esc(srv.address)}">设为主用</button>`}
+          ${canRemove ? `<button type="button" class="ghost-text danger" data-dns-remove="${esc(srv.address)}">移除</button>` : ''}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function renderNotifyPermission(info) {
+  if (!info) return;
+  const badge = document.getElementById('notifyPermBadge');
+  const msg = document.getElementById('notifyPermMsg');
+  const btn = document.getElementById('requestNotifyPermBtn');
+  if (!badge || !msg || !btn) return;
+
+  const st = info.status || 'unsupported';
+  if (st === 'authorized') {
+    badge.textContent = '已授权';
+    badge.className = 'pill-badge ok';
+    btn.textContent = '刷新状态';
+    btn.disabled = false;
+  } else if (st === 'system_native') {
+    badge.textContent = '系统原生就绪';
+    badge.className = 'pill-badge ok';
+    btn.textContent = '刷新状态';
+    btn.disabled = false;
+  } else if (st === 'not_determined') {
+    badge.textContent = '待授权';
+    badge.className = 'pill-badge warn';
+    btn.textContent = '请求通知权限';
+    btn.disabled = false;
+  } else if (st === 'denied') {
+    badge.textContent = '已关闭';
+    badge.className = 'pill-badge down';
+    btn.textContent = '打开系统通知设置';
+    btn.disabled = false;
+  } else {
+    badge.textContent = '无头模式';
+    badge.className = 'pill-badge';
+    btn.textContent = '刷新状态';
+    btn.disabled = false;
+  }
+  btn.dataset.permStatus = st;
+  msg.textContent = info.message || '系统通知状态未知';
+}
+
+async function refreshNotifyPermission() {
+  try {
+    const info = await api('GET', '/api/alerts/permission');
+    renderNotifyPermission(info);
+  } catch {}
 }
 
 async function refreshDaemonStatus() {
   try {
     const info = await api('GET', '/api/daemon/status');
     const badge = document.getElementById('daemonBadge');
+    const detail = document.getElementById('daemonDetailLine');
     const meta = document.getElementById('daemonMetaLine');
     const warnRow = document.getElementById('daemonWarnRow');
     const warn = document.getElementById('daemonWarnLine');
+
+    detail.textContent = info.detail || (info.installed ? '开机自启已配置' : '未开启开机自动启动');
+
     if (info.installed) {
-      badge.textContent = info.reboot_ready ? (lang === 'en' ? 'Reboot ready' : '已就绪') : (lang === 'en' ? 'Installed' : '已安装');
+      if (info.scope === 'both') {
+        badge.textContent = '系统+托盘已就绪';
+      } else if (info.scope === 'system') {
+        badge.textContent = info.reboot_ready ? '系统开机自启已就绪' : '系统服务已安装';
+      } else {
+        badge.textContent = info.reboot_ready ? '登录自启已就绪' : '已安装';
+      }
       badge.className = 'pill-badge ' + (info.reboot_ready ? 'ok' : '');
-      meta.textContent = `${info.mode || 'serve'} · ${info.running ? 'running' : 'stopped'} · ${info.service_file}`;
+      const files = [];
+      if (info.system_installed && info.system_file) files.push(`系统服务：${info.system_file}`);
+      if (info.user_installed && info.user_file) files.push(`登录托盘：${info.user_file}`);
+      meta.textContent = files.join(' · ') || info.service_file || '—';
     } else {
-      badge.textContent = lang === 'en' ? 'Not installed' : '未安装';
+      badge.textContent = '未开启';
       badge.className = 'pill-badge';
-      meta.textContent = info.service_file || '—';
+      meta.textContent = info.service_file ? `配置路径：${info.service_file}` : '—';
     }
+
     if (info.warning) {
       warn.textContent = info.warning;
       warnRow.classList.remove('hidden');
@@ -786,7 +814,7 @@ function renderEvents() {
   const el = document.getElementById('eventsList');
   const evs = status.recent_events || [];
   if (!evs.length) {
-    el.innerHTML = `<div class="empty">—</div>`;
+    el.innerHTML = `<div class="empty">暂无运行事件</div>`;
     return;
   }
   el.innerHTML = evs.slice(0, 30).map(ev => {
@@ -851,12 +879,12 @@ function showEndpointModal(ep) {
   openModal(isEdit ? t('modal.editPort') : t('modal.addPort'), `
     <form id="epForm" class="stack-sm">
       <div class="form-grid">
-        <label><span>${esc(t('form.name'))}</span><input type="text" name="name" value="${esc(data.name)}" required /></label>
+        <label><span>${esc(t('form.name'))}</span><input type="text" name="name" value="${esc(data.name)}" placeholder="例如：局域网共享" required /></label>
         <label><span>${esc(t('form.protocol'))}</span>
           <select name="protocol">
-            <option value="mixed" ${data.protocol === 'mixed' ? 'selected' : ''}>mixed (HTTP+SOCKS5)</option>
-            <option value="http" ${data.protocol === 'http' ? 'selected' : ''}>http</option>
-            <option value="socks5" ${data.protocol === 'socks5' ? 'selected' : ''}>socks5</option>
+            <option value="mixed" ${data.protocol === 'mixed' ? 'selected' : ''}>混合端口（HTTP + SOCKS5）</option>
+            <option value="http" ${data.protocol === 'http' ? 'selected' : ''}>仅 HTTP</option>
+            <option value="socks5" ${data.protocol === 'socks5' ? 'selected' : ''}>仅 SOCKS5</option>
           </select>
         </label>
         <label><span>${esc(t('form.listen'))}</span>
@@ -941,7 +969,7 @@ function showNodeModal(node) {
   openModal(isEdit ? t('modal.editNode') : t('modal.addNode'), `
     <form id="nodeForm" class="stack-sm">
       <div class="form-grid">
-        <label><span>${esc(t('form.name'))}</span><input type="text" name="name" value="${esc(data.name)}" /></label>
+        <label><span>${esc(t('form.name'))}</span><input type="text" name="name" value="${esc(data.name)}" placeholder="例如：香港-01" /></label>
         <label><span>${esc(t('form.server'))}</span><input type="text" name="server" class="mono" value="${esc(data.server)}" required /></label>
         <label><span>${esc(t('form.port'))}</span><input type="number" name="port" min="1" max="65535" class="mono" value="${data.port}" required /></label>
         <label><span>${esc(isEdit ? t('form.passwordKeep') : t('form.password'))}</span><input type="password" name="password" ${isEdit ? '' : 'required'} /></label>
@@ -1006,7 +1034,7 @@ function showImportModal() {
     <form id="importForm" class="stack-sm">
       <label class="field">
         <span>${esc(t('form.importInput'))}</span>
-        <textarea name="input" class="code-area" style="min-height:150px;" required placeholder="anytls://password@host:443/?sni=host#HK-01"></textarea>
+        <textarea name="input" class="code-area" style="min-height:150px;" required placeholder="anytls://密码@服务器:443/?sni=域名#香港-01"></textarea>
       </label>
       ${eps.length ? `
         <label class="field"><span>${esc(t('form.bindTarget'))}</span>
@@ -1030,7 +1058,7 @@ function showImportModal() {
         bind_endpoint_id: fd.get('bind_endpoint_id') || ''
       });
       closeModal();
-      toast(`+${res.count}`);
+      toast(`已成功导入 ${res.count} 个节点`);
       await refresh();
     } catch (err) {
       toast(err.message);
@@ -1038,7 +1066,7 @@ function showImportModal() {
   });
 }
 
-// Navigation & Topbar events
+// 导航与顶栏交互
 document.getElementById('navTabs').addEventListener('click', e => {
   const btn = e.target.closest('.tab');
   if (!btn) return;
@@ -1046,14 +1074,56 @@ document.getElementById('navTabs').addEventListener('click', e => {
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + activeTab));
   if (activeTab === 'ports') requestAnimationFrame(drawFlowLines);
+  if (activeTab === 'system') {
+    refreshDaemonStatus();
+    refreshNotifyPermission();
+  }
 });
 
 document.getElementById('themeBtn').addEventListener('click', toggleTheme);
 
-document.getElementById('langBtn').addEventListener('click', async () => {
-  const next = lang === 'zh' ? 'en' : 'zh';
-  await api('PUT', '/api/language', { language: next });
-  await refresh();
+async function saveDesktopConfig(partial) {
+  const cur = (status && status.desktop) || { popover_mode: true, hide_dock_icon: true, hide_menu_bar_icon: false, hide_status_bar: false };
+  const next = { ...cur, ...partial };
+  if (next.hide_menu_bar_icon) {
+    next.hide_dock_icon = false;
+    next.popover_mode = false;
+  }
+  try {
+    await api('PUT', '/api/desktop', next);
+    await refresh();
+    toast('窗口与状态栏设置已生效');
+  } catch (err) {
+    toast(err.message);
+    await refresh();
+  }
+}
+
+document.getElementById('windowModeBtn').addEventListener('click', async () => {
+  if (!status) return;
+  const cur = status.desktop || { popover_mode: true, hide_dock_icon: true, hide_menu_bar_icon: false, hide_status_bar: false };
+  const wantPopover = !(cur.popover_mode && !cur.hide_menu_bar_icon);
+  await saveDesktopConfig({
+    popover_mode: wantPopover,
+    hide_menu_bar_icon: false
+  });
+});
+
+document.getElementById('deskPopoverChk').addEventListener('change', e => {
+  saveDesktopConfig({ popover_mode: e.target.checked, hide_menu_bar_icon: false });
+});
+document.getElementById('deskHideDockChk').addEventListener('change', e => {
+  saveDesktopConfig({ hide_dock_icon: e.target.checked });
+});
+document.getElementById('deskHideMenuBarChk').addEventListener('change', e => {
+  const hideBar = e.target.checked;
+  saveDesktopConfig(hideBar
+    ? { hide_menu_bar_icon: true, hide_dock_icon: false, popover_mode: false }
+    : { hide_menu_bar_icon: false }
+  );
+});
+document.getElementById('deskHideStatusBarChk').addEventListener('change', e => {
+  saveDesktopConfig({ hide_status_bar: e.target.checked });
 });
 
 document.getElementById('routeQuickBtn').addEventListener('click', async () => {
@@ -1062,6 +1132,7 @@ document.getElementById('routeQuickBtn').addEventListener('click', async () => {
   const next = order[(order.indexOf(status.routing.mode) + 1) % order.length];
   await api('PUT', '/api/routing', { ...status.routing, mode: next });
   routingDirty = false;
+  toast(`已切换至「${t('routing.' + next)}」模式`);
   await refresh();
 });
 
@@ -1070,6 +1141,7 @@ document.getElementById('corePowerSwitch').addEventListener('change', async e =>
   const wantRun = e.target.checked;
   try {
     await api('POST', wantRun ? '/api/core/start' : '/api/core/stop');
+    toast(wantRun ? '代理内核已启动' : '代理内核已停止');
     await refresh();
   } catch (err) {
     e.target.checked = !!status.core.running;
@@ -1081,6 +1153,11 @@ document.getElementById('modalCloseBtn').addEventListener('click', closeModal);
 document.getElementById('modalBackdrop').addEventListener('click', e => {
   if (e.target.id === 'modalBackdrop') closeModal();
 });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !document.getElementById('modalBackdrop').classList.contains('hidden')) {
+    closeModal();
+  }
+});
 
 document.getElementById('addPortBtn').addEventListener('click', () => showEndpointModal(null));
 document.getElementById('addNodeBtn').addEventListener('click', () => showNodeModal(null));
@@ -1089,10 +1166,13 @@ document.getElementById('importNodeBtn').addEventListener('click', () => showImp
 document.getElementById('importNodeFootBtn').addEventListener('click', () => showImportModal());
 
 async function probeAllAction() {
+  toast('正在检测全部节点（真实延迟 + TCP Ping）…');
   try {
     await api('POST', '/api/nodes/probe', {});
-    toast(t('msg.probed'));
     await refresh();
+    const list = (status && status.nodes) || [];
+    const okCount = list.filter(x => x.health.status === 'healthy').length;
+    toast(`全部测速完成：${okCount}/${list.length} 个节点在线`);
   } catch (err) {
     toast(err.message);
   }
@@ -1102,7 +1182,7 @@ document.getElementById('portsProbeBtn').addEventListener('click', probeAllActio
 document.getElementById('nodesProbeBtn').addEventListener('click', probeAllAction);
 document.getElementById('criticalProbeBtn').addEventListener('click', probeAllAction);
 
-// Topology interactions
+// 实时拓扑交互
 document.getElementById('flowCard').addEventListener('click', async e => {
   const focusEp = e.target.closest('[data-focus-ep]');
   if (focusEp) {
@@ -1158,7 +1238,7 @@ document.getElementById('flowCard').addEventListener('change', async e => {
   await refresh();
 });
 
-// Endpoints list interactions
+// 代理端口列表交互
 document.getElementById('portsList').addEventListener('click', async e => {
   if (e.target.closest('[data-stop-prop]')) return;
 
@@ -1175,6 +1255,7 @@ document.getElementById('portsList').addEventListener('click', async e => {
   const delBtn = e.target.closest('[data-del-ep]');
   if (delBtn) {
     await api('DELETE', `/api/endpoints/${encodeURIComponent(delBtn.dataset.delEp)}`);
+    toast('已删除代理端口');
     await refresh();
     return;
   }
@@ -1203,13 +1284,28 @@ document.getElementById('portsList').addEventListener('change', async e => {
   }
 });
 
-// Nodes list interactions
+// 节点列表交互（单节点真实延迟 + TCP Ping 测速）
 document.getElementById('nodesList').addEventListener('click', async e => {
   const probeBtn = e.target.closest('[data-probe-node]');
   if (probeBtn) {
-    await api('POST', '/api/nodes/probe', { node_id: probeBtn.dataset.probeNode });
-    toast(t('msg.probed'));
-    await refresh();
+    const nodeId = probeBtn.dataset.probeNode;
+    const nr = (status.nodes || []).find(x => x.node.id === nodeId);
+    const nodeName = nr ? nr.node.name : nodeId;
+    probeBtn.disabled = true;
+    probeBtn.textContent = t('action.probing');
+    try {
+      const res = await api('POST', '/api/nodes/probe', { node_id: nodeId });
+      const st = res.status || {};
+      const realPart = st.latency_ms > 0 ? `真实 ${st.latency_ms} ms` : `真实失败（${st.last_error || res.error || '不可达'}）`;
+      const tcpPart = st.tcp_ping_ms > 0 ? `TCP ${st.tcp_ping_ms} ms` : (st.tcp_ping_error ? `TCP 失败（${st.tcp_ping_error}）` : 'TCP —');
+      toast(`${nodeName}：${realPart} · ${tcpPart}`);
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      probeBtn.disabled = false;
+      probeBtn.textContent = t('nodes.probe');
+    }
     return;
   }
   const uriBtn = e.target.closest('[data-uri-node]');
@@ -1221,6 +1317,7 @@ document.getElementById('nodesList').addEventListener('click', async e => {
   const delBtn = e.target.closest('[data-del-node]');
   if (delBtn) {
     await api('DELETE', `/api/nodes/${encodeURIComponent(delBtn.dataset.delNode)}`);
+    toast('已删除节点');
     await refresh();
     return;
   }
@@ -1231,7 +1328,7 @@ document.getElementById('nodesList').addEventListener('click', async e => {
   }
 });
 
-// Routing handlers
+// 分流设置交互
 document.getElementById('routeModeSeg').addEventListener('click', async e => {
   const btn = e.target.closest('.seg-btn');
   if (!btn) return;
@@ -1278,7 +1375,7 @@ async function saveRouting() {
   }
 }
 
-// Settings / Update handlers (independent core & rules auto-update)
+// 内核与规则独立自动更新设置
 async function saveUpdatesConfig() {
   const next = {
     ...status.update_config,
@@ -1297,48 +1394,221 @@ async function saveUpdatesConfig() {
   document.getElementById(id).addEventListener('change', () => saveUpdatesConfig().catch(err => toast(err.message)));
 });
 
-['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsRemote', 'dnsDirect', 'dnsStrategy', 'dnsHijackChk', 'dnsResolveIPChk'].forEach(id => {
+['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'].forEach(id => {
   const el = document.getElementById(id);
   if (el) el.addEventListener('input', () => { sysDirty = true; });
 });
 
+function buildDNSPayload(overrides = {}) {
+  const cur = (status && status.dns) || {};
+  const baseList = Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length
+    ? [...cur.remote_dns_list]
+    : [cur.remote_dns || DEFAULT_REMOTE_DNS_PRESETS[0]];
+  return {
+    remote_dns: overrides.remote_dns ?? cur.remote_dns ?? baseList[0],
+    remote_dns_list: overrides.remote_dns_list ?? baseList,
+    direct_dns: document.getElementById('dnsDirect').value.trim(),
+    strategy: document.getElementById('dnsStrategy').value,
+    cache_capacity: Number(document.getElementById('dnsCacheCapNum').value) || 8192,
+    optimistic_cache: document.getElementById('dnsOptimisticChk').checked,
+    auto_failover: document.getElementById('dnsAutoFailoverChk').checked,
+    hijack_dns: document.getElementById('dnsHijackChk').checked,
+    resolve_for_ip_rules: document.getElementById('dnsResolveIPChk').checked
+  };
+}
+
+async function saveDNSConfig(overrides = {}, successMsg = t('msg.saved')) {
+  await api('PUT', '/api/dns', buildDNSPayload(overrides));
+  sysDirty = false;
+  toast(successMsg);
+  await refresh();
+}
+
 document.getElementById('saveDnsBtn').addEventListener('click', async () => {
   try {
-    await api('PUT', '/api/dns', {
-      remote_dns: document.getElementById('dnsRemote').value.trim(),
-      direct_dns: document.getElementById('dnsDirect').value.trim(),
-      strategy: document.getElementById('dnsStrategy').value,
-      hijack_dns: document.getElementById('dnsHijackChk').checked,
-      resolve_for_ip_rules: document.getElementById('dnsResolveIPChk').checked
-    });
-    sysDirty = false;
-    toast(t('msg.saved'));
-    await refresh();
+    await saveDNSConfig();
   } catch (err) {
     toast(err.message);
   }
 });
 
-document.getElementById('daemonInstallServeBtn').addEventListener('click', async () => {
-  try {
-    await api('POST', '/api/daemon/install', { mode: 'serve' });
-    toast(t('msg.saved'));
-    await refreshDaemonStatus();
-  } catch (err) { toast(err.message); }
+document.getElementById('dnsProvidersList').addEventListener('click', async e => {
+  const selBtn = e.target.closest('[data-dns-select]');
+  if (selBtn) {
+    const addr = selBtn.dataset.dnsSelect;
+    try {
+      await saveDNSConfig({ remote_dns: addr }, `已切换主远端 DNS 至 ${guessDNSProviderName(addr)}`);
+    } catch (err) {
+      toast(err.message);
+    }
+    return;
+  }
+  const rmBtn = e.target.closest('[data-dns-remove]');
+  if (rmBtn) {
+    const addr = rmBtn.dataset.dnsRemove;
+    const cur = (status && status.dns) || {};
+    const list = (cur.remote_dns_list || [cur.remote_dns]).filter(x => x && x !== addr);
+    if (!list.length) {
+      toast('至少保留一个远端加密 DNS 候选地址');
+      return;
+    }
+    const nextActive = cur.remote_dns === addr ? list[0] : cur.remote_dns;
+    try {
+      await saveDNSConfig({ remote_dns: nextActive, remote_dns_list: list }, `已移除候选 DNS：${guessDNSProviderName(addr)}`);
+    } catch (err) {
+      toast(err.message);
+    }
+  }
 });
-document.getElementById('daemonInstallAppBtn').addEventListener('click', async () => {
+
+async function addDNSCandidate() {
+  const input = document.getElementById('dnsAddInput');
+  const raw = input.value.trim();
+  if (!raw) return;
+  const cur = (status && status.dns) || {};
+  const list = Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length ? [...cur.remote_dns_list] : [cur.remote_dns || DEFAULT_REMOTE_DNS_PRESETS[0]];
+  if (!list.includes(raw)) {
+    list.push(raw);
+  }
   try {
-    await api('POST', '/api/daemon/install', { mode: 'app' });
-    toast(t('msg.saved'));
-    await refreshDaemonStatus();
-  } catch (err) { toast(err.message); }
+    await saveDNSConfig({ remote_dns_list: list }, `已添加候选加密 DNS：${guessDNSProviderName(raw)}`);
+    input.value = '';
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+document.getElementById('dnsAddBtn').addEventListener('click', addDNSCandidate);
+document.getElementById('dnsAddInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    addDNSCandidate();
+  }
 });
-document.getElementById('daemonUninstallBtn').addEventListener('click', async () => {
+
+document.getElementById('dnsPresetBtn').addEventListener('click', async () => {
+  try {
+    await saveDNSConfig({
+      remote_dns: DEFAULT_REMOTE_DNS_PRESETS[0],
+      remote_dns_list: [...DEFAULT_REMOTE_DNS_PRESETS]
+    }, '已恢复 4 家多厂商加密 DNS 默认预设');
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('probeDnsBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '测速中…';
+  try {
+    const res = await api('POST', '/api/dns/probe', {});
+    const healthy = (res.servers || []).filter(s => s.status === 'healthy' && s.latency_ms > 0).sort((a, b) => a.latency_ms - b.latency_ms);
+    if (healthy.length) {
+      toast(`远端 DNS 测速完成：最快 ${healthy[0].provider}（${healthy[0].latency_ms} ms），${healthy.length}/${(res.servers || []).length} 家可用`);
+    } else {
+      toast('所有候选远端 DNS 探测均失败，请检查代理节点状态');
+    }
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+document.getElementById('fastestDnsBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '优选中…';
+  try {
+    const res = await api('POST', '/api/dns/select-fastest', {});
+    const vendor = guessDNSProviderName(res.active);
+    toast(res.changed
+      ? `已自动切换至最快加密 DNS：${vendor}（${res.latency_ms} ms）`
+      : `当前已是解析最快的加密 DNS：${vendor}（${res.latency_ms} ms）`);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+document.getElementById('requestNotifyPermBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  const st = btn.dataset.permStatus || '';
+  btn.disabled = true;
+  try {
+    let info;
+    if (st === 'not_determined' || st === 'denied') {
+      info = await api('POST', '/api/alerts/request-permission', {});
+    } else {
+      info = await api('GET', '/api/alerts/permission');
+    }
+    renderNotifyPermission(info);
+    if (info.message) toast(info.message);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// 开机自启（系统级自动弹窗授权，无需终端手敲命令）
+document.getElementById('daemonInstallServeBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '等待系统授权…';
+  try {
+    await api('POST', '/api/daemon/install', { mode: 'serve', system: true });
+    toast('已开启系统级开机后台自启（重启无需登录即运行）');
+    await refreshDaemonStatus();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+document.getElementById('daemonInstallAppBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '配置中…';
+  try {
+    await api('POST', '/api/daemon/install', { mode: 'app', system: false });
+    toast('已开启登录后托盘自动启动');
+    await refreshDaemonStatus();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+document.getElementById('daemonUninstallBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '卸载中…';
   try {
     await api('POST', '/api/daemon/uninstall', {});
-    toast(t('msg.saved'));
+    toast('已卸载开机自启服务');
     await refreshDaemonStatus();
-  } catch (err) { toast(err.message); }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
 });
 
 document.getElementById('updateCoreBtn').addEventListener('click', async e => {
@@ -1347,7 +1617,7 @@ document.getElementById('updateCoreBtn').addEventListener('click', async e => {
   btn.textContent = t('sys.updating');
   try {
     const res = await api('POST', '/api/updates/core');
-    toast(res.updated ? `sing-box ${res.version}` : `${res.version} (latest)`);
+    toast(res.updated ? `内核已更新至 sing-box ${res.version}` : `内核已是最新版本（${res.version}）`);
     await refresh();
   } catch (err) {
     toast(err.message);
@@ -1363,7 +1633,7 @@ document.getElementById('updateRulesBtn').addEventListener('click', async e => {
   btn.textContent = t('sys.updating');
   try {
     const res = await api('POST', '/api/updates/rules');
-    toast(res.updated ? `Rules updated (${res.changed.length})` : 'Rules up to date');
+    toast(res.updated ? `路由规则集已更新（${(res.changed || []).length} 项变更）` : '路由规则集已是最新版本');
     await refresh();
   } catch (err) {
     toast(err.message);
@@ -1376,6 +1646,7 @@ document.getElementById('updateRulesBtn').addEventListener('click', async e => {
 document.getElementById('restartCoreBtn').addEventListener('click', async () => {
   try {
     await api('POST', '/api/core/restart');
+    toast('代理内核已重启');
     await refresh();
   } catch (err) {
     toast(err.message);
@@ -1415,11 +1686,11 @@ document.getElementById('saveAlertsBtn').addEventListener('click', async () => {
 
 document.getElementById('testNotifyBtn').addEventListener('click', async () => {
   await api('POST', '/api/alerts/test', { critical: false });
-  toast(t('sys.testNotify'));
+  toast('已发送测试系统通知');
 });
 document.getElementById('testCriticalBtn').addEventListener('click', async () => {
   await api('POST', '/api/alerts/test', { critical: true });
-  toast(t('sys.testCritical'));
+  toast('已触发全节点故障强提醒测试弹窗');
 });
 
 function connectSSE() {
@@ -1445,6 +1716,7 @@ function connectSSE() {
 
 refresh().then(() => {
   refreshDaemonStatus();
+  refreshNotifyPermission();
   connectSSE();
 }).catch(err => {
   toast(err.message);

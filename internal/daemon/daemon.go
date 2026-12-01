@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,22 +22,35 @@ const (
 	linuxUnit  = "hs-prx.service"
 )
 
+// ErrAuthCanceled is returned when the user cancels the native OS privilege authorization dialog.
+var ErrAuthCanceled = errors.New("已取消管理员授权，未修改开机自启设置")
+
+var reSafeUsername = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
 type InstallOptions struct {
 	Mode   string // "serve" (default) | "app" (desktop tray minimized on login)
-	System bool   // Linux only: install system-wide /etc/systemd/system/hs-prx.service (requires root)
+	System bool   // Install system-wide LaunchDaemon (/Library/LaunchDaemons) or systemd (/etc/systemd/system)
+	User   string // Target non-root user for system-wide daemon so config/data paths & permissions stay aligned
 }
 
 type Info struct {
-	Platform      string `json:"platform"`
-	Mode          string `json:"mode,omitempty"`
-	ServiceFile   string `json:"service_file"`
-	Installed     bool   `json:"installed"`
-	Running       bool   `json:"running"`
-	PID           int    `json:"pid,omitempty"`
-	LingerEnabled *bool  `json:"linger_enabled,omitempty"`
-	RebootReady   bool   `json:"reboot_ready"`
-	Warning       string `json:"warning,omitempty"`
-	Detail        string `json:"detail,omitempty"`
+	Platform        string `json:"platform"`
+	Scope           string `json:"scope,omitempty"` // "" | "user" | "system" | "both"
+	Mode            string `json:"mode,omitempty"`
+	ServiceFile     string `json:"service_file"`
+	Installed       bool   `json:"installed"`
+	Running         bool   `json:"running"`
+	PID             int    `json:"pid,omitempty"`
+	SystemInstalled bool   `json:"system_installed"`
+	SystemRunning   bool   `json:"system_running"`
+	SystemFile      string `json:"system_file,omitempty"`
+	UserInstalled   bool   `json:"user_installed"`
+	UserRunning     bool   `json:"user_running"`
+	UserFile        string `json:"user_file,omitempty"`
+	LingerEnabled   *bool  `json:"linger_enabled,omitempty"`
+	RebootReady     bool   `json:"reboot_ready"`
+	Warning         string `json:"warning,omitempty"`
+	Detail          string `json:"detail,omitempty"`
 }
 
 func ServiceFilePath(system bool) (string, error) {
@@ -64,27 +78,193 @@ func ServiceFilePath(system bool) (string, error) {
 		}
 		return filepath.Join(cfgHome, "systemd", "user", linuxUnit), nil
 	default:
-		return "", fmt.Errorf("daemon management unsupported on %s", runtime.GOOS)
+		return "", fmt.Errorf("当前操作系统 %s 不支持开机自启管理", runtime.GOOS)
 	}
 }
 
-func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, error) {
-	if err := paths.Ensure(); err != nil {
-		return Info{}, err
-	}
+// InstallPrivileged installs user-level or system-level auto-start.
+// When opts.System is true and the process is not running as root, it automatically displays
+// the native OS administrator authorization dialog (macOS Touch ID / password sheet or Linux pkexec)
+// and completes installation upon approval.
+func InstallPrivileged(binPath string, paths config.Paths, opts InstallOptions) (Info, error) {
 	if opts.Mode == "" {
 		opts.Mode = "serve"
 	}
 	if opts.Mode != "serve" && opts.Mode != "app" {
-		return Info{}, fmt.Errorf("invalid daemon mode %q (use serve|app)", opts.Mode)
+		return Info{}, fmt.Errorf("无效的自启模式 %q（仅支持 serve 或 app）", opts.Mode)
+	}
+	if opts.System && opts.Mode == "app" {
+		return Info{}, errors.New("系统级开机自启仅支持后台服务模式，登录后托盘自启无需管理员权限")
 	}
 
-	absBin, err := filepath.Abs(binPath)
+	// Ensure user-owned directories exist BEFORE any privilege elevation so root never creates root-owned config dirs.
+	if err := paths.Ensure(); err != nil {
+		return Info{}, err
+	}
+
+	absBin, err := resolveExecutablePath(binPath)
 	if err != nil {
 		return Info{}, err
 	}
+
+	if !opts.System || os.Geteuid() == 0 {
+		if _, err := Install(absBin, paths, opts); err != nil {
+			return Info{}, err
+		}
+		return CombinedStatus()
+	}
+
+	targetUser := strings.TrimSpace(opts.User)
+	if targetUser == "" {
+		if u, err := user.Current(); err == nil {
+			targetUser = u.Username
+		}
+	}
+	if targetUser != "" && !reSafeUsername.MatchString(targetUser) {
+		return Info{}, fmt.Errorf("无效的系统用户名 %q", targetUser)
+	}
+
+	// If a legacy user-level "serve" agent exists, cleanly remove it first so user & system background services never conflict.
+	if usrInfo, err := Status(false); err == nil && usrInfo.Installed && usrInfo.Mode == "serve" {
+		_, _ = Uninstall(false)
+	}
+
+	args := []string{
+		"daemon", "install",
+		"--system",
+		"--mode", opts.Mode,
+		"--config-dir", paths.ConfigDir,
+		"--data-dir", paths.DataDir,
+	}
+	if targetUser != "" {
+		args = append(args, "--user", targetUser)
+	}
+
+	prompt := "HS-PRX 需要管理员权限，以配置系统级开机自动启动服务（系统重启后无需登录即可自动运行代理）。"
+	if err := runElevatedHelper(absBin, args, prompt); err != nil {
+		return Info{}, err
+	}
+	return CombinedStatus()
+}
+
+// UninstallPrivileged removes both user-level and system-level auto-start services.
+// If a system-level service is installed and we are not root, it automatically prompts the native
+// OS administrator authorization dialog to complete removal.
+func UninstallPrivileged(binPath string) (Info, error) {
+	// Always uninstall user-level service first (no admin privilege required).
+	_, _ = Uninstall(false)
+
+	sysInfo, err := Status(true)
+	if err == nil && sysInfo.Installed {
+		if os.Geteuid() == 0 {
+			if _, err := Uninstall(true); err != nil {
+				return Info{}, err
+			}
+		} else {
+			absBin, err := resolveExecutablePath(binPath)
+			if err != nil {
+				return Info{}, err
+			}
+			prompt := "HS-PRX 需要管理员权限，以卸载系统级开机自动启动服务。"
+			if err := runElevatedHelper(absBin, []string{"daemon", "uninstall", "--system"}, prompt); err != nil {
+				return Info{}, err
+			}
+		}
+	}
+	return CombinedStatus()
+}
+
+func runElevatedHelper(absBin string, args []string, prompt string) error {
+	switch runtime.GOOS {
+	case "darwin":
+		parts := make([]string, 0, 1+len(args))
+		parts = append(parts, shellQuote(absBin))
+		for _, a := range args {
+			parts = append(parts, shellQuote(a))
+		}
+		shellCmd := strings.Join(parts, " ")
+		script := `on run argv
+do shell script (item 1 of argv) with administrator privileges with prompt (item 2 of argv)
+end run`
+		out, err := exec.Command("osascript", "-e", script, shellCmd, prompt).CombinedOutput()
+		if err != nil {
+			txt := strings.TrimSpace(string(out))
+			low := strings.ToLower(txt)
+			if strings.Contains(low, "user canceled") || strings.Contains(txt, "(-128)") || strings.Contains(txt, "用户已取消") {
+				return ErrAuthCanceled
+			}
+			if txt != "" {
+				return fmt.Errorf("管理员授权执行失败：%s", txt)
+			}
+			return fmt.Errorf("管理员授权执行失败：%w", err)
+		}
+		return nil
+
+	case "linux":
+		if _, err := exec.LookPath("pkexec"); err != nil {
+			return errors.New("未检测到系统图形授权工具（pkexec），请在终端使用 root 权限完成系统级自启配置")
+		}
+		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+			return errors.New("当前无图形桌面会话，无法弹出授权窗口，请使用管理员权限执行配置")
+		}
+		cmdArgs := append([]string{absBin}, args...)
+		out, err := exec.Command("pkexec", cmdArgs...).CombinedOutput()
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && (exitErr.ExitCode() == 126 || exitErr.ExitCode() == 127) {
+				return ErrAuthCanceled
+			}
+			txt := strings.TrimSpace(string(out))
+			if txt != "" {
+				return fmt.Errorf("管理员授权执行失败：%s", txt)
+			}
+			return fmt.Errorf("管理员授权执行失败：%w", err)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("当前操作系统 %s 不支持图形授权提权", runtime.GOOS)
+	}
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func resolveExecutablePath(binPath string) (string, error) {
+	absBin, err := filepath.Abs(binPath)
+	if err != nil {
+		return "", err
+	}
 	if resolved, err := filepath.EvalSymlinks(absBin); err == nil && resolved != "" {
 		absBin = resolved
+	}
+	info, err := os.Stat(absBin)
+	if err != nil || info.IsDir() {
+		return "", fmt.Errorf("无法定位可执行程序：%s", absBin)
+	}
+	return absBin, nil
+}
+
+func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, error) {
+	if opts.Mode == "" {
+		opts.Mode = "serve"
+	}
+	if opts.Mode != "serve" && opts.Mode != "app" {
+		return Info{}, fmt.Errorf("无效的自启模式 %q（仅支持 serve 或 app）", opts.Mode)
+	}
+	if opts.User != "" && !reSafeUsername.MatchString(opts.User) {
+		return Info{}, fmt.Errorf("无效的系统用户名 %q", opts.User)
+	}
+	if !opts.System || os.Geteuid() != 0 {
+		if err := paths.Ensure(); err != nil {
+			return Info{}, err
+		}
+	}
+
+	absBin, err := resolveExecutablePath(binPath)
+	if err != nil {
+		return Info{}, err
 	}
 
 	svcPath, err := ServiceFilePath(opts.System)
@@ -92,14 +272,20 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 		return Info{}, err
 	}
 	if err := os.MkdirAll(filepath.Dir(svcPath), 0o755); err != nil {
-		return Info{}, err
+		return Info{}, fmt.Errorf("创建自启配置目录失败：%w", err)
 	}
+
+	targetUser, targetHome := resolveTargetUserHome(opts)
 
 	switch runtime.GOOS {
 	case "darwin":
-		plist := buildMacOSPlist(absBin, paths, opts.Mode)
+		plist := buildMacOSPlist(absBin, paths, opts.Mode, opts.System, targetUser, targetHome)
 		if err := os.WriteFile(svcPath, []byte(plist), 0o644); err != nil {
-			return Info{}, err
+			return Info{}, fmt.Errorf("写入自启配置文件失败：%w", err)
+		}
+		if opts.System {
+			_ = os.Chmod(svcPath, 0o644)
+			_ = os.Chown(svcPath, 0, 0)
 		}
 		domain := fmt.Sprintf("gui/%d", os.Getuid())
 		if opts.System {
@@ -109,7 +295,7 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 		if out, err := exec.Command("launchctl", "bootstrap", domain, svcPath).CombinedOutput(); err != nil {
 			_ = exec.Command("launchctl", "unload", svcPath).Run()
 			if out2, err2 := exec.Command("launchctl", "load", "-w", svcPath).CombinedOutput(); err2 != nil {
-				return Info{}, fmt.Errorf("launchctl bootstrap failed (%s); legacy load failed: %w (%s)",
+				return Info{}, fmt.Errorf("加载系统自启服务失败（%s；兼容模式：%v %s）",
 					strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
 			}
 		} else {
@@ -123,16 +309,16 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 				return Info{}, err
 			}
 		}
-		unit := buildLinuxSystemdUnit(absBin, paths, opts.System)
+		unit := buildLinuxSystemdUnit(absBin, paths, opts.System, targetUser)
 		if err := os.WriteFile(svcPath, []byte(unit), 0o644); err != nil {
-			return Info{}, err
+			return Info{}, fmt.Errorf("写入 systemd 服务文件失败：%w", err)
 		}
 		if opts.System {
 			if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
-				return Info{}, fmt.Errorf("systemctl daemon-reload: %w (%s)", err, strings.TrimSpace(string(out)))
+				return Info{}, fmt.Errorf("重载 systemd 失败：%w（%s）", err, strings.TrimSpace(string(out)))
 			}
 			if out, err := exec.Command("systemctl", "enable", "--now", linuxUnit).CombinedOutput(); err != nil {
-				return Info{}, fmt.Errorf("systemctl enable --now: %w (%s)", err, strings.TrimSpace(string(out)))
+				return Info{}, fmt.Errorf("启用系统自启服务失败：%w（%s）", err, strings.TrimSpace(string(out)))
 			}
 			_ = exec.Command("systemctl", "restart", linuxUnit).Run()
 			return Status(true)
@@ -143,17 +329,36 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 			_ = exec.Command("loginctl", "enable-linger", u.Username).Run()
 		}
 		if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
-			return Info{}, fmt.Errorf("systemctl --user daemon-reload: %w (%s)", err, strings.TrimSpace(string(out)))
+			return Info{}, fmt.Errorf("重载用户 systemd 失败：%w（%s）", err, strings.TrimSpace(string(out)))
 		}
 		if out, err := exec.Command("systemctl", "--user", "enable", "--now", linuxUnit).CombinedOutput(); err != nil {
-			return Info{}, fmt.Errorf("systemctl --user enable --now: %w (%s)", err, strings.TrimSpace(string(out)))
+			return Info{}, fmt.Errorf("启用用户自启服务失败：%w（%s）", err, strings.TrimSpace(string(out)))
 		}
 		_ = exec.Command("systemctl", "--user", "restart", linuxUnit).Run()
 		return Status(false)
 
 	default:
-		return Info{}, fmt.Errorf("unsupported OS %s", runtime.GOOS)
+		return Info{}, fmt.Errorf("当前操作系统 %s 不支持开机自启管理", runtime.GOOS)
 	}
+}
+
+func resolveTargetUserHome(opts InstallOptions) (string, string) {
+	targetUser := strings.TrimSpace(opts.User)
+	if targetUser != "" {
+		if u, err := user.Lookup(targetUser); err == nil && u.HomeDir != "" {
+			return u.Username, u.HomeDir
+		}
+	}
+	if u, err := user.Current(); err == nil {
+		if targetUser == "" && u.Username != "root" {
+			targetUser = u.Username
+		}
+		if u.HomeDir != "" {
+			return targetUser, u.HomeDir
+		}
+	}
+	home, _ := os.UserHomeDir()
+	return targetUser, home
 }
 
 func Uninstall(system bool) (Info, error) {
@@ -170,25 +375,106 @@ func Uninstall(system bool) (Info, error) {
 		_ = exec.Command("launchctl", "bootout", domain+"/"+macosLabel).Run()
 		_ = exec.Command("launchctl", "unload", "-w", svcPath).Run()
 		if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
-			return Info{}, err
+			return Info{}, fmt.Errorf("删除自启配置文件失败：%w", err)
 		}
 	case "linux":
 		if system {
 			_ = exec.Command("systemctl", "disable", "--now", linuxUnit).Run()
 			if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
-				return Info{}, err
+				return Info{}, fmt.Errorf("删除系统服务文件失败：%w", err)
 			}
 			_ = exec.Command("systemctl", "daemon-reload").Run()
 		} else {
 			_ = exec.Command("systemctl", "--user", "disable", "--now", linuxUnit).Run()
 			if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
-				return Info{}, err
+				return Info{}, fmt.Errorf("删除用户服务文件失败：%w", err)
 			}
 			_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
 			_ = removeLinuxDesktopAutostart()
 		}
 	}
 	return Status(system)
+}
+
+// CombinedStatus inspects both system-wide and user-level auto-start registrations and returns
+// a unified, human-readable Chinese status summary for the UI and API.
+func CombinedStatus() (Info, error) {
+	sysInfo, sysErr := Status(true)
+	usrInfo, usrErr := Status(false)
+	if sysErr != nil && usrErr != nil {
+		return Info{}, usrErr
+	}
+
+	out := Info{
+		Platform:        runtime.GOOS,
+		SystemInstalled: sysInfo.Installed,
+		SystemRunning:   sysInfo.Running,
+		SystemFile:      sysInfo.ServiceFile,
+		UserInstalled:   usrInfo.Installed,
+		UserRunning:     usrInfo.Running,
+		UserFile:        usrInfo.ServiceFile,
+		LingerEnabled:   usrInfo.LingerEnabled,
+	}
+
+	switch {
+	case sysInfo.Installed && usrInfo.Installed:
+		out.Scope = "both"
+		out.Installed = true
+		out.Running = sysInfo.Running || usrInfo.Running
+		out.Mode = "system+" + usrInfo.Mode
+		out.ServiceFile = sysInfo.ServiceFile
+		out.PID = sysInfo.PID
+		if out.PID == 0 {
+			out.PID = usrInfo.PID
+		}
+		out.RebootReady = sysInfo.RebootReady || usrInfo.RebootReady
+		out.Detail = "系统级开机自启 + 登录后菜单栏自启均已开启"
+		if sysInfo.Warning != "" {
+			out.Warning = sysInfo.Warning
+		} else if usrInfo.Warning != "" {
+			out.Warning = usrInfo.Warning
+		}
+	case sysInfo.Installed:
+		out.Scope = "system"
+		out.Installed = true
+		out.Running = sysInfo.Running
+		out.Mode = sysInfo.Mode
+		out.ServiceFile = sysInfo.ServiceFile
+		out.PID = sysInfo.PID
+		out.RebootReady = sysInfo.RebootReady
+		out.Warning = sysInfo.Warning
+		if sysInfo.Running {
+			out.Detail = fmt.Sprintf("系统级开机后台自启运行中（PID %d），重启后无需登录即自动启动", sysInfo.PID)
+		} else {
+			out.Detail = "系统级开机后台自启已配置，系统重启后无需登录即自动运行"
+		}
+	case usrInfo.Installed:
+		out.Scope = "user"
+		out.Installed = true
+		out.Running = usrInfo.Running
+		out.Mode = usrInfo.Mode
+		out.ServiceFile = usrInfo.ServiceFile
+		out.PID = usrInfo.PID
+		out.RebootReady = usrInfo.RebootReady
+		out.Warning = usrInfo.Warning
+		if usrInfo.Mode == "app" {
+			out.Detail = "登录后自动启动并驻留顶部菜单栏"
+		} else if usrInfo.Running {
+			out.Detail = fmt.Sprintf("登录后台自启运行中（PID %d）", usrInfo.PID)
+		} else {
+			out.Detail = "登录后自动启动后台代理服务"
+		}
+	default:
+		out.Scope = ""
+		out.Installed = false
+		out.Running = false
+		out.ServiceFile = sysInfo.ServiceFile
+		if out.ServiceFile == "" {
+			out.ServiceFile = usrInfo.ServiceFile
+		}
+		out.Detail = "未开启开机自动启动"
+	}
+	return out, nil
 }
 
 func Status(system bool) (Info, error) {
@@ -200,12 +486,25 @@ func Status(system bool) (Info, error) {
 		Platform:    runtime.GOOS,
 		ServiceFile: svcPath,
 	}
+	if system {
+		info.Scope = "system"
+		info.SystemFile = svcPath
+	} else {
+		info.Scope = "user"
+		info.UserFile = svcPath
+	}
+
 	if data, err := os.ReadFile(svcPath); err == nil {
 		info.Installed = true
 		if bytes.Contains(data, []byte("--minimized")) {
 			info.Mode = "app"
 		} else {
 			info.Mode = "serve"
+		}
+		if system {
+			info.SystemInstalled = true
+		} else {
+			info.UserInstalled = true
 		}
 	}
 
@@ -219,24 +518,26 @@ func Status(system bool) (Info, error) {
 			text := string(out)
 			info.Running, info.PID = parseLaunchctlPrint(text)
 			if info.Running {
-				info.Detail = fmt.Sprintf("running (pid %d)", info.PID)
+				info.Detail = fmt.Sprintf("运行中（PID %d）", info.PID)
 			} else {
-				info.Detail = "loaded (not running)"
+				info.Detail = "已加载（待机就绪）"
 			}
-			if system {
+			info.RebootReady = info.Installed
+		} else if !system {
+			if out2, err2 := exec.Command("launchctl", "list", macosLabel).CombinedOutput(); err2 == nil {
+				info.Running, info.PID = parseLaunchctlList(string(out2))
+				info.Detail = "已加载"
 				info.RebootReady = info.Installed
-			} else {
-				info.RebootReady = info.Installed
-				info.Warning = "LaunchAgent starts automatically at user login; for pre-login unattended boot use `sudo hs-prx daemon install --system`"
+			} else if info.Installed {
+				info.Warning = "已找到用户自启配置文件但尚未加载，请重新点击开启自启"
 			}
-		} else if out2, err2 := exec.Command("launchctl", "list", macosLabel).CombinedOutput(); err2 == nil {
-			info.Running, info.PID = parseLaunchctlList(string(out2))
-			info.Detail = strings.TrimSpace(string(out2))
-			info.RebootReady = info.Installed && !system
-		} else if info.Installed && !system {
-			info.Warning = "LaunchAgent plist exists but is not loaded into launchd; run `hs-prx daemon install`"
-		} else if info.Installed && system {
-			info.Warning = "LaunchDaemon plist exists but is not loaded into system domain; run `sudo hs-prx daemon install --system`"
+		} else if info.Installed {
+			info.Warning = "已找到系统级自启配置文件但尚未加载，请重新点击「开机后台自启」完成授权加载"
+		}
+		if system {
+			info.SystemRunning = info.Running
+		} else {
+			info.UserRunning = info.Running
 		}
 
 	case "linux":
@@ -248,37 +549,50 @@ func Status(system bool) (Info, error) {
 		}
 		out, err := exec.Command("systemctl", args...).CombinedOutput()
 		text := strings.TrimSpace(string(out))
-		info.Detail = text
 		if err == nil && text == "active" {
 			info.Running = true
+			info.Detail = "运行中"
+		} else if info.Installed {
+			info.Detail = "已停止"
 		}
 		enOut, enErr := exec.Command("systemctl", enArgs...).CombinedOutput()
 		enabled := enErr == nil && strings.TrimSpace(string(enOut)) == "enabled"
 
 		if system {
+			info.SystemRunning = info.Running
 			info.RebootReady = info.Installed && enabled
+			if info.Installed && !enabled {
+				info.Warning = "系统服务已安装但未启用，请重新点击「开机后台自启」"
+			}
 		} else {
+			info.UserRunning = info.Running
 			linger := checkLinuxLinger()
 			info.LingerEnabled = &linger
 			info.RebootReady = info.Installed && enabled && linger
-			if info.Installed && !linger {
-				info.Warning = "systemd linger is disabled; run `sudo loginctl enable-linger $USER` or `sudo hs-prx daemon install --system` for unattended reboot auto-start"
-			} else if info.Installed && !enabled {
-				info.Warning = "systemd unit is installed but disabled; run `hs-prx daemon install` to re-enable"
+			if info.Installed && !enabled {
+				info.Warning = "用户服务已安装但未启用，请重新点击开启自启"
 			}
 		}
 	}
 	return info, nil
 }
 
-func buildMacOSPlist(absBin string, paths config.Paths, mode string) string {
-	progArgs := fmt.Sprintf("    <string>%s</string>\n    <string>serve</string>", xmlEscape(absBin))
-	if mode == "app" {
+func buildMacOSPlist(absBin string, paths config.Paths, mode string, system bool, targetUser, targetHome string) string {
+	progArgs := fmt.Sprintf("    <string>%s</string>\n    <string>serve</string>\n    <string>--daemon</string>", xmlEscape(absBin))
+	if mode == "app" && !system {
 		progArgs = fmt.Sprintf("    <string>%s</string>\n    <string>app</string>\n    <string>--minimized</string>", xmlEscape(absBin))
 	}
-	home, _ := os.UserHomeDir()
+	home := strings.TrimSpace(targetHome)
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
 	launchdLog := filepath.Join(paths.DataDir, "launchd.log")
 	stdPath := "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+	userBlock := ""
+	if system && targetUser != "" && targetUser != "root" {
+		userBlock = fmt.Sprintf("  <key>UserName</key>\n  <string>%s</string>\n", xmlEscape(targetUser))
+	}
 
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -286,7 +600,7 @@ func buildMacOSPlist(absBin string, paths config.Paths, mode string) string {
 <dict>
   <key>Label</key>
   <string>%s</string>
-  <key>ProgramArguments</key>
+%s  <key>ProgramArguments</key>
   <array>
 %s
   </array>
@@ -318,38 +632,41 @@ func buildMacOSPlist(absBin string, paths config.Paths, mode string) string {
   <string>%s</string>
 </dict>
 </plist>
-`, macosLabel, progArgs, xmlEscape(home), xmlEscape(stdPath),
+`, macosLabel, userBlock, progArgs, xmlEscape(home), xmlEscape(stdPath),
 		xmlEscape(paths.ConfigDir), xmlEscape(paths.DataDir), xmlEscape(paths.DataDir),
 		xmlEscape(launchdLog), xmlEscape(launchdLog))
 }
 
-func buildLinuxSystemdUnit(absBin string, paths config.Paths, system bool) string {
+func buildLinuxSystemdUnit(absBin string, paths config.Paths, system bool, targetUser string) string {
 	afterLine := "After=network-online.target\nWants=network-online.target"
 	wantedBy := "multi-user.target"
+	userLine := ""
 	if !system {
 		// Never use After=default.target alongside WantedBy=default.target (systemd ordering cycle!).
 		afterLine = "After=network.target"
 		wantedBy = "default.target"
+	} else if targetUser != "" && targetUser != "root" {
+		userLine = fmt.Sprintf("User=%s\n", targetUser)
 	}
 	return fmt.Sprintf(`[Unit]
-Description=HS-PRX AnyTLS Proxy Gateway
+Description=HS-PRX AnyTLS 代理网关
 %s
 StartLimitIntervalSec=60
 StartLimitBurst=10
 
 [Service]
 Type=simple
-WorkingDirectory=%s
+%sWorkingDirectory=%s
 Environment="PATH=/usr/local/bin:/usr/bin:/bin"
 Environment="HS_PRX_CONFIG_DIR=%s"
 Environment="HS_PRX_DATA_DIR=%s"
-ExecStart="%s" serve
+ExecStart="%s" serve --daemon
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=%s
-`, afterLine, systemdEscape(paths.DataDir), systemdEscape(paths.ConfigDir), systemdEscape(paths.DataDir), systemdEscape(absBin), wantedBy)
+`, afterLine, userLine, systemdEscape(paths.DataDir), systemdEscape(paths.ConfigDir), systemdEscape(paths.DataDir), systemdEscape(absBin), wantedBy)
 }
 
 func systemdEscape(s string) string {
@@ -379,7 +696,7 @@ func installLinuxDesktopAutostart(absBin string) error {
 	entry := fmt.Sprintf(`[Desktop Entry]
 Type=Application
 Name=HS-PRX
-Comment=AnyTLS Proxy Gateway
+Comment=AnyTLS 代理网关
 Exec="%s" app --minimized
 Icon=%s
 Terminal=false

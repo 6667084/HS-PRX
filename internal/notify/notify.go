@@ -29,7 +29,19 @@ const (
 	TypeRulesUpdated = "rules_updated"
 	TypeSystem       = "system"
 	TypeTest         = "test"
+
+	PermAuthorized    = "authorized"
+	PermDenied        = "denied"
+	PermNotDetermined = "not_determined"
+	PermSystemNative  = "system_native"
+	PermUnsupported   = "unsupported"
 )
+
+type PermissionInfo struct {
+	Status    string `json:"status"`
+	Supported bool   `json:"supported"`
+	Message   string `json:"message"`
+}
 
 type Event struct {
 	ID         string    `json:"id"`
@@ -45,6 +57,8 @@ type Event struct {
 }
 
 type CriticalDialogFunc func(title, message string)
+type DesktopNotifyFunc func(title, message string, urgent bool) bool
+type NotifyPermissionFunc func(mode string) PermissionInfo // mode: "cached" | "refresh" | "request"
 
 type Dispatcher struct {
 	mu             sync.RWMutex
@@ -52,6 +66,8 @@ type Dispatcher struct {
 	maxHistory     int
 	subs           map[chan Event]struct{}
 	criticalDialog CriticalDialogFunc
+	desktopNotify  DesktopNotifyFunc
+	notifyPerm     NotifyPermissionFunc
 	logSink        io.Writer
 	httpClient     *http.Client
 	suppressOS     bool
@@ -85,6 +101,79 @@ func (d *Dispatcher) SetCriticalDialogHook(fn CriticalDialogFunc) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.criticalDialog = fn
+}
+
+// SetDesktopNotifyHook registers a native OS notification center hook (macOS UNUserNotificationCenter / Linux libnotify).
+func (d *Dispatcher) SetDesktopNotifyHook(fn DesktopNotifyFunc) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.desktopNotify = fn
+}
+
+// SetNotifyPermissionHook registers a native OS notification authorization query/request hook.
+func (d *Dispatcher) SetNotifyPermissionHook(fn NotifyPermissionFunc) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.notifyPerm = fn
+}
+
+func (d *Dispatcher) NotificationPermissionCached() PermissionInfo {
+	return d.queryPermission("cached")
+}
+
+func (d *Dispatcher) NotificationPermission() PermissionInfo {
+	return d.queryPermission("refresh")
+}
+
+func (d *Dispatcher) RequestNotificationPermission() PermissionInfo {
+	return d.queryPermission("request")
+}
+
+func (d *Dispatcher) queryPermission(mode string) PermissionInfo {
+	d.mu.RLock()
+	hook := d.notifyPerm
+	d.mu.RUnlock()
+	if hook != nil {
+		return hook(mode)
+	}
+	return defaultPlatformPermission()
+}
+
+func defaultPlatformPermission() PermissionInfo {
+	switch runtime.GOOS {
+	case "linux":
+		if hasLinuxDesktop() {
+			if _, err := exec.LookPath("notify-send"); err == nil {
+				return PermissionInfo{
+					Status:    PermSystemNative,
+					Supported: true,
+					Message:   "Linux 桌面原生通知服务已就绪（由系统通知中心直接展示）",
+				}
+			}
+			return PermissionInfo{
+				Status:    PermUnsupported,
+				Supported: false,
+				Message:   "未检测到 notify-send，请安装 libnotify（如 sudo apt install libnotify-bin）以启用系统通知",
+			}
+		}
+		return PermissionInfo{
+			Status:    PermUnsupported,
+			Supported: false,
+			Message:   "当前为无头服务器模式（未检测到桌面会话），已自动回退为日志与 Webhook 告警",
+		}
+	case "darwin":
+		return PermissionInfo{
+			Status:    PermUnsupported,
+			Supported: false,
+			Message:   "当前以命令行无头模式运行；请通过 HS-PRX.app 桌面应用启动以启用 macOS 原生系统通知权限",
+		}
+	default:
+		return PermissionInfo{
+			Status:    PermUnsupported,
+			Supported: false,
+			Message:   "当前运行环境不支持系统原生通知中心",
+		}
+	}
 }
 
 func (d *Dispatcher) Subscribe() (<-chan Event, func()) {
@@ -142,6 +231,7 @@ func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 	}
 	sink := d.logSink
 	dialogHook := d.criticalDialog
+	notifyHook := d.desktopNotify
 	suppressOS := d.suppressOS
 	d.mu.Unlock()
 
@@ -153,14 +243,15 @@ func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 	if !suppressOS {
 		switch ev.Severity {
 		case SeverityCritical:
+			if cfg.DesktopNotify {
+				go d.dispatchDesktopNotification(ev.Title, ev.Message, true, notifyHook)
+			}
 			if cfg.CriticalPopup {
-				go d.showCriticalPopup(ev.Title, ev.Message, dialogHook)
-			} else if cfg.DesktopNotify {
-				go showDesktopNotification(ev.Title, ev.Message, true)
+				go d.showCriticalPopup(ev.Title, ev.Message, dialogHook, notifyHook)
 			}
 		case SeverityWarning, SeverityInfo:
 			if cfg.DesktopNotify && (ev.Type == TypeFailover || ev.Type == TypeRecovered || ev.Type == TypeTest) {
-				go showDesktopNotification(ev.Title, ev.Message, false)
+				go d.dispatchDesktopNotification(ev.Title, ev.Message, false, notifyHook)
 			}
 		}
 	}
@@ -171,10 +262,17 @@ func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 	return ev
 }
 
-func (d *Dispatcher) showCriticalPopup(title, message string, hook CriticalDialogFunc) {
+func (d *Dispatcher) dispatchDesktopNotification(title, message string, urgent bool, hook DesktopNotifyFunc) {
+	if hook != nil && hook(title, message, urgent) {
+		return
+	}
+	showDesktopNotification(title, message, urgent)
+}
+
+func (d *Dispatcher) showCriticalPopup(title, message string, hook CriticalDialogFunc, notifyHook DesktopNotifyFunc) {
 	// Coalesce simultaneous critical modal popups so multi-endpoint outages never stack dialogs.
 	if !d.dialogActive.CompareAndSwap(false, true) {
-		showDesktopNotification(title, message, true)
+		d.dispatchDesktopNotification(title, message, true, notifyHook)
 		return
 	}
 	defer d.dialogActive.Store(false)
@@ -188,7 +286,7 @@ func (d *Dispatcher) showCriticalPopup(title, message string, hook CriticalDialo
 		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		script := `on run argv
-display alert (item 1 of argv) message (item 2 of argv) as critical buttons {"OK"} default button "OK" giving up after 30
+display alert (item 1 of argv) message (item 2 of argv) as critical buttons {"确定"} default button "确定" giving up after 30
 end run`
 		_ = exec.CommandContext(ctx, "osascript", "-e", script, title, message).Run()
 	case "linux":
@@ -205,7 +303,7 @@ end run`
 			_ = exec.CommandContext(ctx, "kdialog", "--title", title, "--error", message).Run()
 			return
 		}
-		showDesktopNotification(title, message, true)
+		d.dispatchDesktopNotification(title, message, true, notifyHook)
 	}
 }
 
@@ -214,6 +312,7 @@ func showDesktopNotification(title, message string, urgent bool) {
 	defer cancel()
 	switch runtime.GOOS {
 	case "darwin":
+		// Fallback used only when running outside the macOS HS-PRX.app bundle.
 		script := `on run argv
 display notification (item 2 of argv) with title (item 1 of argv)
 end run`
@@ -229,8 +328,14 @@ end run`
 		if urgent {
 			urgency = "critical"
 		}
-		// Pass "--" option terminator so dynamic title/message starting with '-' are never parsed as flags.
-		_ = exec.CommandContext(ctx, "notify-send", "-u", urgency, "-a", "HS-PRX", "--", title, message).Run()
+		// Use Freedesktop desktop-entry & icon hints so GNOME/KDE Notification Center binds alerts to HS-PRX.
+		_ = exec.CommandContext(ctx, "notify-send",
+			"-u", urgency,
+			"-a", "HS-PRX",
+			"-i", "hs-prx",
+			"-h", "string:desktop-entry:hs-prx",
+			"--", title, message,
+		).Run()
 	}
 }
 

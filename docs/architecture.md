@@ -1,127 +1,105 @@
-# 架构与故障转移设计 / Architecture & Failover
-
-[中文](#中文) | [English](#english)
+# 架构、故障转移与 DNS 防泄露设计
 
 ---
 
-<a id="中文"></a>
+## 一、总体架构
 
-## 中文
-
-### 1. 总体架构
-
-HS-PRX 采用单二进制、零第三方 Go 依赖架构，由一个核心引擎同时驱动桌面应用、内嵌 Web UI、CLI 与后台守护服务：
+HS-PRX 采用单二进制、零第三方 Go 依赖设计，由同一套核心引擎同时驱动原生桌面菜单栏应用、内嵌 Web 管理界面、命令行工具与系统守护服务：
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│  Desktop Tray App (macOS Cocoa/WKWebView · Linux GTK3)     │
-│  Web UI (embed.FS)  ·  CLI (--json)  ·  AI Agents (AX)     │
+│  原生桌面应用（macOS 菜单栏吸附 Popover / Linux GTK3 托盘）   │
+│  内嵌管理界面（embed.FS） · 命令行（--json） · 智能体接口      │
 └──────────────────────────┬─────────────────────────────────┘
-                           │ Local REST / SSE (127.0.0.1:23330)
+                           │ 本地 REST / SSE（127.0.0.1:23330）
 ┌──────────────────────────▼─────────────────────────────────┐
-│                     HS-PRX Engine                          │
-│  Config Store (原子写入) │ Health Monitor (故障转移/恢复)  │
-│  Updater (内核/规则独立) │ Notifier (系统通知/强弹窗/Hook) │
+│                     HS-PRX 核心引擎                         │
+│  原子配置存储   │ 健康监测（真实延迟 + TCP Ping + 故障转移）  │
+│  独立自动更新器 │ 分级告警分发（系统通知 / 强弹窗 / Webhook） │
 └──────────────┬──────────────────────────┬──────────────────┘
-               │ 生成配置 / 进程管理      │ Clash API 热切换 + 独立探针通道
+               │ 编译配置 / 进程守护       │ Clash API 热切 + 内部探针通道
 ┌──────────────▼──────────────────────────▼──────────────────┐
-│                     sing-box Core                          │
-│  Inbounds: 23333 (mixed) / 自定义端口 / 内部探针端口        │
-│  Selectors: pool-<ep> → [node-1, node-2, node-3]           │
-│  Outbounds: AnyTLS 节点列表 + direct                        │
-│  Route: sniff → 自定义规则 → 规则集(.srs) → 端口默认代理    │
+│                     sing-box 内核                          │
+│  入站监听：23333（混合端口）/ 自定义多端口 / 内部认证探针入站 │
+│  出口选择器：pool-<端口> → [node-1, node-2, node-3]         │
+│  上游出站：AnyTLS 节点池 + direct                           │
+│  分流路由：域名嗅探 → 自定义规则 → .srs 规则集 → 端口默认代理 │
 └────────────────────────────────────────────────────────────┘
 ```
 
-### 2. 多端口与独立故障转移队列
+---
 
-每个监听端口（Endpoint）独立定义：
-- 协议：`mixed`（HTTP + SOCKS5 混合）、`http` 或 `socks5`
-- 监听地址：`127.0.0.1`（仅本机）或 `0.0.0.0`（局域网）或任意指定网卡地址
-- 可选认证：用户名 + 密码
-- 绑定队列：`node_ids` 有序列表，索引越靠前优先级越高（例如 `[N1, N2, N3]`）
+## 二、多端口与独立故障转移队列
 
-编译器会为每个已启用端口生成独立入站标签 `ep-<id>` 与选择器出站 `pool-<id>`，从而做到不同端口互相隔离、各自故障转移且互不影响。
+每个代理端口（Endpoint）独立配置：
+- **协议**：混合端口（`mixed`，同时支持 HTTP 与 SOCKS5）、仅 HTTP（`http`）或仅 SOCKS5（`socks5`）
+- **监听地址**：`127.0.0.1`（仅本机）、`0.0.0.0`（局域网共享）或指定网卡 IP
+- **可选认证**：独立用户名与密码
+- **有序故障转移队列**：`node_ids` 列表，排在前面的节点优先级更高（例如 `[节点1, 节点2, 节点3]`）
 
-### 3. 探针与故障转移状态机
-
-为避免单次抖动误切，同时确保真实代理链路可用性，HS-PRX 通过 `sing-box` 内部回环认证探针入站（仅监听 `127.0.0.1` 随机端口 + 运行时随机密钥），按 `auth_user = node-<id>` 将探针请求精准路由至对应 AnyTLS 节点，并发探测每个节点的真实 HTTPS/HTTP 连通性与延迟（ms）。
-
-#### 节点状态转移
-
-- 初始状态为 `unknown`：首次探测成功立即置为 `healthy`；连续失败达到 `fail_threshold`（默认 `2`）置为 `down`。
-- `healthy` → 单次失败置为 `degraded`；连续失败达 `fail_threshold` 置为 `down`。
-- `down` → 连续成功达 `recover_threshold`（默认 `2`）置为 `healthy`。
-
-#### 端口切换与自动恢复
-
-1. **故障转移**：若当前激活节点进入 `down`，按队列顺序查找下一个非 `down` 节点（优先 `healthy`），通过 `sing-box` Clash API `PUT /proxies/pool-<id>` 毫秒级热切，不重启内核、不中断监听端口，并发送**系统通知**。
-2. **全节点故障**：若端口绑定的全部节点均为 `down`，标记端口为 `all_down`（同一次故障周期仅弹窗一次，防止轰炸），触发**强提醒弹窗**（macOS `NSAlert` / `osascript`、Linux `GtkMessageDialog` / `zenity` / `notify-send -u critical`），并同步推送 Web 告警、SSE 事件与可选 Webhook。
-3. **自动恢复**：开启 `auto_recover`（默认开启）时，只要更高优先级节点恢复为 `healthy`（或全挂后任意节点恢复为 `healthy`），立即热切回最高优先级可用节点并发送恢复通知。
-
-### 4. 三模式路由语义（未匹配默认代理）
-
-所有路由规则均先执行 `action: sniff` 嗅探域名，随后按自上而下顺序匹配：
-
-| 模式 | 直连规则 | 代理 / 拦截规则 | 未匹配默认出口 |
-|---|---|---|---|
-| `bypass_cn`（默认 · 绕过中国大陆） | 自定义白名单 + 局域网/私有地址 + `geosite-cn` + `geoip-cn` | 自定义拦截（`reject`）、自定义黑名单（强制走当前端口代理） | 当前端口代理 `pool-<ep>` |
-| `whitelist`（白名单模式） | 仅自定义白名单 + 局域网/私有地址（不绕过中国大陆） | 自定义拦截（`reject`） | 当前端口代理 `pool-<ep>` |
-| `blacklist`（黑名单模式） | 自定义白名单例外 + 局域网/私有地址 | 自定义拦截（`reject`）；黑名单按 `blacklist_action` 走强制代理或拦截 | 当前端口代理 `pool-<ep>` |
-
-### 5. DNS 防泄露设计
-
-- **分流加密解析**：
-  - `dns-direct`（默认 `local`）仅用于 AnyTLS 节点域名引导、局域网/私有域、自定义白名单与 `bypass_cn` 模式下的中国大陆域名（`geosite-cn`）。
-  - `dns-remote`（默认 `https://1.1.1.1/dns-query`，通过活跃代理池 `pool-*` 转发）作为默认解析出口，确保非直连与未知域名**绝不泄露至本地 ISP DNS**，也避免 DNS 污染；节点故障转移时远端 DNS 随选择器自动切换。
-- **代理端口 DNS 劫持**：默认启用 `hijack_dns`，经代理端口发出的原始 DNS 请求由分流 DNS 引擎统一接管。
-- **客户端推荐协议**：界面一键复制 SOCKS5 链接默认输出 `socks5h://`，确保域名发往 HS-PRX 侧解析而非在客户端本地提前泄露。
-- **Fail-Closed 路由尾规则**：未绑定节点的端口与全局未匹配流量的兜底规则均为 `reject`，避免意外直连泄露。
-
-### 6. 内核与规则独立自动更新
-
-- **内核更新（Core）**：查询 `SagerNet/sing-box` 最新 Release，按当前 OS/Arch 下载官方压缩包，校验完整性并验证 `sing-box version` 可执行后原子替换，平滑重启内核。
-- **规则更新（Rules）**：独立拉取官方 `geosite-cn.srs`、`geosite-private.srs`、`geoip-cn.srs`，写入临时文件并校验非空与 SHA-256 变化，仅在内容变化时原子替换并热重载内核。
-- 两者拥有独立的开关（`core_auto_update` / `rules_auto_update`）、检查周期与更新状态记录。
+编译器会为每个已启用端口生成独立的入站标签 `ep-<id>` 与出口选择器 `pool-<id>`，使不同端口互不干扰、独立故障转移。
 
 ---
 
-<a id="english"></a>
+## 三、真实延迟与 TCP Ping 并发探针及故障转移状态机
 
-## English
+HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠加）：
 
-### 1. System Architecture
+1. **真实代理延迟（`latency_ms`）**：通过 `sing-box` 内部回环认证探针入站（仅监听 `127.0.0.1` 随机端口 + 运行时随机密码），使用 `auth_user = node-<id>` 将探针请求定向路由到对应 AnyTLS 节点，实际请求探测 URL（默认 `https://www.gstatic.com/generate_204`），测得完整 TLS + AnyTLS + 目标响应的端到端真实延迟。
+2. **直连 TCP Ping（`tcp_ping_ms`）**：本机直接向节点的 `server:port` 发起 TCP 三次握手，测得纯网络往返延迟；即使代理核心暂未启动或节点密码错误，仍可独立反馈服务器端口是否可达。
 
-HS-PRX is a single-binary, zero-third-party-Go-dependency gateway where one core engine powers the native desktop tray app, embedded Web UI, CLI, and system daemon simultaneously:
+> 故障转移健康决策严格以**真实代理延迟**探测结果为准，防止“TCP 端口通但代理认证失败或出网异常”导致的假健康误判。
 
-- **Control Plane**: Atomic JSON config store (`~/.config/hs-prx/config.json`), local REST + SSE API (`127.0.0.1:23330`), health monitor, independent updaters, and tiered cross-platform alert dispatcher.
-- **Data Plane**: Managed `sing-box` process compiled dynamically from HS-PRX config with per-endpoint `mixed`/`http`/`socks` inbounds, per-endpoint `selector` pools, AnyTLS outbounds, and local binary `.srs` rule-sets.
+### 节点状态转移
 
-### 2. Multi-Endpoint Priority Queues
+- 初始状态为 `unknown`：首次真实探测成功立即置为 `healthy`；连续失败达 `fail_threshold`（默认 `2`）置为 `down`。
+- `healthy` → 单次失败置为 `degraded`；连续失败达 `fail_threshold` 置为 `down`。
+- `down` → 滞回保护：必须连续成功达 `recover_threshold`（默认 `2`）才恢复为 `healthy`，防止抖动节点反复切回。
 
-Each endpoint defines its own protocol (`mixed` / `http` / `socks5`), listen address (`127.0.0.1`, `0.0.0.0`, or custom IP), optional username/password authentication, and ordered list of AnyTLS `node_ids`. Each enabled endpoint maps to an isolated `ep-<id>` inbound and `pool-<id>` selector outbound.
+### 端口切换与自动恢复
 
-### 3. Probing, Failover & Auto-Recovery State Machine
+1. **毫秒级故障转移**：当前活跃节点进入 `down` 后，按队列顺序查找下一个可用节点（优先 `healthy`），通过 `sing-box` Clash API `PUT /proxies/pool-<id>` 实时热切，不重启内核、不中断端口连接，并发送**系统通知**。
+2. **全节点故障强提醒**：若端口绑定的全部节点均处于 `down`，标记端口为 `all_down`（同一次故障周期仅弹窗一次，不刷屏），弹出**系统置顶强提醒对话框**（macOS `NSAlert` / `osascript`，Linux `GtkMessageDialog` / `zenity`），并同步推送界面红色告警栏、SSE 事件流、日志与可选 Webhook。
+3. **高优先级自动恢复**：开启 `auto_recover`（默认开启）时，只要队列中更高优先级的节点恢复为 `healthy`，立即自动切回并发送恢复通知。
 
-HS-PRX mounts an internal loopback probe inbound inside `sing-box` (bound strictly to `127.0.0.1` on an ephemeral port with a per-run random password). Each probe authenticates as `node-<id>`, which `sing-box` routes directly to that exact AnyTLS outbound via `auth_user` matching — testing the real TLS + AnyTLS + upstream HTTP path without affecting active user traffic.
+---
 
-- **Node states**: `unknown` → `healthy` (1 success on boot) / `degraded` (1 failure) / `down` (`consecutive_fails >= fail_threshold`, default 2) → `healthy` (`consecutive_ok >= recover_threshold`, default 2).
-- **Failover**: When the active node becomes `down`, HS-PRX immediately selects the next non-down node via `PUT /proxies/pool-<id>` without restarting `sing-box` and dispatches a system notification.
-- **All-Down Alert**: When all bound nodes on an endpoint are `down`, HS-PRX fires a critical modal alert popup once per outage (macOS `NSAlert` / `osascript`, Linux `GtkMessageDialog` / `zenity` / `notify-send -u critical`), plus Web UI banner, SSE event, log entry, and optional Webhook.
-- **Auto-Recovery**: When a higher-priority node returns to `healthy`, HS-PRX automatically switches back and emits a recovery notification.
+## 四、三模式智能分流（未匹配默认走代理）
 
-### 4. Three Routing Modes (Unmatched Always Proxied)
+所有连接先执行协议与域名嗅探（`sniff`），再按自上而下顺序匹配：
 
-1. **`bypass_cn` (Default)**: Direct for custom whitelist, private/LAN networks, `geosite-cn`, and `geoip-cn`; force-proxy for custom blacklist; reject for custom block; unmatched → endpoint proxy pool.
-2. **`whitelist`**: Direct only for custom whitelist and private/LAN networks (does not bypass Mainland China); reject for custom block; unmatched → endpoint proxy pool.
-3. **`blacklist`**: Applies custom blacklist as forced proxy or block (`blacklist_action`), respects custom whitelist direct exceptions and private/LAN; unmatched → endpoint proxy pool.
+| 模式 | 直连规则 | 代理 / 拦截规则 | 未匹配默认出口 |
+|---|---|---|---|
+| `bypass_cn`（默认 · 绕过中国大陆） | 自定义白名单 + 局域网/私有地址 + `geosite-cn` + `geoip-cn` | 自定义拦截（拒绝）、自定义黑名单（强制走当前端口代理） | 当前端口代理 `pool-<ep>` |
+| `whitelist`（白名单模式） | 仅自定义白名单 + 局域网/私有地址（不绕过中国大陆） | 自定义拦截（拒绝） | 当前端口代理 `pool-<ep>` |
+| `blacklist`（黑名单模式） | 自定义白名单例外 + 局域网/私有地址 | 自定义拦截（拒绝）；黑名单按 `blacklist_action` 执行代理或拦截 | 当前端口代理 `pool-<ep>` |
 
-### 5. DNS Leak Protection
+---
 
-- **Split Encrypted DNS**: `dns-direct` (`local`) resolves only outbound bootstrap hostnames, LAN/private domains, explicit whitelist domains, and `geosite-cn` (in `bypass_cn` mode). All other domains default to `dns-remote` (`https://1.1.1.1/dns-query` detoured through the active proxy selector), preventing ISP DNS leaks and poisoning while automatically following node failover.
-- **DNS Hijacking & Client Hygiene**: Raw DNS packets arriving over proxy ports are intercepted via `action: hijack-dns`, and copied SOCKS5 URLs use `socks5h://` so clients do not leak hostnames locally.
-- **Fail-Closed Default**: Endpoints with zero bound nodes and the global fallback route reject instead of failing open to direct.
+## 五、全链路多厂商加密 DNS 防泄露与解析加速设计
 
-### 6. Independent Core & Rules Auto-Updates
+- **多厂商高可用候选池（零单点故障）**：
+  - `dns-direct`（默认 `local`）仅用于 AnyTLS 节点域名引导、局域网/私有域、自定义白名单以及 `bypass_cn` 模式下的中国大陆域名（`geosite-cn`）。
+  - `dns-remote` 默认内置 4 家不同厂商纯 IP DoH 候选池：`Cloudflare (https://1.1.1.1/dns-query)`、`Google (https://8.8.8.8/dns-query)`、`Quad9 (https://9.9.9.9/dns-query)`、`AdGuard (https://94.140.14.14/dns-query)`，同时支持 `h3://`（DoH3）、`tls://`（DoT）与自定义加密 DNS；全部通过当前活跃代理选择器转发，绝不泄露至本地宽带 DNS。
+  - **自动故障切换**：后台监控协程每 60 秒经当前活跃 AnyTLS 代理以 RFC 1035 报文探测当前生效远端 DNS；连续 2 次失败即并发探测全部备选厂商，自动平滑切换至最快可用备选并发送系统通知。
+- **代理出口解析效率优化**：
+  - **纯 IP 加密端点**：默认 4 家厂商均直接使用 IP 形式 DoH，完全消除引导 DNS 查询往返开销。
+  - **RFC 8767 乐观缓存 + 8192 条大容量缓存**：在 `sing-box` 中默认启用 `optimistic: true` 与 `cache_capacity: 8192`，热域名 0ms 瞬时返回并后台异步续期，避免代理链路下反复产生高 RTT DNS 解析停顿。
+  - **经代理并发测速与一键优选**：通过 `POST /api/dns/probe` 与 `POST /api/dns/select-fastest`，在当前代理节点出口视角下实测各家厂商真实 DNS 延迟并选中最优者，匹配不同地区出口节点的最快 Anycast DNS。
+  - **按需远端直解**：提供 `resolve_for_ip_rules` 开关——默认开启以保障 `geoip-cn` 精准匹配；若用户追求极致访问速度且主要依赖域名规则，可关闭此项让域名直接交由远端节点出口就近解析，省去一次本地到远端的 DoH 往返。
+- **代理端口 DNS 劫持与兜底拒绝（Fail-Closed）**：默认启用 `hijack_dns`，界面复制 SOCKS5 默认输出 `socks5h://`，未绑定节点的端口与全局兜底路由均为 `reject`。
 
-`sing-box` core updates and `.srs` rule-set updates run on separate toggles (`core_auto_update`, `rules_auto_update`), independent intervals, and atomic verified swaps.
+---
+
+## 六、原生操作系统通知与强提醒架构
+
+- **macOS（`UserNotifications.framework`）**：桌面应用启动时绑定 `UNUserNotificationCenterDelegate`，首次运行自动调用 `requestAuthorizationWithOptions:` 弹出 macOS 系统原生通知授权弹窗，并在**系统设置 → 通知**中注册 `HS-PRX`（`io.hsprx.desktop`）；前台显示横幅与声音，全节点故障推送 `UNNotificationInterruptionLevelTimeSensitive` 紧急通知并同步触发原生 `NSAlert` 置顶强弹窗。
+- **Linux（Freedesktop 通知服务）**：调用 `notify-send -a HS-PRX -i hs-prx -h string:desktop-entry:hs-prx` 接入 GNOME / KDE 原生通知中心，全节点故障触发 `GtkMessageDialog` / `zenity` 置顶强弹窗。
+- **无头服务器降级**：未检测到桌面会话时，自动回退为前端红色告警栏、SSE 事件流、结构化日志与可选 Webhook。
+
+---
+
+## 七、内置资源与代理通道独立自动更新
+
+- **首次安装零前置下载**：所有官方安装包均内置对应架构 `sing-box` 二进制与 3 套 `.srs` 规则集；启动时优先在内置版本与用户已更新版本之间自动选择更高有效版本。
+- **代理通道自动升级**：当任意 AnyTLS 节点探测上线后，更新器自动经内部认证代理通道检查更新（无代理且已内置资源时静默等待，不产生离线报错）；`sing-box` 内核经官方 SHA-256 校验及版本可执行验证后原子替换，`.srs` 规则集校验二进制魔数后整批原子更新，两者各自拥有独立的自动更新开关与周期。

@@ -18,27 +18,27 @@ import (
 func ParseAnyTLSURI(raw string) (Node, error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.HasPrefix(strings.ToLower(raw), "anytls://") {
-		return Node{}, fmt.Errorf("not an anytls:// URI")
+		return Node{}, fmt.Errorf("不是有效的 anytls:// 节点链接")
 	}
 
 	u, err := url.Parse(raw)
 	if err != nil {
-		return Node{}, fmt.Errorf("parse anytls URI: %w", err)
+		return Node{}, fmt.Errorf("解析 anytls 链接失败：%w", err)
 	}
 	if strings.ToLower(u.Scheme) != "anytls" {
-		return Node{}, fmt.Errorf("unexpected scheme %q", u.Scheme)
+		return Node{}, fmt.Errorf("不支持的协议类型 %q", u.Scheme)
 	}
 
 	host := u.Hostname()
 	if host == "" {
-		return Node{}, errors.New("missing host in anytls URI")
+		return Node{}, errors.New("anytls 链接缺少服务器地址")
 	}
 
 	port := 443
 	if portStr := u.Port(); portStr != "" {
 		p, err := strconv.Atoi(portStr)
 		if err != nil || p < 1 || p > 65535 {
-			return Node{}, fmt.Errorf("invalid port %q", portStr)
+			return Node{}, fmt.Errorf("无效端口号 %q", portStr)
 		}
 		port = p
 	}
@@ -51,7 +51,7 @@ func ParseAnyTLSURI(raw string) (Node, error) {
 		}
 	}
 	if password == "" {
-		return Node{}, errors.New("missing password in anytls URI")
+		return Node{}, errors.New("anytls 链接缺少密码")
 	}
 
 	q := u.Query()
@@ -163,7 +163,7 @@ func FormatAnyTLSURI(n Node) string {
 func ParseNodesInput(input string) ([]Node, error) {
 	trimmed := strings.TrimSpace(input)
 	if trimmed == "" {
-		return nil, errors.New("empty input")
+		return nil, errors.New("输入内容不能为空")
 	}
 
 	if nodes := extractURIs(trimmed); len(nodes) > 0 {
@@ -185,7 +185,7 @@ func ParseNodesInput(input string) ([]Node, error) {
 		return nodes, nil
 	}
 
-	return nil, errors.New("no valid anytls:// nodes found in input")
+	return nil, errors.New("未识别到有效的 anytls:// 节点或 Clash AnyTLS 配置")
 }
 
 // FetchSubscription downloads a subscription URL and parses anytls nodes from its body.
@@ -197,14 +197,14 @@ func FetchSubscription(ctx context.Context, subURL string, client *http.Client) 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HS-PRX/1.0")
+	req.Header.Set("User-Agent", "HS-PRX/1.4")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("subscription HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("拉取订阅失败（HTTP %d）", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {

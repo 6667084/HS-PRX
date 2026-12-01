@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
-  <div class="shell">
+  <div class="shell" id="appShell">
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
@@ -20,25 +20,38 @@
           </svg>
         </span>
         <span class="brand-name">HS-PRX</span>
-        <span class="dot" id="coreDot"></span>
-        <span class="mono muted small" id="coreVer">—</span>
+        <span class="status-meta-wrap">
+          <span class="dot" id="coreDot"></span>
+          <span class="mono muted small" id="coreVer">—</span>
+        </span>
       </div>
 
       <nav class="tabs" id="navTabs" role="tablist">
-        <button class="tab active" data-tab="ports" data-i18n="tab.ports" role="tab">端口</button>
-        <button class="tab" data-tab="nodes" data-i18n="tab.nodes" role="tab">节点</button>
-        <button class="tab" data-tab="routing" data-i18n="tab.routing" role="tab">分流</button>
-        <button class="tab" data-tab="system" data-i18n="tab.system" role="tab">设置</button>
+        <button class="tab active" data-tab="ports" role="tab">端口</button>
+        <button class="tab" data-tab="nodes" role="tab">节点</button>
+        <button class="tab" data-tab="routing" role="tab">分流</button>
+        <button class="tab" data-tab="system" role="tab">设置</button>
       </nav>
 
       <div class="top-actions">
-        <button class="ghost-icon" id="topProbeBtn" title="Probe All" aria-label="Probe All">
+        <button class="ghost-icon" id="topProbeBtn" title="全部节点测速（真实延迟 + TCP Ping）" aria-label="全部节点测速">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
             <path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.15"/>
             <path d="M16.5 3.8v2.8h-2.8"/>
           </svg>
         </button>
-        <button class="ghost-icon" id="themeBtn" title="Theme" aria-label="Theme">
+        <button class="ghost-icon hidden" id="windowModeBtn" title="切换独立窗口 / 吸附顶部菜单栏" aria-label="切换窗口吸附模式">
+          <svg class="icon-popout" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="14" height="12" rx="2.5"/>
+            <path d="M10.5 9.5L15 5M11.8 5H15v3.2"/>
+          </svg>
+          <svg class="icon-dockbar" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4.5h14"/>
+            <rect x="4.5" y="7.5" width="11" height="8.5" rx="2"/>
+            <path d="M10 4.5v3"/>
+          </svg>
+        </button>
+        <button class="ghost-icon" id="themeBtn" title="切换浅色 / 深色主题" aria-label="切换主题">
           <svg class="icon-sun" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
             <circle cx="10" cy="10" r="3.4"/>
             <path d="M10 2.5v1.7M10 15.8v1.7M2.5 10h1.7M15.8 10h1.7M4.7 4.7l1.2 1.2M14.1 14.1l1.2 1.2M15.3 4.7l-1.2 1.2M5.9 14.1l-1.2 1.2"/>
@@ -47,8 +60,7 @@
             <path d="M15.9 12.6A6.5 6.5 0 0 1 7.4 4.1a6.5 6.5 0 1 0 8.5 8.5Z"/>
           </svg>
         </button>
-        <button class="ghost-text mono" id="langBtn">EN</button>
-        <label class="switch core-switch" title="Core Power">
+        <label class="switch core-switch" title="启动 / 停止代理内核">
           <input type="checkbox" id="corePowerSwitch" />
           <span class="switch-track"></span>
         </label>
@@ -60,21 +72,21 @@
         <span class="dot down pulse"></span>
         <span id="criticalText"></span>
       </div>
-      <button class="btn sm danger-outline" id="criticalProbeBtn" data-i18n="action.probe">立即检测</button>
+      <button class="btn sm danger-outline" id="criticalProbeBtn">立即检测</button>
     </div>
 
     <main class="content">
-      <!-- Ports & Live Failover Tab -->
+      <!-- 端口与实时故障转移 -->
       <section class="view active" id="view-ports">
         <div class="section-bar">
           <div class="section-kicker">
-            <span data-i18n="ports.topology">LIVE FAILOVER</span>
+            <span>实时故障转移</span>
             <span class="dot ok" id="flowLiveDot"></span>
             <span class="kicker-sub" id="flowLiveSub">—</span>
           </div>
           <div class="section-tools">
-            <button class="mode-chip" id="routeQuickBtn">—</button>
-            <button class="ghost-text" id="portsProbeBtn" data-i18n="action.probeAll">全部检测</button>
+            <button class="mode-chip" id="routeQuickBtn" title="点击切换分流模式">—</button>
+            <button class="ghost-text" id="portsProbeBtn">全部测速</button>
           </div>
         </div>
 
@@ -92,60 +104,63 @@
         </div>
 
         <div class="section-bar top-gap-lg">
-          <div class="section-kicker" data-i18n="ports.section">代理端口</div>
+          <div class="section-kicker">代理端口</div>
           <div class="section-tools">
-            <button class="ghost-text strong" id="addPortBtn" data-i18n="ports.add">+ 添加端口</button>
+            <button class="ghost-text strong" id="addPortBtn">+ 添加端口</button>
           </div>
         </div>
 
         <div class="surface group-list" id="portsList"></div>
       </section>
 
-      <!-- Nodes Tab -->
+      <!-- AnyTLS 节点 -->
       <section class="view" id="view-nodes">
         <div class="section-bar">
-          <div class="section-kicker" data-i18n="nodes.section">ANYTLS 节点</div>
+          <div class="section-kicker">
+            <span>AnyTLS 节点</span>
+            <span class="kicker-sub">同时检测真实代理延迟与 TCP Ping</span>
+          </div>
           <div class="section-tools">
-            <button class="ghost-text" id="nodesProbeBtn" data-i18n="action.probeAll">全部检测</button>
-            <button class="ghost-text" id="importNodeBtn" data-i18n="nodes.import">导入链接 / 订阅</button>
-            <button class="ghost-text strong" id="addNodeBtn" data-i18n="nodes.add">+ 添加节点</button>
+            <button class="ghost-text" id="nodesProbeBtn">全部测速</button>
+            <button class="ghost-text" id="importNodeBtn">导入链接 / 订阅</button>
+            <button class="ghost-text strong" id="addNodeBtn">+ 添加节点</button>
           </div>
         </div>
 
         <div class="surface group-list" id="nodesList"></div>
 
         <div class="list-footer">
-          <button class="ghost-text" id="addNodeFootBtn" data-i18n="nodes.add">+ 添加节点</button>
-          <button class="ghost-text" id="importNodeFootBtn" data-i18n="nodes.import">导入链接 / 订阅</button>
+          <button class="ghost-text" id="addNodeFootBtn">+ 添加节点</button>
+          <button class="ghost-text" id="importNodeFootBtn">导入链接 / 订阅</button>
         </div>
       </section>
 
-      <!-- Routing Tab -->
+      <!-- 智能分流规则 -->
       <section class="view" id="view-routing">
         <div class="section-bar">
-          <div class="section-kicker" data-i18n="routing.section">分流规则</div>
+          <div class="section-kicker">分流规则</div>
           <div class="section-tools">
             <span class="mono muted small" id="ruleSetsSummary"></span>
-            <button class="btn sm primary" id="saveRoutingBtn" data-i18n="action.save">保存</button>
+            <button class="btn sm primary" id="saveRoutingBtn">保存</button>
           </div>
         </div>
 
         <div class="surface group-list">
           <div class="group-row">
             <div class="row-main">
-              <div class="row-title" data-i18n="routing.modeLabel">分流模式</div>
+              <div class="row-title">分流模式</div>
               <div class="row-sub" id="routeModeSub">—</div>
             </div>
             <div class="seg" id="routeModeSeg">
-              <button type="button" class="seg-btn" data-mode="bypass_cn" data-i18n="routing.bypass_cn">绕过中国大陆</button>
-              <button type="button" class="seg-btn" data-mode="whitelist" data-i18n="routing.whitelist">白名单</button>
-              <button type="button" class="seg-btn" data-mode="blacklist" data-i18n="routing.blacklist">黑名单</button>
+              <button type="button" class="seg-btn" data-mode="bypass_cn">绕过中国大陆</button>
+              <button type="button" class="seg-btn" data-mode="whitelist">白名单</button>
+              <button type="button" class="seg-btn" data-mode="blacklist">黑名单</button>
             </div>
           </div>
 
           <div class="group-row">
             <div class="row-main">
-              <div class="row-title" data-i18n="routing.bypassPrivate">局域网与私有地址直连</div>
+              <div class="row-title">局域网与私有地址直连</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="bypassPrivateChk" />
@@ -155,15 +170,15 @@
 
           <div class="group-row hidden" id="blacklistActionWrap">
             <div class="row-main">
-              <div class="row-title" data-i18n="routing.blAction">黑名单动作</div>
+              <div class="row-title">黑名单命中动作</div>
             </div>
             <div class="seg" id="blacklistActionSeg">
-              <button type="button" class="seg-btn" data-bl="proxy" data-i18n="routing.proxy">代理</button>
-              <button type="button" class="seg-btn" data-bl="block" data-i18n="routing.block">拦截</button>
+              <button type="button" class="seg-btn" data-bl="proxy">代理</button>
+              <button type="button" class="seg-btn" data-bl="block">拦截</button>
             </div>
             <select id="blacklistActionSel" class="hidden">
-              <option value="proxy">proxy</option>
-              <option value="block">block</option>
+              <option value="proxy">代理</option>
+              <option value="block">拦截</option>
             </select>
           </div>
         </div>
@@ -171,57 +186,132 @@
         <div class="grid-3 top-gap">
           <div class="surface pad">
             <div class="card-head-row">
-              <span class="card-head" data-i18n="routing.whiteListTitle">白名单 · 直连</span>
+              <span class="card-head">白名单 · 直连</span>
               <span class="count-pill mono" id="wlCount">0</span>
             </div>
             <textarea id="whitelistArea" class="code-area" spellcheck="false" placeholder="domain:example.cn&#10;full:api.local&#10;192.168.0.0/16"></textarea>
           </div>
           <div class="surface pad">
             <div class="card-head-row">
-              <span class="card-head" data-i18n="routing.blackListTitle">黑名单 · 代理 / 拦截</span>
+              <span class="card-head">黑名单 · 代理 / 拦截</span>
               <span class="count-pill mono" id="blCount">0</span>
             </div>
             <textarea id="blacklistArea" class="code-area" spellcheck="false" placeholder="domain:openai.com&#10;keyword:github&#10;1.1.1.1"></textarea>
           </div>
           <div class="surface pad">
             <div class="card-head-row">
-              <span class="card-head" data-i18n="routing.blockListTitle">拦截 · 拒绝</span>
+              <span class="card-head">拦截 · 拒绝连接</span>
               <span class="count-pill mono" id="blkCount">0</span>
             </div>
             <textarea id="blockArea" class="code-area" spellcheck="false" placeholder="domain:ads.example.com"></textarea>
           </div>
         </div>
 
-        <div class="syntax-strip mono small muted">
-          <span>domain:</span>
-          <span>full:</span>
-          <span>keyword:</span>
-          <span>regexp:</span>
-          <span>IP / CIDR</span>
+        <div class="syntax-strip small muted">
+          <span class="mono">domain: 域名后缀</span>
+          <span class="mono">full: 精确域名</span>
+          <span class="mono">keyword: 关键词</span>
+          <span class="mono">regexp: 正则匹配</span>
+          <span class="mono">IP / CIDR 网段</span>
         </div>
       </section>
 
-      <!-- Settings / System Tab -->
+      <!-- 系统设置 -->
       <section class="view" id="view-system">
         <div class="section-bar">
-          <div class="section-kicker" data-i18n="sys.secUpdates">内核与规则更新</div>
+          <div class="section-kicker">窗口、状态栏与开机自启</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="surface group-list" id="desktopSettingsCard">
+            <div class="group-row compact">
+              <div class="row-main">
+                <div class="row-title">吸附顶部菜单栏</div>
+                <div class="row-sub">点击顶部菜单栏图标直接展开完整界面</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="deskPopoverChk" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="group-row compact">
+              <div class="row-main">
+                <div class="row-title">隐藏程序坞（Dock）图标</div>
+                <div class="row-sub">仅驻留顶部菜单栏，不占用程序坞空间</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="deskHideDockChk" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="group-row compact">
+              <div class="row-main">
+                <div class="row-title">隐藏顶部菜单栏图标</div>
+                <div class="row-sub">开启后自动显示程序坞与独立窗口，防止找不到入口</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="deskHideMenuBarChk" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="group-row compact">
+              <div class="row-main">
+                <div class="row-title">隐藏界面顶部状态信息</div>
+                <div class="row-sub">精简顶栏内核版本与状态点显示</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="deskHideStatusBarChk" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="surface group-list">
+            <div class="group-row">
+              <div class="row-main">
+                <div class="row-title">系统重启自启服务</div>
+                <div class="row-sub" id="daemonDetailLine">正在检查自启状态…</div>
+              </div>
+              <span class="pill-badge" id="daemonBadge">—</span>
+            </div>
+            <div class="group-row compact">
+              <div class="row-main">
+                <div class="row-sub mono" id="daemonMetaLine">—</div>
+                <div class="row-sub">点击「开机后台自启」将自动弹出系统授权窗口，同意后自动完成配置</div>
+              </div>
+            </div>
+            <div class="group-row compact hidden" id="daemonWarnRow">
+              <div class="small warn-text" id="daemonWarnLine"></div>
+            </div>
+            <div class="group-row compact">
+              <div class="row-actions">
+                <button class="btn sm primary" id="daemonInstallServeBtn">开机后台自启</button>
+                <button class="btn sm" id="daemonInstallAppBtn">登录后托盘自启</button>
+                <button class="btn sm danger-outline" id="daemonUninstallBtn">卸载自启</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-bar top-gap-lg">
+          <div class="section-kicker">内核与规则更新</div>
         </div>
 
         <div class="grid-2">
           <div class="surface group-list">
             <div class="group-row">
               <div class="row-main">
-                <div class="row-title" data-i18n="sys.core">sing-box 内核</div>
+                <div class="row-title">sing-box 内核</div>
                 <div class="row-sub mono" id="coreMetaLine">—</div>
               </div>
               <span class="pill-badge mono" id="sysCoreVer">—</span>
             </div>
             <div class="group-row compact">
-              <span class="row-label" data-i18n="sys.autoUpdate">自动更新</span>
+              <span class="row-label">自动更新</span>
               <div class="inline-controls">
                 <div class="input-inline">
                   <input type="number" id="coreIntervalNum" min="1" max="720" class="num-sm mono" />
-                  <span class="muted small">h</span>
+                  <span class="muted small">小时</span>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="coreAutoChk" />
@@ -231,8 +321,8 @@
             </div>
             <div class="group-row compact">
               <div class="row-actions">
-                <button class="btn sm primary" id="updateCoreBtn" data-i18n="sys.updateNow">立即更新</button>
-                <button class="btn sm" id="restartCoreBtn" data-i18n="sys.restart">重启内核</button>
+                <button class="btn sm primary" id="updateCoreBtn">立即更新</button>
+                <button class="btn sm" id="restartCoreBtn">重启内核</button>
               </div>
             </div>
           </div>
@@ -240,17 +330,17 @@
           <div class="surface group-list">
             <div class="group-row">
               <div class="row-main">
-                <div class="row-title" data-i18n="sys.rules">路由规则集</div>
+                <div class="row-title">路由规则集</div>
                 <div class="row-sub mono" id="rulesMetaLine">—</div>
               </div>
               <span class="pill-badge mono" id="sysRulesCount">—</span>
             </div>
             <div class="group-row compact">
-              <span class="row-label" data-i18n="sys.autoUpdate">自动更新</span>
+              <span class="row-label">自动更新</span>
               <div class="inline-controls">
                 <div class="input-inline">
                   <input type="number" id="rulesIntervalNum" min="1" max="720" class="num-sm mono" />
-                  <span class="muted small">h</span>
+                  <span class="muted small">小时</span>
                 </div>
                 <label class="switch">
                   <input type="checkbox" id="rulesAutoChk" />
@@ -260,34 +350,34 @@
             </div>
             <div class="group-row compact">
               <div class="row-actions">
-                <button class="btn sm primary" id="updateRulesBtn" data-i18n="sys.updateNow">立即更新</button>
+                <button class="btn sm primary" id="updateRulesBtn">立即更新</button>
               </div>
             </div>
           </div>
         </div>
 
         <div class="section-bar top-gap-lg">
-          <div class="section-kicker" data-i18n="sys.secFailover">故障转移与提醒</div>
+          <div class="section-kicker">故障转移、提醒与 DNS 防泄露</div>
         </div>
 
         <div class="grid-2">
           <div class="surface pad">
             <div class="card-head-row">
-              <span class="card-head" data-i18n="sys.health">健康检测与故障转移</span>
-              <button class="btn sm" id="saveHealthBtn" data-i18n="action.save">保存</button>
+              <span class="card-head">健康检测与故障转移</span>
+              <button class="btn sm" id="saveHealthBtn">保存</button>
             </div>
             <div class="form-grid">
-              <label><span data-i18n="sys.interval">间隔 (s)</span><input type="number" id="hInterval" min="1" max="3600" class="mono" /></label>
-              <label><span data-i18n="sys.timeout">超时 (ms)</span><input type="number" id="hTimeout" min="200" max="60000" class="mono" /></label>
-              <label><span data-i18n="sys.failThr">故障阈值</span><input type="number" id="hFailThr" min="1" max="20" class="mono" /></label>
-              <label><span data-i18n="sys.recThr">恢复阈值</span><input type="number" id="hRecThr" min="1" max="20" class="mono" /></label>
+              <label><span>检测间隔（秒）</span><input type="number" id="hInterval" min="1" max="3600" class="mono" /></label>
+              <label><span>超时时间（毫秒）</span><input type="number" id="hTimeout" min="200" max="60000" class="mono" /></label>
+              <label><span>故障判定次数</span><input type="number" id="hFailThr" min="1" max="20" class="mono" /></label>
+              <label><span>恢复判定次数</span><input type="number" id="hRecThr" min="1" max="20" class="mono" /></label>
             </div>
             <label class="field top-gap-sm">
-              <span data-i18n="sys.probeUrl">探测 URL</span>
+              <span>真实延迟探测地址</span>
               <input type="text" id="hProbeUrl" class="mono" />
             </label>
             <div class="switch-row top-gap-sm">
-              <span data-i18n="sys.autoRecover">高优先级节点恢复时自动切回</span>
+              <span>高优先级节点恢复时自动切回</span>
               <label class="switch">
                 <input type="checkbox" id="hAutoRecover" />
                 <span class="switch-track"></span>
@@ -297,108 +387,127 @@
 
           <div class="surface pad">
             <div class="card-head-row">
-              <span class="card-head" data-i18n="sys.alerts">异常提醒与镜像</span>
-              <button class="btn sm" id="saveAlertsBtn" data-i18n="action.save">保存</button>
+              <span class="card-head">系统通知、异常提醒与更新镜像</span>
+              <button class="btn sm" id="saveAlertsBtn">保存</button>
             </div>
             <div class="stack-sm">
+              <div class="perm-box">
+                <div class="perm-head">
+                  <div class="perm-title-row">
+                    <span class="perm-title">系统通知权限</span>
+                    <span class="pill-badge" id="notifyPermBadge">检测中</span>
+                  </div>
+                  <button class="btn sm" id="requestNotifyPermBtn">请求权限</button>
+                </div>
+                <div class="perm-sub" id="notifyPermMsg">正在检查 macOS / Linux 原生通知中心状态…</div>
+              </div>
               <div class="switch-row">
-                <span data-i18n="sys.desktopNotify">切换 / 恢复系统通知</span>
+                <span>节点 / DNS 切换与恢复系统通知</span>
                 <label class="switch">
                   <input type="checkbox" id="aDesktopChk" />
                   <span class="switch-track"></span>
                 </label>
               </div>
               <div class="switch-row">
-                <span data-i18n="sys.criticalPopup">全部节点故障强提醒弹窗</span>
+                <span>全部节点故障置顶强提醒弹窗</span>
                 <label class="switch">
                   <input type="checkbox" id="aCriticalChk" />
                   <span class="switch-track"></span>
                 </label>
               </div>
               <label class="field">
-                <span>Webhook URL</span>
+                <span>告警回调地址（Webhook）</span>
                 <input type="text" id="aWebhook" class="mono" placeholder="https://..." />
               </label>
               <label class="field">
-                <span data-i18n="sys.mirror">GitHub 镜像前缀</span>
+                <span>GitHub 更新镜像前缀（可选）</span>
                 <input type="text" id="uMirror" class="mono" placeholder="https://gh-proxy.com/" />
               </label>
               <div class="row-actions">
-                <button class="btn sm" id="testNotifyBtn" data-i18n="sys.testNotify">测试通知</button>
-                <button class="btn sm danger-outline" id="testCriticalBtn" data-i18n="sys.testCritical">测试强弹窗</button>
+                <button class="btn sm" id="testNotifyBtn">测试系统通知</button>
+                <button class="btn sm danger-outline" id="testCriticalBtn">测试强弹窗</button>
               </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="surface pad top-gap">
+          <div class="card-head-row">
+            <div>
+              <span class="card-head">多厂商加密 DNS 与解析加速</span>
+              <div class="small muted" style="margin-top:2px;">经当前代理出口加密解析，内置多厂商高可用池；主厂商故障自动切换至最快可用备选，支持 RFC 8767 乐观缓存</div>
+            </div>
+            <div class="row-actions">
+              <button class="btn sm" id="probeDnsBtn">测速全部</button>
+              <button class="btn sm primary" id="fastestDnsBtn">优选最快</button>
+              <button class="btn sm" id="saveDnsBtn">保存</button>
+            </div>
+          </div>
+
+          <div class="dns-pool" id="dnsProvidersList"></div>
+
+          <div class="dns-add-bar top-gap-sm">
+            <input type="text" id="dnsAddInput" class="mono" placeholder="添加候选加密 DNS，例如 https://1.1.1.1/dns-query、h3://dns.google/dns-query、tls://9.9.9.9" />
+            <button class="btn sm" id="dnsAddBtn">添加候选</button>
+            <button class="btn sm" id="dnsPresetBtn">恢复 4 家预设</button>
+          </div>
+
+          <div class="form-grid top-gap">
+            <label>
+              <span>直连 DNS（仅中国大陆 / 局域网 / 引导）</span>
+              <input type="text" id="dnsDirect" class="mono" placeholder="local" />
+            </label>
+            <label>
+              <span>IP 解析策略</span>
+              <select id="dnsStrategy">
+                <option value="prefer_ipv4">优先 IPv4</option>
+                <option value="ipv4_only">仅 IPv4</option>
+                <option value="prefer_ipv6">优先 IPv6</option>
+                <option value="">自动</option>
+              </select>
+            </label>
+            <label>
+              <span>DNS 缓存容量（条）</span>
+              <input type="number" id="dnsCacheCapNum" min="512" max="65536" step="512" class="mono" />
+            </label>
+            <div class="stack-sm" style="justify-content:center;">
+              <div class="switch-row">
+                <span>多厂商故障自动切换</span>
+                <label class="switch">
+                  <input type="checkbox" id="dnsAutoFailoverChk" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="switch-row">
+                <span>RFC 8767 乐观缓存（0ms 命中 · 异步刷新）</span>
+                <label class="switch">
+                  <input type="checkbox" id="dnsOptimisticChk" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2 top-gap-sm">
+            <div class="switch-row">
+              <span>劫持代理端口 DNS 请求</span>
+              <label class="switch">
+                <input type="checkbox" id="dnsHijackChk" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="switch-row">
+              <span>IP / GeoIP 规则前先走加密解析（关闭可直交远端提速）</span>
+              <label class="switch">
+                <input type="checkbox" id="dnsResolveIPChk" />
+                <span class="switch-track"></span>
+              </label>
             </div>
           </div>
         </div>
 
         <div class="section-bar top-gap-lg">
-          <div class="section-kicker" data-i18n="sys.secInfra">DNS 防泄露与开机自启</div>
-        </div>
-
-        <div class="grid-2">
-          <div class="surface pad">
-            <div class="card-head-row">
-              <span class="card-head" data-i18n="sys.dns">DNS 防泄露</span>
-              <button class="btn sm" id="saveDnsBtn" data-i18n="action.save">保存</button>
-            </div>
-            <div class="stack-sm">
-              <label class="field">
-                <span data-i18n="sys.remoteDns">远端加密 DNS（走代理出口）</span>
-                <input type="text" id="dnsRemote" class="mono" placeholder="https://1.1.1.1/dns-query" />
-              </label>
-              <label class="field">
-                <span data-i18n="sys.directDns">直连 DNS（仅 CN / 局域网 / 引导）</span>
-                <input type="text" id="dnsDirect" class="mono" placeholder="local" />
-              </label>
-              <label class="field">
-                <span data-i18n="sys.dnsStrategy">解析策略</span>
-                <select id="dnsStrategy">
-                  <option value="prefer_ipv4">prefer_ipv4</option>
-                  <option value="ipv4_only">ipv4_only</option>
-                  <option value="prefer_ipv6">prefer_ipv6</option>
-                  <option value="">auto</option>
-                </select>
-              </label>
-              <div class="switch-row">
-                <span data-i18n="sys.dnsHijack">劫持代理端口 DNS 请求</span>
-                <label class="switch">
-                  <input type="checkbox" id="dnsHijackChk" />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-              <div class="switch-row">
-                <span data-i18n="sys.dnsResolveIP">IP / GeoIP 规则前走加密分流解析</span>
-                <label class="switch">
-                  <input type="checkbox" id="dnsResolveIPChk" />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <div class="surface group-list">
-            <div class="group-row">
-              <div class="row-main">
-                <div class="row-title" data-i18n="sys.autostart">系统重启自启服务</div>
-                <div class="row-sub mono" id="daemonMetaLine">—</div>
-              </div>
-              <span class="pill-badge" id="daemonBadge">—</span>
-            </div>
-            <div class="group-row compact hidden" id="daemonWarnRow">
-              <div class="small warn-text" id="daemonWarnLine"></div>
-            </div>
-            <div class="group-row compact">
-              <div class="row-actions">
-                <button class="btn sm primary" id="daemonInstallServeBtn" data-i18n="sys.installServe">后台自启</button>
-                <button class="btn sm" id="daemonInstallAppBtn" data-i18n="sys.installApp">托盘自启</button>
-                <button class="btn sm danger-outline" id="daemonUninstallBtn" data-i18n="sys.uninstallDaemon">卸载自启</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-bar top-gap-lg">
-          <div class="section-kicker" data-i18n="sys.events">事件流</div>
+          <div class="section-kicker">运行事件流</div>
           <span class="mono muted small" id="sysPlatform">—</span>
         </div>
 
@@ -407,12 +516,12 @@
     </main>
   </div>
 
-  <!-- Modal Sheet -->
+  <!-- 弹窗表单 -->
   <div class="modal-backdrop hidden" id="modalBackdrop">
     <div class="modal" id="modalBox">
       <div class="modal-head">
         <span id="modalTitle"></span>
-        <button class="ghost-icon" id="modalCloseBtn" aria-label="Close">×</button>
+        <button class="ghost-icon" id="modalCloseBtn" aria-label="关闭">×</button>
       </div>
       <div class="modal-body" id="modalBody"></div>
     </div>

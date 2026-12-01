@@ -35,29 +35,44 @@ func TestMacOSPlistAndLinuxSystemdGeneration(t *testing.T) {
 		LogFile:   "/tmp/hs prx/data/hs-prx.log",
 	}
 
-	plistServe := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "serve")
+	plistServe := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "serve", false, "alice", "/Users/alice")
 	if !strings.Contains(plistServe, "<string>serve</string>") ||
+		!strings.Contains(plistServe, "<string>--daemon</string>") ||
 		!strings.Contains(plistServe, "/opt/homebrew/bin") ||
 		!strings.Contains(plistServe, "HS_PRX_CONFIG_DIR") ||
-		!strings.Contains(plistServe, "launchd.log") {
+		!strings.Contains(plistServe, "launchd.log") ||
+		strings.Contains(plistServe, "<key>UserName</key>") {
 		t.Fatalf("unexpected macOS serve plist:\n%s", plistServe)
 	}
 
-	plistApp := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "app")
+	plistSystem := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "serve", true, "alice", "/Users/alice")
+	if !strings.Contains(plistSystem, "<key>UserName</key>\n  <string>alice</string>") ||
+		!strings.Contains(plistSystem, "<string>/Users/alice</string>") ||
+		!strings.Contains(plistSystem, "<string>--daemon</string>") {
+		t.Fatalf("unexpected macOS system LaunchDaemon plist:\n%s", plistSystem)
+	}
+
+	plistApp := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "app", false, "alice", "/Users/alice")
 	if !strings.Contains(plistApp, "<string>--minimized</string>") {
 		t.Fatalf("expected --minimized in app mode plist:\n%s", plistApp)
 	}
 
-	unitUser := buildLinuxSystemdUnit("/opt/my 100%/hs-prx", paths, false)
-	if !strings.Contains(unitUser, `ExecStart="/opt/my 100%%/hs-prx" serve`) ||
-		!strings.Contains(unitUser, "Restart=always") {
+	unitUser := buildLinuxSystemdUnit("/opt/my 100%/hs-prx", paths, false, "alice")
+	if !strings.Contains(unitUser, `ExecStart="/opt/my 100%%/hs-prx" serve --daemon`) ||
+		!strings.Contains(unitUser, "Restart=always") ||
+		strings.Contains(unitUser, "User=alice") {
 		t.Fatalf("unexpected Linux user unit:\n%s", unitUser)
 	}
 
-	unitSys := buildLinuxSystemdUnit("/usr/local/bin/hs-prx", paths, true)
+	unitSys := buildLinuxSystemdUnit("/usr/local/bin/hs-prx", paths, true, "alice")
 	if !strings.Contains(unitSys, "Wants=network-online.target") ||
-		!strings.Contains(unitSys, "WantedBy=multi-user.target") {
+		!strings.Contains(unitSys, "WantedBy=multi-user.target") ||
+		!strings.Contains(unitSys, "User=alice") {
 		t.Fatalf("unexpected Linux system unit:\n%s", unitSys)
+	}
+
+	if got := shellQuote("/tmp/it's here"); got != `'/tmp/it'\''s here'` {
+		t.Fatalf("unexpected shellQuote: %s", got)
 	}
 }
 

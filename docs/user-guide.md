@@ -1,245 +1,178 @@
-# 图文使用手册 / Illustrated User Guide
+# 图文使用手册
 
-[中文](#中文) | [English](#english)
-
----
-
-<a id="中文"></a>
-
-## 中文
-
-本手册结合真实界面截图，完整演示如何从零开始配置并使用 **HS-PRX**：体验参考 **Magpie** 设计的极简浅色 / 深色界面，接入 AnyTLS 节点，配置多端口与局域网认证，使用实时拓扑流图掌控故障转移与强弹窗提醒，配置智能分流路由（借鉴 v2rayN 实用路由思路并取长补短），防范 DNS 泄露，开启内核与规则独立自动更新，以及接入各类客户端。
+本手册结合真实中文界面截图，完整演示如何从零开始配置并使用 **HS-PRX**：包括 Magpie 风格菜单栏吸附展开与状态栏隐藏、AnyTLS 节点导入、**真实延迟 + TCP Ping 双测速**、实时故障转移拓扑与强提醒弹窗、智能三模式分流、DNS 防泄露以及原生弹窗授权开机自启。
 
 ---
 
-### 第一步：启动应用（内置内核与规则开箱即用）
+## 第一步：启动应用（菜单栏吸附 + 内置内核开箱即用）
 
-完成安装（参见 [安装指南](install.md)，**Apple Silicon M 系列 Mac 请直接安装 `arm64.dmg` 获得最高效率**）后：
+完成安装（参见 [安装与卸载指南](install.md)，**Apple Silicon M 系列 Mac 请直接安装 `arm64.dmg` 获得最高效率**）后：
 
-- **桌面端**：打开 **HS-PRX**，应用常驻顶部菜单栏 / 系统托盘并打开主控制窗口（关闭窗口不会退出代理，服务继续在后台运行）。右上角支持一键切换 **浅色 / 深色模式**、**中文 / English** 与内核总开关。
-- **服务器 / 无头模式**：运行 `hs-prx serve` 后，浏览器访问 `http://127.0.0.1:23330`（或通过 SSH 端口转发访问）。
+- **macOS 桌面端**：
+  - 打开 **HS-PRX** 后，图标默认吸附在**顶部菜单栏**并自动隐藏程序坞（Dock）图标。
+  - **左键点击顶部菜单栏图标**：直接在图标正下方展开完整控制界面；再次点击图标或点击界面外部区域自动收起。
+  - **右键点击顶部菜单栏图标**：打开中文快捷菜单，可一键切换独立窗口、隐藏/显示程序坞图标、隐藏顶部菜单栏图标、立即检测节点、切换分流模式或退出应用。
+  - 界面右上角亦提供**弹出独立窗口 / 吸附菜单栏**按钮、**浅色 / 深色主题**切换与**内核总开关**。
+- **Linux 桌面端 / 服务器无头模式**：
+  - 桌面版点击系统托盘图标可展开/隐藏窗口；无头服务器运行 `hs-prx serve` 后访问 `http://127.0.0.1:23330`。
 
-官方安装包已内置对应架构的 **`sing-box` 内核** 与 **3 套默认 `.srs` 路由规则集**（`geosite-cn.srs`、`geoip-cn.srs`、`geosite-private.srs`），且默认同时开启两者的 **自动更新** 开关：
-
+所有官方安装包均已内置对应架构的 **`sing-box` 内核** 与 **3 套默认 `.srs` 路由规则集**（`geosite-cn.srs`、`geoip-cn.srs`、`geosite-private.srs`），且默认同时开启两者的 **自动更新** 开关：
 1. 首次启动即可直接运行，无需先连接 GitHub 下载内核。
-2. 当你按第二步导入 AnyTLS 节点并连通上线后，HS-PRX 会**自动通过已连通的代理通道**静默检查并在有新版时原子升级 `sing-box` 内核与规则集，后续按周期自动保持最新。
-3. 你也可以随时前往 **设置** 标签页手动点击 **立即更新**，或在 **异常提醒与镜像** 中配置 `GitHub 镜像前缀`（如 `https://gh-proxy.com/`）。
-
-> 命令行等价操作：`hs-prx update core && hs-prx update rules`（仅源码裸编译且未内置内核时需要手动运行）
+2. 导入 AnyTLS 节点并连通后，HS-PRX 自动通过代理通道静默检查并原子升级内核与规则集。
 
 ---
 
-### 第二步：导入与管理 AnyTLS 节点
+## 第二步：导入节点与「真实延迟 + TCP Ping」双测速
 
-点击顶部 **节点** 标签页，所有 AnyTLS 上游节点以 Magpie 风格分组列表呈现，直观展示健康圆点、实时延迟、TLS SNI / uTLS 指纹以及每个节点当前所绑定的代理端口（如 `:23333`、`:23334`）：
+点击顶部 **节点** 标签页，查看所有 AnyTLS 上游节点的健康状态、**真实延迟**与 **TCP Ping** 双指标、TLS 参数及已绑定端口：
 
-![AnyTLS 节点列表](images/02-nodes-list-zh.png)
+![AnyTLS 节点列表与真实延迟、TCP Ping 双测速](images/02-nodes-list-zh.png)
 
-#### 批量导入（推荐）
+### 批量导入节点（推荐）
 
-点击右上角（或列表底部）的 **导入链接 / 订阅** 打开毛玻璃弹窗：
+点击右上角（或列表底部）的 **导入链接 / 订阅** 打开弹窗：
 
 ![批量导入 AnyTLS 链接或订阅](images/03-import-modal-zh.png)
 
 支持以下任意输入格式：
-- **单条或多行 `anytls://` 链接**（支持 `?sni=...&fp=chrome&alpn=h2,http/1.1&insecure=1#节点名称`）
-- **Base64 编码节点列表**
-- **Clash / Mihomo YAML 节点片段**
-- **在线订阅 URL（`https://...`）**
+- 单条或多行 `anytls://` 链接（支持 `?sni=...&fp=chrome&alpn=h2,http/1.1&insecure=1#节点名称`）
+- Base64 编码节点列表
+- Clash / Mihomo YAML 节点片段
+- 在线订阅地址（`https://...`）
 
-在底部 **导入后绑定到端口** 下拉框中直接选择 `Default (:23333)`，点击 **导入** 即可一步完成节点录入与端口绑定；随后点击 **全部检测**（或顶栏刷新图标 `↻`）立即验证所有节点真实连通性与延迟。
+在底部 **导入后自动绑定到端口** 中选择 `默认端口 (:23333)`，点击 **立即导入** 即可一步完成导入与绑定。
 
-> 如需逐项手动微调参数（如空闲会话超时、自定义 uTLS 指纹等），点击节点行或 **+ 添加节点** 即可。
+### 真实延迟与 TCP Ping 双测速说明
+
+点击单节点行的 **测速** 按钮，或点击顶部 **全部测速**，HS-PRX 会并发执行两项测试：
+- **真实（真实代理延迟）**：经 `sing-box` 内部认证探针通道，完整走过 AnyTLS 加密握手与远端代理出口访问探测地址（默认 `generate_204`），测得**真实可用的代理延迟**（也是故障转移的唯一健康依据）。
+- **TCP（TCP Ping 延迟）**：本机直连节点服务器 `IP/域名:端口` 测得的纯 TCP 三次握手延迟。
+- **排错价值**：若 **TCP 正常（如 32 ms）** 但 **真实延迟失败**，说明服务器网络可达、问题出在节点密码 / SNI / TLS 证书或服务端出网；若 **TCP 不通**，则说明节点服务器离线或端口被阻断。
 
 ---
 
-### 第三步：实时故障转移拓扑、多端口共享与认证
+## 第三步：实时故障转移拓扑、多端口共享与认证
 
-点击顶部 **端口** 标签页，上半屏为参考 Magpie 设计的 **实时故障转移拓扑流图**，下半屏为分组端口列表，支持浅色与深色模式无缝自适应：
+点击顶部 **端口** 标签页，上半屏为 Magpie 风格**实时故障转移拓扑流图**，下半屏为分组代理端口列表，浅色与深色模式无缝自适应：
 
 ![代理端口与实时故障转移拓扑（浅色模式）](images/01-ports-overview-zh.png)
 
 ![代理端口与实时故障转移拓扑（深色模式）](images/08-ports-dark-zh.png)
 
-#### 端口列表与一键开关
-
-- **默认端口 `127.0.0.1:23333`**：开箱即用的 `mixed`（HTTP + SOCKS5 混合）本机端口，无需额外配置。
-- **自定义新增端口（如 `0.0.0.0:23334`）**：点击 **+ 添加端口** 可添加任意数量的新端口，独立设置：
-  - **协议**：`mixed`（HTTP + SOCKS5）、`http` 或 `socks5`
-  - **监听地址**：`127.0.0.1`（仅本机）或 `0.0.0.0`（开放局域网给手机、平板、同网段设备使用）
-  - **账号密码认证**：打开「开启账号密码认证」并设置用户名与密码，开启后行内显示绿色 `已认证` 标签（**强烈建议对所有 `0.0.0.0` 局域网端口开启认证**）
-- **行尾单色开关**：可直接启用或暂停任意端口，点击左侧端口名即可切换上方拓扑图聚焦该端口。
-- **一键复制代理地址**：点击端口行右侧的 **HTTP** 或 **SOCKS5** 按钮，直接复制标准代理 URL（SOCKS5 默认复制为 `socks5h://`，确保域名在 HS-PRX 侧安全解析，避免本地 DNS 泄露）。
-
-#### 多语言一键切换
-
-点击右上角 **EN / 中文** 按钮，界面、菜单栏托盘与弹窗提醒即时在中英文间切换：
-
-![HS-PRX 英文界面](images/07-ports-overview-en.png)
+- **默认端口 `127.0.0.1:23333`**：开箱即用的混合端口（同时支持 HTTP 与 SOCKS5）。
+- **新增自定义端口（如 `0.0.0.0:23334`）**：点击 **+ 添加端口** 可独立配置协议（混合 / 仅 HTTP / 仅 SOCKS5）、监听地址（`127.0.0.1` 仅本机或 `0.0.0.0` 开放局域网）及账号密码认证（建议对所有局域网端口开启认证）。
+- **行内开关与一键复制**：点击行尾开关即可启用或暂停端口；点击 `HTTP` / `SOCKS5` 按钮一键复制标准代理地址（SOCKS5 自动复制为 `socks5h://`，防止客户端本地 DNS 泄露）。
 
 ---
 
-### 第四步：故障转移、自动恢复与异常弹窗
+## 第四步：故障转移、自动恢复与全节点故障强提醒
 
-在 **实时故障转移** 拓扑卡片中，左侧列出所有代理端口，中间为 **HS-PRX** 按序转移网关，右侧从上到下展示当前聚焦端口的优先级节点栈（`#1 → #2 → #3`）：
+在 **实时故障转移** 拓扑卡片中，左侧列出所有端口，中间为 **HS-PRX** 转移中心，右侧按优先级顺序展示当前端口的节点队列（`#1 → #2 → #3`）：
 
-- **视觉一眼辨态**：
-  - **实线黑框 + 绿色虚线连线**：当前正在承载流量的活跃节点（例如 `当前出口 · 28 ms`）；
-  - **细实线框 + 浅灰连线**：健康在线的备用节点（例如 `备用 · 54 ms`）；
-  - **红虚线框 + 红色虚线连线**：探测异常的故障节点（例如 `故障 · timeout`）。
-- **直观交互**：点击任意节点行即可立即热切到该节点；悬停可点 `↑` / `↓` 调整优先级或 `×` 解绑，底部 `+ 绑定备用节点` 可随时追加节点。
-- **故障转移与强提醒机制**：
-  1. **无缝切换**：当 `#1` 主节点连续失败达到故障阈值（默认 `2` 次），HS-PRX 通过 `sing-box` 选择器 API 毫秒级热切至 `#2` 可用节点，**代理端口不中断、无需重启内核**，同时发送系统通知。
-  2. **自动恢复**：开启「高优先级节点恢复时自动切回」后，当 `#1` 连续探测成功达到恢复阈值（默认 `2` 次），自动切回 `#1` 并发送恢复通知。
-  3. **全部节点故障强提醒**：当某个端口绑定的**全部节点**均不可用时，HS-PRX 立即：
-     - 在桌面弹出**系统置顶强提醒弹窗**（macOS `NSAlert` / Linux `GtkMessageDialog`）；
-     - 在界面顶部显示红色告警栏并在拓扑图中标红全部故障节点（同一故障周期仅弹窗一次，避免轰炸）；
-     - 在无桌面服务器上自动写入结构化日志、SSE 事件流并推送至可选的 Webhook URL。
+- **实线黑框 + 绿色虚线**：当前承载流量的活跃节点（同步显示真实延迟与 TCP Ping）。
+- **细实线框 + 浅灰连线**：健康在线的备用节点。
+- **红虚线框 + 红色虚线**：探测异常的故障节点。
+- **快速操作**：点击任意节点行即可立即热切；悬停可点 `↑` / `↓` 调整优先级或 `×` 解绑；底部下拉菜单可随时追加备用节点。
+- **自动故障转移与强弹窗**：
+  1. 主节点连续失败达到故障判定次数（默认 `2` 次），毫秒级热切至下一可用节点，端口不中断，同时发送系统通知。
+  2. 高优先级节点连续恢复成功达到恢复判定次数（默认 `2` 次），自动切回主节点并发送恢复通知。
+  3. **全部节点故障强提醒**：当端口下全部绑定节点离线时，立即弹出**系统置顶强提醒弹窗**，并在界面顶部显示红色告警栏（同一故障周期仅弹窗一次，避免重复打扰）：
 
-![实时故障转移热切与全节点故障红色告警](images/04-failover-alert-zh.png)
-
-> 如上所示：当 `23334` 端口下全部绑定节点同时离线时，顶部自动亮起红色告警条，拓扑图与底栏 KPI 实时反映故障端口数，点击 **立即检测** 可随时手动重测。
+![实时故障转移拓扑与全部节点故障告警](images/04-failover-alert-zh.png)
 
 ---
 
-### 第五步：智能分流路由（借鉴 v2rayN 路由思路，极简重构）
+## 第五步：智能三模式分流路由
 
-HS-PRX 并非传统 v2rayN 界面风格，而是取其高效的分流路由思路并取长补短：在极简的 **分流** 标签页中一键切换三种模式，摒弃冗杂规则面板，且**所有模式下未匹配流量均默认走代理**，避免新站或海外服务漏代理：
+在极简的 **分流** 标签页中一键切换三种模式，借鉴 v2rayN 实用路由语法并取长补短，**所有模式下未匹配流量均默认走代理**：
 
-![智能分流路由页面](images/05-routing-rules-zh.png)
+![智能三模式分流路由配置](images/05-routing-rules-zh.png)
 
 | 分流模式 | 直连流量 | 代理 / 拦截流量 | 未匹配流量（默认） |
 |---|---|---|---|
-| **绕过中国大陆（默认）** | 局域网/私有地址 + 自定义白名单 + `geosite-cn` + `geoip-cn` | 自定义拦截（`reject`）+ 自定义黑名单（强制走代理） | **走当前端口代理** |
-| **白名单模式** | 仅局域网/私有地址 + 自定义白名单（不绕过中国大陆） | 自定义拦截（`reject`） | **走当前端口代理** |
-| **黑名单模式** | 局域网/私有地址 + 自定义白名单例外 | 自定义拦截（`reject`）；黑名单按「黑名单动作」走强制代理或拦截 | **走当前端口代理** |
+| **绕过中国大陆（默认）** | 局域网/私有地址 + 白名单 + `geosite-cn` + `geoip-cn` | 拦截规则（拒绝）+ 黑名单（强制代理） | **走当前端口代理** |
+| **白名单** | 仅局域网/私有地址 + 白名单（不绕过中国大陆） | 拦截规则（拒绝） | **走当前端口代理** |
+| **黑名单** | 局域网/私有地址 + 白名单例外 | 拦截规则（拒绝）；黑名单按命中动作走代理或拦截 | **走当前端口代理** |
 
-#### 支持的规则语法（每行一条，`#` 开头为注释）
-
-| 前缀 / 格式 | 含义 | 示例 |
-|---|---|---|
-| `domain:`（或省略前缀） | 域名及其全部子域名后缀匹配 | `domain:openai.com`、`github.com` |
-| `full:` | 精确完整域名匹配 | `full:nas.local` |
-| `keyword:` | 域名关键字匹配 | `keyword:anthropic` |
-| `regexp:` | 正则表达式匹配域名 | `regexp:^cdn[0-9]+\.example\.com$` |
-| IP / CIDR | 精确 IP 或网段匹配 | `10.0.0.0/8`、`1.1.1.1` |
-
-每栏右上角实时显示有效规则条数；修改后点击右上角 **保存**，配置经校验后原子写入并自动热重载生效。
+支持规则语法（每行一条，`#` 开头为注释）：
+- `domain:example.cn`（或直接写 `example.cn`）：域名及其所有子域名后缀匹配
+- `full:api.local`：精确完整域名匹配
+- `keyword:openai`：域名关键词匹配
+- `regexp:^cdn[0-9]+\.example\.com$`：正则表达式匹配
+- `192.168.0.0/16` / `1.1.1.1`：IP 或 CIDR 网段匹配
 
 ---
 
-### 第六步：系统设置、DNS 防泄露、自动更新与重启自启
+## 第六步：窗口与状态栏隐藏、弹窗授权开机自启与系统设置
 
-点击顶部 **设置** 标签页，所有底层保障能力以分组卡片与单色开关清晰呈现：
+点击顶部 **设置** 标签页，一目了然地管理窗口行为、开机自启、内核与规则更新、故障转移参数、告警与 DNS 防泄露：
 
-![系统设置、独立自动更新、DNS 防泄露与开机自启](images/06-system-settings-zh.png)
+![系统设置：窗口状态栏控制、弹窗授权开机自启、自动更新与 DNS 防泄露](images/06-system-settings-zh.png)
 
-1. **内核与规则独立自动更新**：
-   - **sing-box 内核** 与 **路由规则集** 各自拥有独立的「自动更新」开关与更新周期（小时）。
-   - 内核下载自动执行 **SHA-256 完整性校验** 及版本可执行检查后再原子替换；规则集先校验 `.srs` 文件头后再整批原子切换，绝不会因网络中断损坏现有配置。
-2. **故障转移与健康检测**：可按线路质量调整探测间隔（默认 `15s`）、超时（`4000ms`）、故障/恢复阈值（默认均为 `2`）与探测 URL。
-3. **异常提醒与镜像**：分别开关普通通知与全节点故障强弹窗，支持填入飞书/钉钉/企业微信/自定义 JSON **Webhook URL**，并提供 **测试通知** / **测试强弹窗** 按钮即时验证。
-4. **DNS 防泄露**：
-   - 远端加密 DNS 默认 `https://1.1.1.1/dns-query`，经每个端口自身活跃代理池转发；
-   - 直连 DNS（默认 `local`）仅用于中国大陆域名、局域网与节点域名引导；
-   - 建议保持开启「劫持代理端口 DNS 请求」与「IP / GeoIP 规则前走加密分流解析」。
-5. **系统重启自启服务**：
-   - 点击 **后台自启**（`serve` 模式）或 **托盘自启**（`app --minimized` 模式），卡片右上角变为绿色 **已就绪** 即表示系统重启后自动拉起。
-6. **事件流**：底部按时间倒序记录每一次故障转移、主节点自动恢复、内核与规则更新事件。
+### 1. 窗口与状态栏控制
+- **吸附顶部菜单栏（默认开启）**：点击顶部菜单栏图标直接向下展开完整界面；关闭后切换为独立可缩放窗口。
+- **隐藏程序坞（Dock）图标（默认开启）**：应用仅驻留顶部菜单栏，不占用程序坞与任务切换栏。
+- **隐藏顶部菜单栏图标**：需要彻底隐藏顶部状态栏图标时打开此开关，系统会自动恢复显示程序坞图标并切换为独立窗口，避免找不到应用入口。
+- **隐藏界面顶部状态信息**：隐藏界面顶栏的内核版本号与状态点，呈现最纯净的极简视图。
+
+### 2. 开机自动启动（原生弹窗授权，无需终端命令）
+- **开机后台自启（系统级，重启无需登录即运行）**：点击后自动弹出系统管理员授权窗口（macOS 支持触控 ID / 密码，Linux 支持 Polkit 授权弹窗），同意后自动完成安装；后台服务会以当前用户权限运行，与桌面端共享配置且零冲突。
+- **登录后托盘自启（用户级，免管理员密码）**：点击即刻生效，登录桌面后自动静默驻留顶部菜单栏。
+- **卸载自启**：一键清理所有已安装的用户级与系统级自启项（若含系统级服务会自动弹窗确认授权）。
+
+### 3. 原生系统通知权限与异常提醒
+- **macOS 原生通知授权**：首次启动 `HS-PRX.app` 时，系统会自动弹出原生通知权限请求（“HS-PRX”想给您发送通知），授权后可在前台与后台直接接收节点切换、DNS 故障切换与恢复横幅，全节点故障时同时推送 Time-Sensitive 高优先级系统通知与置顶强弹窗。
+- **Linux 原生通知**：自动接入 GNOME / KDE 等 Freedesktop 系统通知中心，绑定 `HS-PRX` 应用标识与图标。
+- **权限状态自检**：在设置页「系统通知权限」栏实时显示当前状态（`已授权` / `待授权` / `已关闭` / `系统原生就绪`），如曾关闭通知权限可一键直达 macOS「系统设置 → 通知」重新开启。
+
+### 4. 内核与规则独立自动更新、多厂商加密 DNS 与解析提速
+- **独立自动更新**：`sing-box` 内核与 `.srs` 路由规则集分别拥有独立的自动更新开关与更新周期，支持配置 GitHub 镜像前缀。
+- **多厂商加密 DNS 高可用池**：默认内置 Cloudflare（`1.1.1.1`）、Google（`8.8.8.8`）、Quad9（`9.9.9.9`）、AdGuard（`94.140.14.14`）4 家纯 IP DoH 地址（省去域名引导解析开销），支持手动添加 `https://`、`h3://`（HTTP/3 DoH）、`tls://`（DoT）等任意加密 DNS，并可随时切换主用或恢复默认预设。
+- **经代理实测与一键优选最快**：点击 **测速全部** 或 **优选最快**，HS-PRX 会经当前活跃 AnyTLS 代理出口并发实测各家 DNS 响应延迟，自动切到当前代理线路下解析最快的厂商；后台同时按周期巡检当前主 DNS，连续异常自动切换至最快可用备选并推送系统通知。
+- **解析与整体访问效率优化**：
+  - 默认开启 **RFC 8767 乐观缓存（8192 条）**：命中缓存 0ms 瞬时返回并后台异步刷新，大幅消除重复域名解析停顿。
+  - 若追求极限代理直通速度且无需按 GeoIP 规则做本地预解析，可关闭「IP / GeoIP 规则前先走加密解析」，让未命中规则的域名直接交由远端 AnyTLS 节点出口就近解析。
 
 ---
 
-### 第七步：常用客户端接入方式
+## 第七步：常用客户端接入示例
 
-以默认端口 `127.0.0.1:23333` 为例（如使用局域网认证端口，将地址替换为 `http://user:pass@<主机IP>:23334` 或 `socks5h://user:pass@<主机IP>:23334`）：
+以默认端口 `127.0.0.1:23333` 为例（如使用带认证的局域网端口，替换为 `http://用户名:密码@主机IP:23334` 或 `socks5h://用户名:密码@主机IP:23334`）：
 
-#### 1. macOS 系统代理
+### 1. macOS 系统代理
 打开 **系统设置 → 网络 → 当前网络 → 详细信息 → 代理**：
 - 勾选 **网页代理（HTTP）**：服务器 `127.0.0.1`，端口 `23333`
 - 勾选 **安全网页代理（HTTPS）**：服务器 `127.0.0.1`，端口 `23333`
 - 勾选 **SOCKS 代理**：服务器 `127.0.0.1`，端口 `23333`
 
-#### 2. 终端（zsh / bash）
+### 2. 终端（zsh / bash）
 ```bash
 export http_proxy="http://127.0.0.1:23333"
 export https_proxy="http://127.0.0.1:23333"
 export ALL_PROXY="socks5h://127.0.0.1:23333"
-export NO_PROXY="localhost,127.0.0.1,::1,192.168.0.0/16,10.0.0.0/8"
+export NO_PROXY="localhost,127.0.0.1,::1,10.0.0.0/8,192.168.0.0/16"
 ```
 
-#### 3. 浏览器（Chrome / Edge / Firefox）
-- **Firefox**：设置 → 网络设置 → 手动配置代理 → SOCKS 主机 `127.0.0.1`，端口 `23333`，勾选 **使用 SOCKS v5 时代理 DNS**（防止浏览器本地 DNS 泄露）。
-- **Chrome / Edge（SwitchyOmega / ZeroOmega）**：新建情景模式，协议选 `SOCKS5` 或 `HTTP`，服务器 `127.0.0.1`，端口 `23333`。
-
-#### 4. Git / curl / 局域网其他设备
-```bash
-# curl 验证出口 IP 与国内直连分流
-curl -x socks5h://127.0.0.1:23333 https://api.ipify.org
-curl -x http://127.0.0.1:23333 https://myip.ipip.net
-
-# Git 仅对 GitHub 走代理
-git config --global http.https://github.com.proxy socks5h://127.0.0.1:23333
-```
+### 3. 浏览器与开发工具
+- **Firefox**：设置 → 网络设置 → 手动配置代理 → SOCKS 主机 `127.0.0.1`，端口 `23333`，务必勾选 **使用 SOCKS v5 时代理 DNS**。
+- **Chrome / Edge（ZeroOmega / SwitchyOmega）**：协议选择 `SOCKS5` 或 `HTTP`，服务器 `127.0.0.1`，端口 `23333`。
+- **命令行验证**：
+  ```bash
+  curl -x socks5h://127.0.0.1:23333 https://api.ipify.org
+  curl -x http://127.0.0.1:23333 https://myip.ipip.net
+  ```
 
 ---
 
-### 第八步：常见问题与排错（FAQ）
+## 第八步：常见问题排查
 
-- **Q：Apple Silicon（M1 / M2 / M3 / M4）Mac 应该选哪个安装包？**
-  A：直接选择 **`HS-PRX-<版本>-macos-arm64.dmg`**。它只包含纯原生 `arm64` 代码，体积约为通用版的一半，零 Rosetta 2、运行效率最高。
-- **Q：从源码自己 `go build` 运行提示找不到 `sing-box`？**
-  A：官方 Release 安装包均已内置 `sing-box` 内核与 `.srs` 规则开箱即用；如果直接从源码编译裸二进制，前往「设置」页点击 `sing-box 内核` 的 **立即更新**（或执行 `hs-prx update core`）即可自动下载。
-- **Q：如何验证 DNS 没有泄露？**
-  A：确保客户端使用 `http://` 或 **`socks5h://`**（注意末尾的 **`h`**，勿用 `socks5://`），通过代理访问 `https://browserleaks.com/dns` 或 `https://ipleak.net`，应仅看到代理节点出口侧的 Cloudflare / 远端 DoH DNS，而不会出现本地宽带运营商 DNS。
-- **Q：局域网其他设备连不上 `0.0.0.0:23334`？**
-  A：检查宿主机防火墙是否放行对应 TCP/UDP 端口（Linux `sudo ufw allow 23334/tcp` / `firewall-cmd --add-port=23334/tcp --permanent`；macOS 隐私与安全性 → 防火墙允许 HS-PRX 入站连接）。
-- **Q：Linux 桌面关闭窗口后找不到图标？**
-  A：在 GNOME/Wayland 默认未安装 AppIndicator 托盘扩展的环境中，HS-PRX 会自动检测托盘是否已挂载；若托盘未挂载，关闭窗口会正常退出而不会把窗口藏到不可达状态；也可以随时通过 `http://127.0.0.1:23330` 访问控制面板。
-- **Q：如何查看运行日志与备份配置？**
-  A：运行 `hs-prx daemon logs` 查看实时日志；配置文件位于 `~/.config/hs-prx/config.json`（权限 `0600`），仅备份该单个 JSON 文件即可迁移所有节点、端口、分流与告警设置。
-
----
-
-<a id="english"></a>
-
-## English
-
-This illustrated guide walks through setting up and using **HS-PRX** end to end on macOS and Linux — featuring a **Magpie-inspired Light & Dark UI** and pragmatic **smart 3-mode routing** (drawing selectively from v2rayN's routing model while keeping the UI clean and leak-free).
-
-### 1. First Launch (Out-of-the-Box Core & Rules)
-
-1. Install **HS-PRX** (on Apple Silicon M1–M4+ Macs, install **`HS-PRX-<ver>-macos-arm64.dmg`** for pure native `arm64` efficiency) and launch from Applications, your Linux app menu, or `hs-prx serve` (`http://127.0.0.1:23330`).
-2. Official installers already bundle the matching-arch `sing-box` core and 3 `.srs` rule-sets (`geosite-cn`, `geoip-cn`, `geosite-private`) with **Auto update** enabled for both. Once you import an AnyTLS node and it comes online, HS-PRX automatically checks and upgrades both core and rules through the active proxy. You can also trigger manual updates anytime under **Settings** (or run `hs-prx update core && hs-prx update rules`).
-
-### 2. Import AnyTLS Nodes
-
-Open the **Nodes** tab and click **Import URI / Sub**. Paste one or more `anytls://` links (or Base64, Clash YAML, or a subscription URL), select `Default (:23333)` under **Bind imported nodes to endpoint**, and click **Import**. Click **Probe all** (or `↻` in the top bar) to verify live end-to-end latency.
-
-### 3. Live Failover Topology, Multi-Port Endpoints & Auth
-
-Open the **Ports** tab (`docs/images/07-ports-overview-en.png`):
-- The top **Live Failover** topology connects every endpoint on the left through the **HS-PRX** hub to its ordered AnyTLS failover stack on the right (solid dark border = active serving node, hairline border = standby, dashed red border = down). Click any endpoint to inspect its queue, or click any node row to hot-switch immediately.
-- The inset grouped **Proxy Endpoints** list below includes the default `127.0.0.1:23333` mixed port, one-click `HTTP` / `SOCKS5` (`socks5h://`) copy buttons, and monochrome enable switches. Click **+ Add endpoint** to expose LAN ports (`0.0.0.0:23334`) with username/password authentication.
-
-### 4. Ordered Failover, Auto-Recovery & Critical Alerts
-
-- When `#1` fails `fail_threshold` consecutive probes (default `2`), HS-PRX hot-switches to `#2` without dropping active listeners and sends a desktop notification.
-- When `#1` passes `recover_threshold` consecutive probes (default `2`), HS-PRX automatically switches back.
-- When **all** bound nodes on an endpoint fail, HS-PRX fires a critical modal alert popup once per outage, highlights the endpoint and failing nodes in red (`docs/images/04-failover-alert-zh.png`), logs the event, and dispatches to any configured Webhook URL.
-
-### 5. Smart 3-Mode Routing
-
-Open the **Routing** tab to switch between **Bypass CN (default)**, **Whitelist**, and **Blacklist** — unmatched traffic always uses the endpoint's proxy pool. Custom rules support `domain:`, `full:`, `keyword:`, `regexp:`, and IP/CIDR entries (one per line) with live rule counts.
-
-### 6. DNS Leak Protection & Reboot Auto-Start
-
-Open the **Settings** tab to review encrypted remote DoH (`https://1.1.1.1/dns-query` routed via each endpoint's active proxy pool), direct DNS (`local` restricted to CN/LAN/bootstrap), DNS hijacking, and one-click **Daemon** / **Tray Login** reboot persistence.
-
-### 7. Client Configuration (Leak-Free)
-
-```bash
-export http_proxy="http://127.0.0.1:23333"
-export https_proxy="http://127.0.0.1:23333"
-export ALL_PROXY="socks5h://127.0.0.1:23333"   # Use socks5h:// so hostnames resolve remotely
-curl -x socks5h://127.0.0.1:23333 https://api.ipify.org
-```
+- **问：Apple Silicon（M1 / M2 / M3 / M4）Mac 应该选哪个安装包？**
+  答：请直接下载 **`HS-PRX-1.4.0-macos-arm64.dmg`**，主程序与内置 `sing-box` 均为纯原生 `arm64`，体积减半且运行效率最高。
+- **问：如果我隐藏了顶部菜单栏图标，怎么再次打开界面？**
+  答：隐藏顶部菜单栏图标时，程序会自动恢复显示程序坞（Dock）图标并切回独立窗口；你随时可以点击程序坞图标，或在「应用程序」/ 聚焦搜索中打开 **HS-PRX** 唤起界面并重新开启菜单栏图标。
+- **问：为什么某节点 TCP Ping 很快（如 30 ms），但真实延迟显示故障？**
+  答：这表示你的网络到该节点服务器端口是畅通的，问题通常出在 AnyTLS 密码错误、SNI / 证书校验配置不匹配，或该节点服务器自身无法访问探测地址；请核对节点参数或切换备用探测地址。
+- **问：如何确认没有发生 DNS 泄露？**
+  答：确保客户端使用 `http://` 或 **`socks5h://`**（注意末尾的 `h`），通过代理访问 `https://browserleaks.com/dns` 或 `https://ipleak.net`，应仅显示代理出口侧的远端 DoH DNS，不会出现本地宽带运营商 DNS。
+- **问：如何查看运行日志与备份配置？**
+  答：执行 `hs-prx daemon logs` 可查看日志；所有配置均保存在 `~/.config/hs-prx/config.json`（权限 `0600`），仅需备份该文件即可完整迁移所有节点、端口、分流与设置。

@@ -1,0 +1,71 @@
+package app
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func buildMockDNSAnswer(query []byte) []byte {
+	resp := make([]byte, len(query))
+	copy(resp, query)
+	// Set QR=1 (response), RD=1, RA=1, RCODE=0
+	binary.BigEndian.PutUint16(resp[2:4], 0x8180)
+	return resp
+}
+
+func TestRemoteDNSWireProbeAndProviderNames(t *testing.T) {
+	if got := DNSProviderName("https://1.1.1.1/dns-query"); got != "Cloudflare" {
+		t.Fatalf("expected Cloudflare, got %s", got)
+	}
+	if got := DNSProviderName("https://8.8.8.8/dns-query"); got != "Google" {
+		t.Fatalf("expected Google, got %s", got)
+	}
+	if got := DNSProviderName("https://9.9.9.9/dns-query"); got != "Quad9" {
+		t.Fatalf("expected Quad9, got %s", got)
+	}
+	if got := DNSProviderName("https://94.140.14.14/dns-query"); got != "AdGuard" {
+		t.Fatalf("expected AdGuard, got %s", got)
+	}
+
+	// Verify RFC 1035 query & response validation directly.
+	pkt := buildDNSQueryPacket(0x1234, "www.gstatic.com")
+	if len(pkt) < 20 {
+		t.Fatalf("query packet too short: %d", len(pkt))
+	}
+	ans := buildMockDNSAnswer(pkt)
+	if err := validateDNSResponsePacket(ans, 0x1234); err != nil {
+		t.Fatalf("valid DNS answer rejected: %v", err)
+	}
+	if err := validateDNSResponsePacket(ans, 0x9999); err == nil {
+		t.Fatal("expected TxID mismatch error")
+	}
+
+	// Verify DoH HTTP wire-format probe against a real local TLS DoH server (using insecure? Wait: use TCP-53 or HTTP server test).
+	dohSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") != "application/dns-message" {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		q, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/fail" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildMockDNSAnswer(q))
+	}))
+	defer dohSrv.Close()
+
+	ms, err := probeDoHViaProxy(context.Background(), dohSrv.URL+"/dns-query", nil, 3*time.Second, pkt, 0x1234)
+	if err != nil || ms < 1 {
+		t.Fatalf("expected healthy DoH probe, got ms=%d err=%v", ms, err)
+	}
+	if _, err := probeDoHViaProxy(context.Background(), dohSrv.URL+"/fail", nil, 3*time.Second, pkt, 0x1234); err == nil {
+		t.Fatal("expected error on 503 DoH server")
+	}
+}

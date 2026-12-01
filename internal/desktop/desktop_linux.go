@@ -6,15 +6,17 @@ package desktop
 #cgo pkg-config: gtk+-3.0 webkit2gtk-4.1
 #include <stdlib.h>
 
-int hs_prx_linux_run(const char *url, const char *title, int minimized);
-void hs_prx_linux_update_tray(const char *tooltip);
+int hs_prx_linux_run(const char *url, const char *title, int minimized, int hide_taskbar, int hide_tray);
+void hs_prx_linux_update_tray(const char *tooltip, int hide_taskbar, int hide_tray);
 void hs_prx_linux_show_critical(const char *title, const char *message);
 void hs_prx_linux_quit(void);
 */
 import "C"
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"os"
 	"runtime"
 	"sync"
@@ -38,9 +40,16 @@ func Supported() bool {
 	return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
 }
 
+func boolToCInt(v bool) C.int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 func Run(opts Options) error {
 	if !Supported() {
-		return errors.New("no graphical session (DISPLAY / WAYLAND_DISPLAY unset)")
+		return errors.New("未检测到图形桌面会话（DISPLAY / WAYLAND_DISPLAY 未设置）")
 	}
 	runtime.LockOSThread()
 	app.BuildMode = "desktop"
@@ -49,35 +58,47 @@ func Run(opts Options) error {
 	linuxOpts = opts
 	linuxMu.Unlock()
 
+	initDesk := resolveInitialDesktopConfig(opts)
+	watchCtx, watchCancel := context.WithCancel(context.Background())
+	defer watchCancel()
+
 	if opts.Engine != nil {
 		opts.Engine.Notifier().SetCriticalDialogHook(func(title, message string) {
-			cTitle := C.CString(title)
-			cMsg := C.CString(message)
-			defer C.free(unsafe.Pointer(cTitle))
-			defer C.free(unsafe.Pointer(cMsg))
-			C.hs_prx_linux_show_critical(cTitle, cMsg)
+			showLinuxCritical(title, message)
 		})
 		opts.Engine.SetOnChange(func() {
-			pushLinuxTray(opts.Engine)
+			pushLinuxSnapshot(opts.Engine.Status())
 		})
-		go pushLinuxTray(opts.Engine)
+		go pushLinuxSnapshot(opts.Engine.Status())
+	} else if opts.APIURL != "" {
+		go watchAttachedDaemon(watchCtx, opts.APIURL, opts.APIToken,
+			func(snap app.StatusSnapshot) {
+				pushLinuxSnapshot(snap)
+			},
+			func(title, message string) {
+				showLinuxCritical(title, message)
+			},
+			nil,
+		)
 	}
 
 	title := opts.Title
 	if title == "" {
 		title = "HS-PRX"
 	}
-	minimized := C.int(0)
-	if opts.Minimized {
-		minimized = 1
-	}
 	cURL := C.CString(opts.URL)
 	cTitle := C.CString(title)
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cTitle))
 
-	if rc := C.hs_prx_linux_run(cURL, cTitle, minimized); rc != 0 {
-		return errors.New("failed to initialize GTK desktop UI")
+	if rc := C.hs_prx_linux_run(
+		cURL,
+		cTitle,
+		boolToCInt(opts.Minimized),
+		boolToCInt(initDesk.HideDockIcon),
+		boolToCInt(initDesk.HideMenuBarIcon),
+	); rc != 0 {
+		return errors.New("初始化 GTK 桌面界面失败")
 	}
 	return nil
 }
@@ -86,27 +107,41 @@ func Quit() {
 	C.hs_prx_linux_quit()
 }
 
-func pushLinuxTray(eng *app.Engine) {
-	if eng == nil {
-		return
-	}
-	model := BuildTrayModel(eng.Status())
+func showLinuxCritical(title, message string) {
+	cTitle := C.CString(title)
+	cMsg := C.CString(message)
+	defer C.free(unsafe.Pointer(cTitle))
+	defer C.free(unsafe.Pointer(cMsg))
+	C.hs_prx_linux_show_critical(cTitle, cMsg)
+}
+
+func pushLinuxSnapshot(snap app.StatusSnapshot) {
+	model := BuildTrayModel(snap)
 	cTip := C.CString(model.LinesJoined())
 	defer C.free(unsafe.Pointer(cTip))
-	C.hs_prx_linux_update_tray(cTip)
+	C.hs_prx_linux_update_tray(
+		cTip,
+		boolToCInt(model.Desktop.HideDockIcon),
+		boolToCInt(model.Desktop.HideMenuBarIcon),
+	)
 }
 
 //export hsPrxLinuxProbeNow
 func hsPrxLinuxProbeNow() {
 	linuxMu.RLock()
-	eng := linuxOpts.Engine
+	opts := linuxOpts
 	linuxMu.RUnlock()
-	if eng == nil {
+	if opts.Engine != nil {
+		go func() {
+			opts.Engine.ProbeAll()
+		}()
 		return
 	}
-	go func() {
-		eng.ProbeAll()
-	}()
+	if opts.APIURL != "" {
+		go func() {
+			_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodPost, "/api/nodes/probe", map[string]string{}, nil)
+		}()
+	}
 }
 
 //export hsPrxLinuxOnQuit

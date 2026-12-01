@@ -185,6 +185,20 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		t.Fatalf("PUT /api/dns failed: %d", dnsResp.StatusCode)
 	}
 
+	// Verify /api/desktop GET/PUT and safety invariant (HideMenuBarIcon forces HideDockIcon=false & PopoverMode=false).
+	deskResp := authReq(http.MethodPut, "/api/desktop", config.DesktopConfig{
+		PopoverMode:     true,
+		HideDockIcon:    true,
+		HideMenuBarIcon: true,
+		HideStatusBar:   true,
+	})
+	var gotDesk config.DesktopConfig
+	_ = json.NewDecoder(deskResp.Body).Decode(&gotDesk)
+	deskResp.Body.Close()
+	if deskResp.StatusCode != http.StatusOK || !gotDesk.HideMenuBarIcon || gotDesk.HideDockIcon || gotDesk.PopoverMode || !gotDesk.HideStatusBar {
+		t.Fatalf("unexpected desktop safety invariant result: status=%d desk=%+v", deskResp.StatusCode, gotDesk)
+	}
+
 	// Verify CoreBinaryPath cannot be overwritten over HTTP API.
 	updResp := authReq(http.MethodPut, "/api/updates", config.UpdateConfig{
 		CoreAutoUpdate:     true,

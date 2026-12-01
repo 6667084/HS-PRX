@@ -9,7 +9,7 @@ import (
 	"syscall"
 )
 
-var ErrAlreadyRunning = errors.New("another HS-PRX instance is already running")
+var ErrAlreadyRunning = errors.New("已有另一个 HS-PRX 实例正在运行")
 
 type InstanceLock struct {
 	file *os.File

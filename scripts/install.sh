@@ -9,12 +9,12 @@ ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64) ARCH="amd64" ;;
   arm64|aarch64) ARCH="arm64" ;;
-  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+  *) echo "不支持的 CPU 架构：$ARCH" >&2; exit 1 ;;
 esac
 
 TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
 if [ -z "$TAG" ]; then
-  echo "Failed to resolve latest release tag" >&2
+  echo "获取最新版本信息失败，请检查网络连接" >&2
   exit 1
 fi
 VER="${TAG#v}"
@@ -29,7 +29,7 @@ verify_sha256() {
   base="$(basename "$file")"
   expected="$(awk -v f="$base" '$2 == f || $2 == ("*" f) { print $1; exit }' "$sums")"
   if [ -z "$expected" ]; then
-    echo "Warning: checksum entry missing for $base" >&2
+    echo "警告：SHA256SUMS.txt 中未找到 $base 的校验记录" >&2
     return 1
   fi
   if command -v sha256sum >/dev/null 2>&1; then
@@ -37,14 +37,14 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    echo "Neither sha256sum nor shasum found" >&2
+    echo "未找到 sha256sum 或 shasum 校验工具" >&2
     return 1
   fi
   if [ "$actual" != "$expected" ]; then
-    echo "SHA-256 mismatch for $base (got $actual, expected $expected)" >&2
+    echo "SHA-256 校验失败：$base（实得 $actual，期望 $expected）" >&2
     return 1
   fi
-  echo "Verified SHA-256: $base"
+  echo "SHA-256 校验通过：$base"
 }
 
 SUMS_URL="https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt"
@@ -53,12 +53,12 @@ curl -fsSL "$SUMS_URL" -o "$TMP/SHA256SUMS.txt"
 if [ "$OS" = "darwin" ]; then
   ASSET="hs-prx-${VER}-darwin-${ARCH}.tar.gz"
   URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
-  echo "Downloading ${URL}..."
+  echo "正在下载 ${URL}..."
   curl -fsSL "$URL" -o "$TMP/$ASSET"
   verify_sha256 "$TMP/$ASSET" "$TMP/SHA256SUMS.txt"
   tar -xzf "$TMP/$ASSET" -C "$TMP"
   if [ ! -x "$TMP/HS-PRX.app/Contents/MacOS/hs-prx" ]; then
-    echo "Invalid HS-PRX.app bundle in archive" >&2
+    echo "压缩包中的 HS-PRX.app 结构无效" >&2
     exit 1
   fi
   APP_DEST="/Applications/HS-PRX.app"
@@ -77,8 +77,8 @@ if [ "$OS" = "darwin" ]; then
   mv "$STAGE" "$APP_DEST"
   rm -rf "$BACKUP"
   ln -sf "$APP_DEST/Contents/MacOS/hs-prx" "$BIN_DIR/hs-prx"
-  echo "Installed app: $APP_DEST"
-  echo "Linked CLI:    $BIN_DIR/hs-prx"
+  echo "已安装应用：$APP_DEST"
+  echo "已链接命令行：$BIN_DIR/hs-prx"
 elif [ "$OS" = "linux" ]; then
   WANT_DESKTOP=0
   if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
@@ -92,7 +92,7 @@ elif [ "$OS" = "linux" ]; then
     ASSET="hs-prx-${VER}-linux-${ARCH}.tar.gz"
   fi
   URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
-  echo "Downloading ${URL}..."
+  echo "正在下载 ${URL}..."
   curl -fsSL "$URL" -o "$TMP/$ASSET"
   verify_sha256 "$TMP/$ASSET" "$TMP/SHA256SUMS.txt"
   tar -xzf "$TMP/$ASSET" -C "$TMP"
@@ -101,7 +101,7 @@ elif [ "$OS" = "linux" ]; then
   if [ -f "$TMP/sing-box" ]; then
     mkdir -p "$PREFIX_DIR/lib/hs-prx"
     install -m 0755 "$TMP/sing-box" "$PREFIX_DIR/lib/hs-prx/sing-box"
-    echo "Installed core: $PREFIX_DIR/lib/hs-prx/sing-box"
+    echo "已安装内置内核：$PREFIX_DIR/lib/hs-prx/sing-box"
   fi
   if [ -d "$TMP/rules" ]; then
     mkdir -p "$PREFIX_DIR/share/hs-prx/rules"
@@ -109,7 +109,7 @@ elif [ "$OS" = "linux" ]; then
       [ -f "$f" ] || continue
       install -m 0644 "$f" "$PREFIX_DIR/share/hs-prx/rules/$(basename "$f")"
     done
-    echo "Installed rules: $PREFIX_DIR/share/hs-prx/rules"
+    echo "已安装内置规则：$PREFIX_DIR/share/hs-prx/rules"
   fi
   if [ -f "$TMP/hs-prx.desktop" ]; then
     mkdir -p "$HOME/.local/share/applications"
@@ -119,10 +119,10 @@ elif [ "$OS" = "linux" ]; then
     mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
     install -m 0644 "$TMP/hs-prx.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/hs-prx.svg"
   fi
-  echo "Installed CLI: $BIN_DIR/hs-prx"
+  echo "已安装命令行：$BIN_DIR/hs-prx"
 else
-  echo "Unsupported OS: $OS" >&2
+  echo "不支持的操作系统：$OS" >&2
   exit 1
 fi
 
-echo "Done. Ensure ${BIN_DIR} is in your PATH, then run: hs-prx"
+echo "安装完成。请确保 ${BIN_DIR} 已加入 PATH，随后可直接运行：hs-prx"

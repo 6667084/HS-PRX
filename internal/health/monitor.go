@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,12 +27,14 @@ const (
 	maxProbeConcurrency = 16
 )
 
-var ErrCoreNotRunning = errors.New("sing-box core is not running")
+var ErrCoreNotRunning = errors.New("sing-box 内核未运行")
 
 type NodeStatus struct {
 	NodeID           string    `json:"node_id"`
 	Status           string    `json:"status"`
 	LatencyMS        int64     `json:"latency_ms"`
+	TCPPingMS        int64     `json:"tcp_ping_ms"`
+	TCPPingError     string    `json:"tcp_ping_error,omitempty"`
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	ConsecutiveOK    int       `json:"consecutive_ok"`
 	LastError        string    `json:"last_error,omitempty"`
@@ -51,13 +56,50 @@ type Prober interface {
 	Probe(ctx context.Context, nodeID string, probeURL string, timeout time.Duration) (int64, error)
 }
 
+// TCPPinger is optionally implemented by a Prober to measure direct TCP handshake RTT
+// to the upstream AnyTLS server alongside real end-to-end proxy latency.
+type TCPPinger interface {
+	TCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error)
+}
+
 type Switcher interface {
 	SelectOutbound(ctx context.Context, endpointID, nodeID string) error
 }
 
-// SingboxProber probes each AnyTLS node through sing-box's internal authenticated probe inbound.
+// SingboxProber probes each AnyTLS node through sing-box's internal authenticated probe inbound
+// and also measures direct TCP handshake latency to the AnyTLS server.
 type SingboxProber struct {
 	Manager *singbox.Manager
+}
+
+func (p *SingboxProber) TCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error) {
+	return MeasureTCPPing(ctx, server, port, timeout)
+}
+
+// MeasureTCPPing measures the direct TCP 3-way handshake RTT to server:port.
+func MeasureTCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error) {
+	host := strings.TrimSpace(server)
+	if host == "" || port < 1 || port > 65535 {
+		return 0, errors.New("节点地址或端口无效")
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	dialer := &net.Dialer{Timeout: timeout}
+	start := time.Now()
+	conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return 0, err
+	}
+	ms := time.Since(start).Milliseconds()
+	_ = conn.Close()
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nil
 }
 
 func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL string, timeout time.Duration) (int64, error) {
@@ -109,10 +151,10 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 	_ = resp.Body.Close()
 
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return 0, fmt.Errorf("probe read body: %w", readErr)
+		return 0, fmt.Errorf("探测读取响应失败: %w", readErr)
 	}
 	if resp.StatusCode >= 400 {
-		return 0, fmt.Errorf("probe HTTP %d", resp.StatusCode)
+		return 0, fmt.Errorf("探测返回 HTTP %d", resp.StatusCode)
 	}
 	ms := time.Since(start).Milliseconds()
 	if ms < 1 {
@@ -270,13 +312,13 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 	m.mu.RUnlock()
 
 	if !ok {
-		return fmt.Errorf("endpoint %q not found", endpointID)
+		return fmt.Errorf("未找到代理端口 %q", endpointID)
 	}
 	if !nodeOK || !node.Enabled {
-		return fmt.Errorf("node %q not found or disabled", nodeID)
+		return fmt.Errorf("节点 %q 不存在或已停用", nodeID)
 	}
 	if !containsString(ep.NodeIDs, nodeID) {
-		return fmt.Errorf("node %q is not bound to endpoint %q", nodeID, endpointID)
+		return fmt.Errorf("节点 %q 未绑定到端口 %q", nodeID, endpointID)
 	}
 	if m.switcher != nil {
 		if err := m.switcher.SelectOutbound(ctx, endpointID, nodeID); err != nil {
@@ -287,7 +329,7 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 	m.mu.Lock()
 	if m.paused || m.cfgGen != gen {
 		m.mu.Unlock()
-		return errors.New("core reloaded during manual selection; retry")
+		return errors.New("手动切换期间内核已重载，请重试")
 	}
 	st, ok := m.endpoints[endpointID]
 	if !ok {
@@ -303,7 +345,7 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 		st.AllDownAlerted = false
 	}
 	st.LastSwitchAt = time.Now()
-	st.LastSwitchMsg = fmt.Sprintf("manual -> %s", node.Name)
+	st.LastSwitchMsg = fmt.Sprintf("手动切换 → %s", node.Name)
 	cb := m.onStateDelta
 	m.mu.Unlock()
 	if cb != nil {
@@ -368,34 +410,102 @@ func (m *Monitor) Stop() {
 	}
 }
 
-// ProbeNode probes a single node immediately and re-evaluates affected endpoints.
+type probeSample struct {
+	nodeID    string
+	realMS    int64
+	realErr   error
+	tcpTested bool
+	tcpMS     int64
+	tcpErr    error
+}
+
+func (m *Monitor) probeNodePair(ctx context.Context, n config.Node, probeURL string, timeout time.Duration) probeSample {
+	res := probeSample{nodeID: n.ID}
+	pinger, hasTCP := m.prober.(TCPPinger)
+
+	if !hasTCP {
+		res.realMS, res.realErr = m.prober.Probe(ctx, n.ID, probeURL, timeout)
+		return res
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		res.realMS, res.realErr = m.prober.Probe(ctx, n.ID, probeURL, timeout)
+	}()
+	go func() {
+		defer wg.Done()
+		res.tcpTested = true
+		res.tcpMS, res.tcpErr = pinger.TCPPing(ctx, n.Server, n.Port, timeout)
+	}()
+	wg.Wait()
+	return res
+}
+
+// ProbeNode probes a single node immediately (both real proxy latency and direct TCP ping)
+// and re-evaluates affected endpoints.
 func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, error) {
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
 
 	m.mu.RLock()
-	if m.paused {
-		m.mu.RUnlock()
-		return NodeStatus{}, ErrCoreNotRunning
-	}
+	paused := m.paused
 	cfg := m.cfg.Clone()
 	gen := m.cfgGen
 	n, ok := cfg.FindNode(nodeID)
 	m.mu.RUnlock()
 	if !ok {
-		return NodeStatus{}, fmt.Errorf("node %q not found", nodeID)
+		return NodeStatus{}, fmt.Errorf("未找到节点 %q", nodeID)
 	}
 	if !n.Enabled {
-		return NodeStatus{}, fmt.Errorf("node %q is disabled", nodeID)
+		return NodeStatus{}, fmt.Errorf("节点 %q 已停用", nodeID)
 	}
 
 	timeout := time.Duration(cfg.Health.TimeoutMS) * time.Millisecond
-	ms, err := m.prober.Probe(ctx, n.ID, cfg.Health.ProbeURL, timeout)
-	if isIgnorableProbeErr(ctx, err) {
-		return NodeStatus{NodeID: nodeID, Status: StatusUnknown}, err
+	// Even when core is stopped/paused, still allow direct TCP ping so users get immediate reachability feedback.
+	if paused {
+		if pinger, hasTCP := m.prober.(TCPPinger); hasTCP {
+			tcpMS, tcpErr := pinger.TCPPing(ctx, n.Server, n.Port, timeout)
+			m.recordTCPPingResult(n.ID, tcpMS, tcpErr, gen)
+			m.mu.RLock()
+			var st NodeStatus
+			if cur, exists := m.nodes[n.ID]; exists && cur != nil {
+				st = *cur
+			} else {
+				st = NodeStatus{NodeID: n.ID, Status: StatusUnknown}
+			}
+			cb := m.onStateDelta
+			m.mu.RUnlock()
+			if cb != nil {
+				cb()
+			}
+			return st, ErrCoreNotRunning
+		}
+		return NodeStatus{}, ErrCoreNotRunning
 	}
 
-	m.recordProbeResult(n.ID, ms, err, cfg.Health, gen)
+	sample := m.probeNodePair(ctx, n, cfg.Health.ProbeURL, timeout)
+	if isIgnorableProbeErr(ctx, sample.realErr) {
+		if sample.tcpTested {
+			m.recordTCPPingResult(n.ID, sample.tcpMS, sample.tcpErr, gen)
+		}
+		m.mu.RLock()
+		var st NodeStatus
+		if cur, exists := m.nodes[n.ID]; exists && cur != nil {
+			st = *cur
+		} else {
+			st = NodeStatus{NodeID: n.ID, Status: StatusUnknown}
+		}
+		cb := m.onStateDelta
+		m.mu.RUnlock()
+		if cb != nil {
+			cb()
+		}
+		return st, sample.realErr
+	}
+
+	m.recordProbeResult(sample, cfg.Health, gen)
 	m.evaluateEndpoints(ctx, gen)
 
 	m.mu.RLock()
@@ -410,10 +520,11 @@ func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, err
 	if cb != nil {
 		cb()
 	}
-	return st, err
+	return st, sample.realErr
 }
 
-// ProbeAll probes every enabled node with bounded concurrency and evaluates failover/recovery.
+// ProbeAll probes every enabled node (real proxy latency + direct TCP ping) with bounded concurrency
+// and evaluates failover/recovery.
 func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
@@ -438,28 +549,22 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 	}
 
 	timeout := time.Duration(cfg.Health.TimeoutMS) * time.Millisecond
-	type res struct {
-		id  string
-		ms  int64
-		err error
-	}
-	results := make([]res, len(enabled))
+	results := make([]probeSample, len(enabled))
 	sem := make(chan struct{}, maxProbeConcurrency)
 	var wg sync.WaitGroup
 	for i, n := range enabled {
 		wg.Add(1)
-		go func(idx int, nodeID string) {
+		go func(idx int, node config.Node) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				results[idx] = res{id: nodeID, err: ctx.Err()}
+				results[idx] = probeSample{nodeID: node.ID, realErr: ctx.Err()}
 				return
 			}
-			ms, err := m.prober.Probe(ctx, nodeID, cfg.Health.ProbeURL, timeout)
-			results[idx] = res{id: nodeID, ms: ms, err: err}
-		}(i, n.ID)
+			results[idx] = m.probeNodePair(ctx, node, cfg.Health.ProbeURL, timeout)
+		}(i, n)
 	}
 	wg.Wait()
 
@@ -468,19 +573,26 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 		return m.NodeStatuses()
 	}
 
-	appliedAny := false
+	appliedReal := false
+	appliedTCP := false
 	for _, r := range results {
-		if isIgnorableProbeErr(ctx, r.err) {
+		if isIgnorableProbeErr(ctx, r.realErr) {
+			if r.tcpTested && ctx.Err() == nil {
+				m.recordTCPPingResult(r.nodeID, r.tcpMS, r.tcpErr, gen)
+				appliedTCP = true
+			}
 			continue
 		}
-		m.recordProbeResult(r.id, r.ms, r.err, cfg.Health, gen)
-		appliedAny = true
+		m.recordProbeResult(r, cfg.Health, gen)
+		appliedReal = true
 	}
-	if !appliedAny {
+	if !appliedReal && !appliedTCP {
 		return m.NodeStatuses()
 	}
 
-	m.evaluateEndpoints(ctx, gen)
+	if appliedReal {
+		m.evaluateEndpoints(ctx, gen)
+	}
 
 	m.mu.RLock()
 	cb := m.onStateDelta
@@ -501,13 +613,33 @@ func isIgnorableProbeErr(ctx context.Context, err error) bool {
 	return errors.Is(err, ErrCoreNotRunning) || errors.Is(err, context.Canceled)
 }
 
-func (m *Monitor) recordProbeResult(nodeID string, latencyMS int64, err error, hcfg config.HealthConfig, expectedGen uint64) {
+func (m *Monitor) recordTCPPingResult(nodeID string, tcpMS int64, tcpErr error, expectedGen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cfgGen != expectedGen {
+		return
+	}
+	st, ok := m.nodes[nodeID]
+	if !ok || st == nil {
+		return
+	}
+	st.LastCheckedAt = time.Now()
+	if tcpErr == nil {
+		st.TCPPingMS = tcpMS
+		st.TCPPingError = ""
+	} else {
+		st.TCPPingMS = 0
+		st.TCPPingError = formatProbeErrorZH(tcpErr, true)
+	}
+}
+
+func (m *Monitor) recordProbeResult(sample probeSample, hcfg config.HealthConfig, expectedGen uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.paused || m.cfgGen != expectedGen {
 		return
 	}
-	st, ok := m.nodes[nodeID]
+	st, ok := m.nodes[sample.nodeID]
 	if !ok || st == nil {
 		// Node was deleted concurrently; never resurrect it.
 		return
@@ -515,10 +647,20 @@ func (m *Monitor) recordProbeResult(nodeID string, latencyMS int64, err error, h
 	now := time.Now()
 	st.LastCheckedAt = now
 
-	if err == nil {
+	if sample.tcpTested {
+		if sample.tcpErr == nil {
+			st.TCPPingMS = sample.tcpMS
+			st.TCPPingError = ""
+		} else {
+			st.TCPPingMS = 0
+			st.TCPPingError = formatProbeErrorZH(sample.tcpErr, true)
+		}
+	}
+
+	if sample.realErr == nil {
 		st.ConsecutiveFails = 0
 		st.ConsecutiveOK++
-		st.LatencyMS = latencyMS
+		st.LatencyMS = sample.realMS
 		st.LastError = ""
 		st.LastOKAt = now
 
@@ -531,13 +673,47 @@ func (m *Monitor) recordProbeResult(nodeID string, latencyMS int64, err error, h
 	st.ConsecutiveOK = 0
 	st.ConsecutiveFails++
 	st.LatencyMS = 0
-	st.LastError = err.Error()
+	st.LastError = formatProbeErrorZH(sample.realErr, false)
 	// Hysteresis protection: a node already marked Down MUST stay Down until RecoverThreshold
 	// consecutive successes are reached (never downgrade Down -> Degraded on intermittent flap).
 	if st.Status == StatusDown || st.ConsecutiveFails >= hcfg.FailThreshold {
 		st.Status = StatusDown
 	} else {
 		st.Status = StatusDegraded
+	}
+}
+
+func formatProbeErrorZH(err error, isTCP bool) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrCoreNotRunning) {
+		return "sing-box 内核未运行"
+	}
+	low := strings.ToLower(err.Error())
+	prefix := ""
+	if isTCP {
+		prefix = "TCP "
+	}
+	switch {
+	case strings.Contains(low, "context deadline exceeded"), strings.Contains(low, "client.timeout"), strings.Contains(low, "i/o timeout"):
+		return prefix + "连接超时"
+	case strings.Contains(low, "connection refused"):
+		return prefix + "连接被拒绝"
+	case strings.Contains(low, "no such host"):
+		return prefix + "域名解析失败"
+	case strings.Contains(low, "network is unreachable"), strings.Contains(low, "no route to host"):
+		return prefix + "网络不可达"
+	case strings.Contains(low, "connection reset"):
+		return prefix + "连接被重置"
+	case strings.Contains(low, "tls:"), strings.Contains(low, "x509:"), strings.Contains(low, "certificate"):
+		return "TLS 握手或证书校验失败"
+	case strings.Contains(low, "eof"):
+		return "连接断开（请检查密码或 TLS 配置）"
+	case strings.Contains(low, "proxyconnect"):
+		return "代理通道连接失败"
+	default:
+		return err.Error()
 	}
 }
 
@@ -666,7 +842,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 					shouldAlert = true
 				}
 				st.LastSwitchAt = time.Now()
-				st.LastSwitchMsg = "all nodes down"
+				st.LastSwitchMsg = "全部节点故障"
 			}
 			m.mu.Unlock()
 
@@ -747,29 +923,17 @@ func (m *Monitor) nodeStatusLocked(nodeID string) string {
 	return StatusUnknown
 }
 
-func formatFailoverMessage(lang string, ep config.Endpoint, fromName, toName string) (string, string) {
-	if lang == "en" {
-		return fmt.Sprintf("HS-PRX Failover (:%d)", ep.Port),
-			fmt.Sprintf("Endpoint %s (:%d): %s failed, switched to %s", ep.Name, ep.Port, fromName, toName)
-	}
+func formatFailoverMessage(_ string, ep config.Endpoint, fromName, toName string) (string, string) {
 	return fmt.Sprintf("HS-PRX 节点故障转移 (:%d)", ep.Port),
 		fmt.Sprintf("端口 %s (:%d)：节点 %s 故障，已自动切换至 %s", ep.Name, ep.Port, fromName, toName)
 }
 
-func formatRecoveredMessage(lang string, ep config.Endpoint, fromName, toName string) (string, string) {
-	if lang == "en" {
-		return fmt.Sprintf("HS-PRX Node Recovered (:%d)", ep.Port),
-			fmt.Sprintf("Endpoint %s (:%d): higher-priority node %s recovered (from %s)", ep.Name, ep.Port, toName, fromName)
-	}
+func formatRecoveredMessage(_ string, ep config.Endpoint, fromName, toName string) (string, string) {
 	return fmt.Sprintf("HS-PRX 节点已自动恢复 (:%d)", ep.Port),
 		fmt.Sprintf("端口 %s (:%d)：高优先级节点 %s 已恢复，已从 %s 自动切回", ep.Name, ep.Port, toName, fromName)
 }
 
-func formatAllDownMessage(lang string, ep config.Endpoint) (string, string) {
-	if lang == "en" {
-		return fmt.Sprintf("HS-PRX Critical: All Nodes Down (:%d)", ep.Port),
-			fmt.Sprintf("Endpoint %s (:%d) has no healthy AnyTLS nodes remaining. Check upstream servers or network.", ep.Name, ep.Port)
-	}
+func formatAllDownMessage(_ string, ep config.Endpoint) (string, string) {
 	return fmt.Sprintf("HS-PRX 严重告警：全部节点故障 (:%d)", ep.Port),
 		fmt.Sprintf("端口 %s (:%d) 绑定的全部 AnyTLS 节点均已故障，请检查节点状态或网络连接。", ep.Name, ep.Port)
 }

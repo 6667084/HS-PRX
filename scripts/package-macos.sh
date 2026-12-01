@@ -2,9 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.2.0}"
+VERSION="${VERSION:-1.2.1}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 ARCH_ONLY="${ARCH_ONLY:-}" # Optional: arm64 | amd64 to build only a single-arch .dmg + .tar.gz
+MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+export MACOSX_DEPLOYMENT_TARGET
 
 mkdir -p "$DIST_DIR"
 WORK="$(mktemp -d)"
@@ -70,7 +72,7 @@ EOF
   <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
   <volume-check>
     <allowed-os-versions>
-      <os-version min="12.0"/>
+      <os-version min="${MACOSX_DEPLOYMENT_TARGET}"/>
     </allowed-os-versions>
   </volume-check>
   <choices-outline>
@@ -119,7 +121,8 @@ lipo -create -output "$UNI_APP/Contents/MacOS/hs-prx" \
   "$ARM_APP/Contents/MacOS/hs-prx" \
   "$AMD_APP/Contents/MacOS/hs-prx"
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$UNI_APP" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$UNI_APP"
+  codesign --verify --deep --strict "$UNI_APP"
 fi
 echo "Built Universal App: $UNI_APP"
 

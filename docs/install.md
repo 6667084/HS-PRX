@@ -95,23 +95,23 @@ HS-PRX 为 Linux 提供两种发行变体（同一台机器二选一，包管理
 ```bash
 # 桌面环境（自动安装 libgtk-3 与 libwebkit2gtk-4.1 依赖）
 sudo apt update
-sudo apt install ./hs-prx-desktop_1.2.0_amd64.deb    # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx-desktop_1.2.1_amd64.deb    # ARM64 请换为 arm64.deb
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo apt install ./hs-prx_1.2.0_amd64.deb            # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx_1.2.1_amd64.deb            # ARM64 请换为 arm64.deb
 ```
 
 #### Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE（`.rpm`）
 
 ```bash
 # 桌面环境（Fedora / RHEL / Rocky）
-sudo dnf install ./hs-prx-desktop-1.2.0-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-desktop-1.2.1-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo dnf install ./hs-prx-1.2.0-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-1.2.1-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
 
 # openSUSE 用户可使用 zypper
-sudo zypper install --allow-unsigned-rpm ./hs-prx-1.2.0-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./hs-prx-1.2.1-1.x86_64.rpm
 ```
 
 #### Linux 配置系统重启自动启动
@@ -185,16 +185,16 @@ shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 
 ```bash
 # Apple Silicon M 系列 Mac：仅快速产出纯原生 arm64.dmg 与 tar.gz
-VERSION=1.2.0 make package-macos-arm64
+VERSION=1.2.1 make package-macos-arm64
 
 # macOS 全量：产出 arm64/amd64/universal .dmg、universal .pkg 与 .tar.gz
-VERSION=1.2.0 make package-macos
+VERSION=1.2.1 make package-macos
 
 # macOS 或 Linux：交叉编译并打包 Linux 无头版 .deb / .rpm / .tar.gz（amd64 + arm64）
-VERSION=1.2.0 make package-linux-headless
+VERSION=1.2.1 make package-linux-headless
 
 # Linux（需 libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config + nfpm）：产出桌面版 + 无头版 .deb / .rpm
-VERSION=1.2.0 make package-linux
+VERSION=1.2.1 make package-linux
 ```
 
 所有生成的安装包均输出至项目根目录的 `dist/` 文件夹。
@@ -232,13 +232,13 @@ Choose either **`hs-prx-desktop`** (GTK3 + WebKitGTK 4.1 tray app, desktop entry
 
 - **Debian / Ubuntu (`.deb`)**:
   ```bash
-  sudo apt install ./hs-prx-desktop_1.2.0_amd64.deb   # Desktop
-  sudo apt install ./hs-prx_1.2.0_amd64.deb           # Headless server
+  sudo apt install ./hs-prx-desktop_1.2.1_amd64.deb   # Desktop
+  sudo apt install ./hs-prx_1.2.1_amd64.deb           # Headless server
   ```
 - **Fedora / RHEL / Rocky / openSUSE (`.rpm`)**:
   ```bash
-  sudo dnf install ./hs-prx-desktop-1.2.0-1.x86_64.rpm   # Desktop
-  sudo dnf install ./hs-prx-1.2.0-1.x86_64.rpm           # Headless server
+  sudo dnf install ./hs-prx-desktop-1.2.1-1.x86_64.rpm   # Desktop
+  sudo dnf install ./hs-prx-1.2.1-1.x86_64.rpm           # Headless server
   ```
 - **Auto-Start on Reboot**:
   ```bash

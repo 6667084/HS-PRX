@@ -1,4 +1,5 @@
-VERSION ?= 1.2.0
+VERSION ?= 1.2.1
+MACOSX_DEPLOYMENT_TARGET ?= 12.0
 LDFLAGS := -s -w -X github.com/6667084/HS-PRX/internal/app.Version=$(VERSION)
 
 .PHONY: all build build-desktop build-headless build-linux-desktop build-linux-headless app-macos package-macos package-macos-arm64 package-linux-headless package-linux test vet clean
@@ -9,7 +10,7 @@ build:
 	go build -ldflags "$(LDFLAGS)" -o dist/hs-prx ./cmd/hs-prx
 
 build-desktop:
-	CGO_ENABLED=1 go build -tags desktop -ldflags "$(LDFLAGS) -X github.com/6667084/HS-PRX/internal/app.BuildMode=desktop" -o dist/hs-prx-desktop ./cmd/hs-prx
+	MACOSX_DEPLOYMENT_TARGET=$(MACOSX_DEPLOYMENT_TARGET) CGO_ENABLED=1 go build -tags desktop -ldflags "$(LDFLAGS) -X github.com/6667084/HS-PRX/internal/app.BuildMode=desktop" -o dist/hs-prx-desktop ./cmd/hs-prx
 
 build-headless:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS) -X github.com/6667084/HS-PRX/internal/app.BuildMode=headless" -o dist/hs-prx ./cmd/hs-prx

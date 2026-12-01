@@ -2,11 +2,36 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.2.0}"
+VERSION="${VERSION:-1.2.1}"
 GOARCH="${GOARCH:-$(go env GOARCH)}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_DIR="${APP_DIR:-$DIST_DIR/HS-PRX.app}"
 CREATE_TARBALL="${CREATE_TARBALL:-1}"
+MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+export MACOSX_DEPLOYMENT_TARGET
+
+verify_macos_minos() {
+  local bin="$1"
+  local expected="$2"
+  local found
+  found="$(otool -arch all -l "$bin" | awk '
+    /cmd LC_BUILD_VERSION/ { mode="bv"; next }
+    /cmd LC_VERSION_MIN_MACOSX/ { mode="vm"; next }
+    mode=="bv" && /^[[:space:]]*minos[[:space:]]+/ { print $2; mode=""; next }
+    mode=="vm" && /^[[:space:]]*version[[:space:]]+/ { print $2; mode=""; next }
+  ')"
+  if [ -z "$found" ]; then
+    echo "Error: could not determine macOS minos version from $bin" >&2
+    exit 1
+  fi
+  while IFS= read -r ver; do
+    if [ "$ver" != "$expected" ] && [ "$ver" != "${expected}.0" ]; then
+      echo "Error: $bin targets macOS $ver, expected $expected (set MACOSX_DEPLOYMENT_TARGET)" >&2
+      exit 1
+    fi
+  done <<< "$found"
+  echo "Verified Mach-O minos=${expected} for $bin"
+}
 
 build_icns() {
   local src_png="$ROOT_DIR/assets/icon-1024.png"
@@ -45,29 +70,40 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 LDFLAGS="-s -w -X github.com/6667084/HS-PRX/internal/app.Version=${VERSION} -X github.com/6667084/HS-PRX/internal/app.BuildMode=desktop"
 
 if [ "$GOARCH" = "universal" ]; then
-  echo "Building HS-PRX macOS universal desktop binary (arm64 + amd64)..."
+  echo "Building HS-PRX macOS universal desktop binary (arm64 + amd64, minOS ${MACOSX_DEPLOYMENT_TARGET})..."
   TMP_BIN="$(mktemp -d)"
   trap 'rm -rf "$TMP_BIN"' EXIT
   (
     cd "$ROOT_DIR"
-    CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 CGO_CFLAGS="-arch arm64 -O2" CGO_LDFLAGS="-arch arm64" \
+    MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+      CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
+      CGO_CFLAGS="-arch arm64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET} -O2" \
+      CGO_LDFLAGS="-arch arm64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}" \
       go build -trimpath -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-arm64" ./cmd/hs-prx
-    CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64 -O2" CGO_LDFLAGS="-arch x86_64" \
+    MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+      CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 \
+      CGO_CFLAGS="-arch x86_64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET} -O2" \
+      CGO_LDFLAGS="-arch x86_64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}" \
       go build -trimpath -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-amd64" ./cmd/hs-prx
   )
   lipo -create -output "$APP_DIR/Contents/MacOS/hs-prx" "$TMP_BIN/hs-prx-arm64" "$TMP_BIN/hs-prx-amd64"
 else
-  echo "Building HS-PRX macOS desktop binary (${GOARCH})..."
+  echo "Building HS-PRX macOS desktop binary (${GOARCH}, minOS ${MACOSX_DEPLOYMENT_TARGET})..."
   C_ARCH="$GOARCH"
   if [ "$GOARCH" = "amd64" ]; then
     C_ARCH="x86_64"
   fi
   (
     cd "$ROOT_DIR"
-    CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" CGO_CFLAGS="-arch ${C_ARCH} -O2" CGO_LDFLAGS="-arch ${C_ARCH}" \
+    MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+      CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" \
+      CGO_CFLAGS="-arch ${C_ARCH} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET} -O2" \
+      CGO_LDFLAGS="-arch ${C_ARCH} -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}" \
       go build -trimpath -tags desktop -ldflags "$LDFLAGS" -o "$APP_DIR/Contents/MacOS/hs-prx" ./cmd/hs-prx
   )
 fi
+
+verify_macos_minos "$APP_DIR/Contents/MacOS/hs-prx" "$MACOSX_DEPLOYMENT_TARGET"
 
 build_icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
@@ -90,12 +126,16 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>hs-prx</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
+  <key>NSPrincipalClass</key>
+  <string>NSApplication</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>${MACOSX_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSAppTransportSecurity</key>
@@ -107,9 +147,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc codesign so macOS Gatekeeper / local launch runs smoothly.
+# Validate Info.plist and ad-hoc codesign so macOS Gatekeeper / local launch runs smoothly.
+if command -v plutil >/dev/null 2>&1; then
+  plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
+fi
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$APP_DIR"
+  codesign --verify --deep --strict "$APP_DIR"
 fi
 
 if [ "$CREATE_TARBALL" = "1" ] && [ "$GOARCH" != "universal" ]; then

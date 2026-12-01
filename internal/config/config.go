@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/6667084/HS-PRX/internal/geoip"
 )
 
 const (
@@ -51,6 +53,7 @@ type Config struct {
 	Language  string        `json:"language"`
 	API       APIConfig     `json:"api"`
 	Desktop   DesktopConfig `json:"desktop"`
+	Groups    []NodeGroup   `json:"groups"`
 	Nodes     []Node        `json:"nodes"`
 	Endpoints []Endpoint    `json:"endpoints"`
 	Routing   RoutingConfig `json:"routing"`
@@ -58,6 +61,11 @@ type Config struct {
 	Health    HealthConfig  `json:"health"`
 	Alerts    AlertConfig   `json:"alerts"`
 	Updates   UpdateConfig  `json:"updates"`
+}
+
+type NodeGroup struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 type DesktopConfig struct {
@@ -70,9 +78,44 @@ type DesktopConfig struct {
 type APIConfig struct {
 	Listen        string `json:"listen"`
 	Token         string `json:"token,omitempty"`
+	WebUIEnabled  *bool  `json:"web_ui_enabled,omitempty"`
 	WebUIDisabled bool   `json:"web_ui_disabled,omitempty"`
 	WebUsername   string `json:"web_username,omitempty"`
 	WebPassword   string `json:"web_password,omitempty"`
+}
+
+// IsWebUIEnabled reports whether external browser access to the Web Management UI is enabled.
+// Explicit WebUIEnabled takes precedence, followed by legacy WebUIDisabled, explicit remote
+// Web credentials / non-loopback listen, and finally platform default (OFF on macOS, ON on Linux).
+func (a APIConfig) IsWebUIEnabled() bool {
+	if a.WebUIEnabled != nil {
+		return *a.WebUIEnabled
+	}
+	if a.WebUIDisabled {
+		return false
+	}
+	if a.HasWebCredentials() {
+		return true
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(a.Listen)); err == nil {
+		host = strings.Trim(host, "[]")
+		if host == "" {
+			return true
+		}
+		if host != "localhost" {
+			if addr, parseErr := netip.ParseAddr(host); parseErr == nil && !addr.Unmap().IsLoopback() {
+				return true
+			}
+		}
+	}
+	return runtime.GOOS != "darwin"
+}
+
+// SetWebUIEnabled explicitly enables or disables the external Web Management UI.
+func (a *APIConfig) SetWebUIEnabled(enabled bool) {
+	v := enabled
+	a.WebUIEnabled = &v
+	a.WebUIDisabled = !enabled
 }
 
 func (a APIConfig) HasWebCredentials() bool {
@@ -86,6 +129,8 @@ func (a APIConfig) HasAuth() bool {
 type Node struct {
 	ID                       string   `json:"id"`
 	Name                     string   `json:"name"`
+	GroupID                  string   `json:"group_id,omitempty"`
+	CountryCode              string   `json:"country_code,omitempty"`
 	Server                   string   `json:"server"`
 	Port                     int      `json:"port"`
 	Password                 string   `json:"password"`
@@ -106,6 +151,7 @@ type Endpoint struct {
 	Listen   string     `json:"listen"`   // 127.0.0.1 | 0.0.0.0 | custom IP
 	Port     int        `json:"port"`
 	Auth     AuthConfig `json:"auth"`
+	GroupID  string     `json:"group_id,omitempty"`
 	NodeIDs  []string   `json:"node_ids"`
 	Enabled  bool       `json:"enabled"`
 }
@@ -231,7 +277,8 @@ func DefaultConfig() Config {
 			HideMenuBarIcon: false,
 			HideStatusBar:   false,
 		},
-		Nodes: []Node{},
+		Groups: []NodeGroup{},
+		Nodes:  []Node{},
 		Endpoints: []Endpoint{
 			{
 				ID:       "ep-default",
@@ -332,10 +379,26 @@ func (c *Config) Normalize() {
 	if c.API.WebPassword != "" && c.API.WebUsername == "" {
 		c.API.WebUsername = "admin"
 	}
+	if c.API.WebUIEnabled != nil {
+		c.API.WebUIDisabled = !*c.API.WebUIEnabled
+	} else if c.API.WebUIDisabled {
+		v := false
+		c.API.WebUIEnabled = &v
+	}
 	// Safety invariant: never hide both the top menu bar icon and Dock icon simultaneously.
 	if c.Desktop.HideMenuBarIcon {
 		c.Desktop.HideDockIcon = false
 		c.Desktop.PopoverMode = false
+	}
+	if c.Groups == nil {
+		c.Groups = []NodeGroup{}
+	}
+	for i := range c.Groups {
+		c.Groups[i].ID = strings.TrimSpace(c.Groups[i].ID)
+		if c.Groups[i].ID == "" {
+			c.Groups[i].ID = NewID("grp")
+		}
+		c.Groups[i].Name = strings.TrimSpace(c.Groups[i].Name)
 	}
 	if c.Nodes == nil {
 		c.Nodes = []Node{}
@@ -349,6 +412,12 @@ func (c *Config) Normalize() {
 			c.Nodes[i].ID = NewID("node")
 		}
 		c.Nodes[i].Name = strings.TrimSpace(c.Nodes[i].Name)
+		c.Nodes[i].GroupID = strings.TrimSpace(c.Nodes[i].GroupID)
+		cc := strings.ToUpper(strings.TrimSpace(c.Nodes[i].CountryCode))
+		if cc == "UK" {
+			cc = "GB"
+		}
+		c.Nodes[i].CountryCode = cc
 		c.Nodes[i].Server = strings.TrimSpace(c.Nodes[i].Server)
 		c.Nodes[i].SNI = strings.TrimSpace(c.Nodes[i].SNI)
 		if c.Nodes[i].Port == 0 {
@@ -378,10 +447,15 @@ func (c *Config) Normalize() {
 		if !c.Endpoints[i].Auth.Enabled {
 			c.Endpoints[i].Auth.Password = ""
 		}
-		if c.Endpoints[i].NodeIDs == nil {
+		c.Endpoints[i].GroupID = strings.TrimSpace(c.Endpoints[i].GroupID)
+		if c.Endpoints[i].GroupID != "" {
 			c.Endpoints[i].NodeIDs = []string{}
+		} else {
+			if c.Endpoints[i].NodeIDs == nil {
+				c.Endpoints[i].NodeIDs = []string{}
+			}
+			c.Endpoints[i].NodeIDs = dedupeStrings(c.Endpoints[i].NodeIDs)
 		}
-		c.Endpoints[i].NodeIDs = dedupeStrings(c.Endpoints[i].NodeIDs)
 	}
 	if c.Routing.Mode == "" {
 		c.Routing.Mode = RouteBypassCN
@@ -463,6 +537,26 @@ func (c Config) Validate() error {
 		return fmt.Errorf("管理 API 监听全部网卡（%s）时必须配置 Web 账号密码或 api.token", c.API.Listen)
 	}
 
+	groupSet := make(map[string]struct{}, len(c.Groups))
+	groupNames := make(map[string]struct{}, len(c.Groups))
+	for _, g := range c.Groups {
+		if g.ID == "" {
+			return errors.New("节点分组 ID 不能为空")
+		}
+		if _, dup := groupSet[g.ID]; dup {
+			return fmt.Errorf("节点分组 ID 重复：%q", g.ID)
+		}
+		groupSet[g.ID] = struct{}{}
+		if g.Name == "" {
+			return fmt.Errorf("节点分组 %q 名称不能为空", g.ID)
+		}
+		nameKey := strings.ToLower(g.Name)
+		if _, dup := groupNames[nameKey]; dup {
+			return fmt.Errorf("节点分组名称重复：%q", g.Name)
+		}
+		groupNames[nameKey] = struct{}{}
+	}
+
 	nodeSet := make(map[string]struct{}, len(c.Nodes))
 	for _, n := range c.Nodes {
 		if n.ID == "" {
@@ -472,6 +566,14 @@ func (c Config) Validate() error {
 			return fmt.Errorf("节点 ID 重复：%q", n.ID)
 		}
 		nodeSet[n.ID] = struct{}{}
+		if n.GroupID != "" {
+			if _, ok := groupSet[n.GroupID]; !ok {
+				return fmt.Errorf("节点 %q 引用了不存在的分组 %q", n.ID, n.GroupID)
+			}
+		}
+		if n.CountryCode != "" && geoip.NormalizeCountryCode(n.CountryCode) == "" {
+			return fmt.Errorf("节点 %q 的国家代码无效：%q（请填写 2 位 ISO 国家代码，如 US、HK、JP）", n.ID, n.CountryCode)
+		}
 		if n.Server == "" {
 			return fmt.Errorf("节点 %q 缺少服务器地址", n.ID)
 		}
@@ -535,6 +637,11 @@ func (c Config) Validate() error {
 			}
 			if ep.Auth.Password == "" {
 				return fmt.Errorf("代理端口 %q 开启认证后必须填写密码", ep.ID)
+			}
+		}
+		if ep.GroupID != "" {
+			if _, ok := groupSet[ep.GroupID]; !ok {
+				return fmt.Errorf("代理端口 %q 引用了不存在的节点分组 %q", ep.ID, ep.GroupID)
 			}
 		}
 		for _, nid := range ep.NodeIDs {
@@ -704,6 +811,40 @@ func (c Config) Redacted() Config {
 		cp.Endpoints[i].Auth.Password = ""
 	}
 	return cp
+}
+
+func (c Config) FindGroup(id string) (NodeGroup, bool) {
+	for _, g := range c.Groups {
+		if g.ID == id {
+			return g, true
+		}
+	}
+	return NodeGroup{}, false
+}
+
+// GroupNodeIDs returns the ordered node IDs belonging to groupID, following Config.Nodes order.
+func (c Config) GroupNodeIDs(groupID string) []string {
+	if groupID == "" {
+		return []string{}
+	}
+	out := make([]string, 0)
+	for _, n := range c.Nodes {
+		if n.GroupID == groupID {
+			out = append(out, n.ID)
+		}
+	}
+	return out
+}
+
+// EffectiveEndpointNodeIDs resolves the ordered node IDs routed by ep.
+// When ep.GroupID is specified, it follows the group's ordered nodes; otherwise it uses ep.NodeIDs.
+func (c Config) EffectiveEndpointNodeIDs(ep Endpoint) []string {
+	if ep.GroupID != "" {
+		return c.GroupNodeIDs(ep.GroupID)
+	}
+	out := make([]string, len(ep.NodeIDs))
+	copy(out, ep.NodeIDs)
+	return out
 }
 
 func (c Config) FindNode(id string) (Node, bool) {

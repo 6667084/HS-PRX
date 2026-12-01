@@ -206,3 +206,58 @@ func TestCompileRemoteDNSDoH3AndCustomCache(t *testing.T) {
 		t.Fatalf("expected h3 remote DNS server detoured via pool-ep-default, got %v", dnsObj["servers"])
 	}
 }
+
+func TestCompileEndpointBoundToNodeGroupFollowsGroupOrder(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Groups = []config.NodeGroup{
+		{ID: "grp-us", Name: "US"},
+		{ID: "grp-jp", Name: "JP"},
+	}
+	cfg.Nodes = []config.Node{
+		{ID: "us-2", Name: "US-2", GroupID: "grp-us", Server: "us2.example.com", Port: 443, Password: "p", Enabled: true},
+		{ID: "jp-1", Name: "JP-1", GroupID: "grp-jp", Server: "jp1.example.com", Port: 443, Password: "p", Enabled: true},
+		{ID: "us-1", Name: "US-1", GroupID: "grp-us", Server: "us1.example.com", Port: 443, Password: "p", Enabled: true},
+		{ID: "us-off", Name: "US-Off", GroupID: "grp-us", Server: "usoff.example.com", Port: 443, Password: "p", Enabled: false},
+	}
+	cfg.Endpoints = []config.Endpoint{
+		{
+			ID: "ep-us", Name: "美国专用口", Protocol: config.ProtocolMixed,
+			Listen: "127.0.0.1", Port: 23333, GroupID: "grp-us", Enabled: true,
+		},
+	}
+
+	raw, meta, err := Compile(CompileOptions{
+		Config:      cfg,
+		RulesDir:    t.TempDir(),
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+		ProbeAddr:   "127.0.0.1:19091",
+		ProbeSecret: "psec",
+	})
+	if err != nil {
+		t.Fatalf("Compile group-bound endpoint failed: %v", err)
+	}
+	gotNodes := meta.EndpointNodes["ep-us"]
+	if len(gotNodes) != 2 || gotNodes[0] != "us-2" || gotNodes[1] != "us-1" {
+		t.Fatalf("expected group order [us-2 us-1], got %v", gotNodes)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	foundPool := false
+	for _, item := range doc["outbounds"].([]any) {
+		ob := item.(map[string]any)
+		if ob["tag"] == "pool-ep-us" {
+			foundPool = true
+			outs := ob["outbounds"].([]any)
+			if len(outs) != 2 || outs[0] != "node-us-2" || outs[1] != "node-us-1" || ob["default"] != "node-us-2" {
+				t.Fatalf("unexpected group selector outbounds=%v default=%v", outs, ob["default"])
+			}
+		}
+	}
+	if !foundPool {
+		t.Fatalf("pool-ep-us not found")
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/daemon"
 	"github.com/6667084/HS-PRX/internal/geoip"
 	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
@@ -22,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.7.2"
+	Version   = "1.8.0"
 	BuildMode = "cli"
 )
 
@@ -32,6 +33,13 @@ const (
 	stableUptimeReset     = 60 * time.Second
 )
 
+type RuntimeCapabilities struct {
+	DesktopUI           bool `json:"desktop_ui"`
+	WebDaemonSystem     bool `json:"web_daemon_system"`
+	NativeNotifications bool `json:"native_notifications"`
+	CriticalPopupDialog bool `json:"critical_popup_dialog"`
+}
+
 type StatusSnapshot struct {
 	Version                string                `json:"version"`
 	BuildMode              string                `json:"build_mode"`
@@ -40,14 +48,17 @@ type StatusSnapshot struct {
 	Language               string                `json:"language"`
 	APIListen              string                `json:"api_listen,omitempty"`
 	TokenProtected         bool                  `json:"token_protected,omitempty"`
+	WebUIEnabled           bool                  `json:"web_ui_enabled"`
 	WebAuthEnabled         bool                  `json:"web_auth_enabled,omitempty"`
 	WebUsername            string                `json:"web_username,omitempty"`
 	WebUIDisabled          bool                  `json:"web_ui_disabled,omitempty"`
+	Capabilities           RuntimeCapabilities   `json:"capabilities"`
 	Desktop                config.DesktopConfig  `json:"desktop"`
 	Core                   singbox.Status        `json:"core"`
 	Routing                config.RoutingConfig  `json:"routing"`
 	DNS                    config.DNSConfig      `json:"dns"`
 	DNSStatus              []DNSServerStatus     `json:"dns_status,omitempty"`
+	Groups                 []config.NodeGroup    `json:"groups"`
 	Endpoints              []EndpointRuntime     `json:"endpoints"`
 	Nodes                  []NodeRuntime         `json:"nodes"`
 	ProbeProgress          health.ProbeProgress  `json:"probe_progress"`
@@ -63,13 +74,16 @@ type StatusSnapshot struct {
 }
 
 type EndpointRuntime struct {
-	Endpoint       config.Endpoint `json:"endpoint"`
-	ActiveNodeID   string          `json:"active_node_id,omitempty"`
-	ActiveNodeName string          `json:"active_node_name,omitempty"`
-	ManualPinned   bool            `json:"manual_pinned,omitempty"`
-	AllDown        bool            `json:"all_down"`
-	LastSwitchAt   time.Time       `json:"last_switch_at,omitempty"`
-	LastSwitchMsg  string          `json:"last_switch_msg,omitempty"`
+	Endpoint         config.Endpoint `json:"endpoint"`
+	GroupID          string          `json:"group_id,omitempty"`
+	GroupName        string          `json:"group_name,omitempty"`
+	EffectiveNodeIDs []string        `json:"effective_node_ids"`
+	ActiveNodeID     string          `json:"active_node_id,omitempty"`
+	ActiveNodeName   string          `json:"active_node_name,omitempty"`
+	ManualPinned     bool            `json:"manual_pinned,omitempty"`
+	AllDown          bool            `json:"all_down"`
+	LastSwitchAt     time.Time       `json:"last_switch_at,omitempty"`
+	LastSwitchMsg    string          `json:"last_switch_msg,omitempty"`
 }
 
 type NodeRuntime struct {
@@ -580,7 +594,13 @@ func (e *Engine) reloadCoreLocked() error {
 
 // UpdateConfig atomically validates (including sing-box preflight when running), persists,
 // updates monitor state, and reloads sing-box if core-affecting config changed.
-func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) error, reloadCore bool) (config.Config, error) {
+func (e *Engine) UpdateConfig(ctx context.Context, mutate func(*config.Config) error, reloadCore bool) (config.Config, error) {
+	return e.UpdateConfigSmart(ctx, mutate, func(_, _ config.Config) bool { return reloadCore })
+}
+
+// UpdateConfigSmart behaves like UpdateConfig while computing reloadCore inside the engine
+// lifecycle lock against the exact previous and normalized next configs to avoid TOCTOU races.
+func (e *Engine) UpdateConfigSmart(_ context.Context, mutate func(*config.Config) error, shouldReload func(prev, next config.Config) bool) (config.Config, error) {
 	e.lifeMu.Lock()
 	defer e.lifeMu.Unlock()
 
@@ -596,6 +616,11 @@ func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) err
 	next.Normalize()
 	if err := next.Validate(); err != nil {
 		return config.Config{}, err
+	}
+
+	reloadCore := false
+	if shouldReload != nil {
+		reloadCore = shouldReload(prev, next)
 	}
 
 	// Stage & validate against sing-box BEFORE persisting if core is running and reload is needed.
@@ -790,6 +815,11 @@ func (e *Engine) Status() StatusSnapshot {
 		})
 	}
 
+	groupNames := make(map[string]string, len(cfg.Groups))
+	for _, g := range cfg.Groups {
+		groupNames[g.ID] = g.Name
+	}
+
 	epsRT := make([]EndpointRuntime, 0, len(cfg.Endpoints))
 	var criticalDown []string
 	for _, ep := range cfg.Endpoints {
@@ -806,14 +836,18 @@ func (e *Engine) Status() StatusSnapshot {
 		}
 		redactedEP := ep
 		redactedEP.Auth.Password = ""
+		effectiveIDs := cfg.EffectiveEndpointNodeIDs(ep)
 		epsRT = append(epsRT, EndpointRuntime{
-			Endpoint:       redactedEP,
-			ActiveNodeID:   st.ActiveNodeID,
-			ActiveNodeName: activeName,
-			ManualPinned:   st.ManualPinned,
-			AllDown:        ep.Enabled && st.AllDown,
-			LastSwitchAt:   st.LastSwitchAt,
-			LastSwitchMsg:  st.LastSwitchMsg,
+			Endpoint:         redactedEP,
+			GroupID:          ep.GroupID,
+			GroupName:        groupNames[ep.GroupID],
+			EffectiveNodeIDs: effectiveIDs,
+			ActiveNodeID:     st.ActiveNodeID,
+			ActiveNodeName:   activeName,
+			ManualPinned:     st.ManualPinned,
+			AllDown:          ep.Enabled && st.AllDown,
+			LastSwitchAt:     st.LastSwitchAt,
+			LastSwitchMsg:    st.LastSwitchMsg,
 		})
 	}
 
@@ -821,33 +855,48 @@ func (e *Engine) Status() StatusSnapshot {
 	dnsStatus := e.dnsStatusesLocked(cfg)
 	e.mu.RUnlock()
 
+	groupsOut := make([]config.NodeGroup, len(cfg.Groups))
+	copy(groupsOut, cfg.Groups)
+
+	perm := e.notifier.NotificationPermissionCached()
+	webUIOn := cfg.API.IsWebUIEnabled()
+	caps := RuntimeCapabilities{
+		DesktopUI:           BuildMode == "desktop",
+		WebDaemonSystem:     daemon.WebSystemManageable(),
+		NativeNotifications: perm.Supported,
+		CriticalPopupDialog: BuildMode == "desktop" || (runtime.GOOS == "linux" && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "")),
+	}
+
 	return StatusSnapshot{
-		Version:      Version,
-		BuildMode:    BuildMode,
+		Version:                Version,
+		BuildMode:              BuildMode,
 		OS:                     runtime.GOOS,
 		Arch:                   runtime.GOARCH,
 		Language:               cfg.Language,
 		APIListen:              cfg.API.Listen,
 		TokenProtected:         strings.TrimSpace(cfg.API.Token) != "",
+		WebUIEnabled:           webUIOn,
 		WebAuthEnabled:         cfg.API.HasWebCredentials(),
 		WebUsername:            cfg.API.WebUsername,
-		WebUIDisabled:          cfg.API.WebUIDisabled,
+		WebUIDisabled:          !webUIOn,
+		Capabilities:           caps,
 		Desktop:                cfg.Desktop,
-		Core:         e.core.Status(),
-		Routing:      cfg.Routing,
-		DNS:          cfg.DNS,
-		DNSStatus:    dnsStatus,
+		Core:                   e.core.Status(),
+		Routing:                cfg.Routing,
+		DNS:                    cfg.DNS,
+		DNSStatus:              dnsStatus,
+		Groups:                 groupsOut,
 		Endpoints:              epsRT,
 		Nodes:                  nodesRT,
 		ProbeProgress:          e.monitor.ProbeProgress(),
 		Stats:                  e.stats.Summary(),
 		HealthConfig:           cfg.Health,
 		AlertConfig:            cfg.Alerts,
-		NotificationPermission: e.notifier.NotificationPermissionCached(),
+		NotificationPermission: perm,
 		UpdateConfig:           cfg.Updates,
-		UpdateState:  e.updater.State(),
-		RecentEvents: e.notifier.Events(40),
-		CriticalDown: criticalDown,
-		Timestamp:    time.Now(),
+		UpdateState:            e.updater.State(),
+		RecentEvents:           e.notifier.Events(40),
+		CriticalDown:           criticalDown,
+		Timestamp:              time.Now(),
 	}
 }

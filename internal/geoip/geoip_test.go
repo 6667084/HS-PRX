@@ -22,6 +22,8 @@ func TestCountryFlagAndName(t *testing.T) {
 		{"SG", "🇸🇬", "新加坡"},
 		{"UK", "🇬🇧", "英国"},
 		{"DE", "🇩🇪", "德国"},
+		{"XK", "🇽🇰", "科索沃"},
+		{"QQ", "", ""},
 		{"XX", "", ""},
 		{"", "", ""},
 		{"123", "", ""},
@@ -119,5 +121,24 @@ func TestCachePersistenceAndInvalidation(t *testing.T) {
 	c2.Prune(map[string]struct{}{})
 	if _, ok := c2.Get("node-1", "jp.example.com:443"); ok {
 		t.Fatalf("expected pruned entry to be removed")
+	}
+}
+
+func TestCountryCatalogAndManualInfo(t *testing.T) {
+	cat := CountryCatalog()
+	if len(cat) < 200 {
+		t.Fatalf("expected comprehensive ISO country catalog (>=200 entries), got %d", len(cat))
+	}
+	// Popular regions should appear first.
+	if !cat[0].Popular || cat[0].Flag == "" || cat[0].NameZH == "" || cat[0].NameEN == "" {
+		t.Fatalf("unexpected first catalog entry: %+v", cat[0])
+	}
+
+	info, ok := ManualInfo("uk")
+	if !ok || info.CountryCode != "GB" || info.Flag != "🇬🇧" || info.CountryName != "英国" || info.Source != SourceManual {
+		t.Fatalf("unexpected ManualInfo(uk): ok=%v info=%+v", ok, info)
+	}
+	if _, ok := ManualInfo("XX"); ok {
+		t.Fatalf("expected reserved code XX to be rejected")
 	}
 }

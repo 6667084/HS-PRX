@@ -349,7 +349,8 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
     if (self.initialURL.length > 0) {
         NSURL *winURL = hsPrxBuildURLWithQuery(self.initialURL, @"desktop", @"1");
-        NSURL *popURL = hsPrxBuildURLWithQuery(self.initialURL, @"view", @"popover");
+        NSURL *popBase = hsPrxBuildURLWithQuery(self.initialURL, @"desktop", @"1");
+        NSURL *popURL = popBase ? hsPrxBuildURLWithQuery(popBase.absoluteString, @"view", @"popover") : nil;
         if (winURL) {
             [self.windowWebView loadRequest:[NSURLRequest requestWithURL:winURL]];
         }

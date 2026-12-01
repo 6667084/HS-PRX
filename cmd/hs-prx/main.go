@@ -27,6 +27,7 @@ import (
 	"github.com/6667084/HS-PRX/internal/config"
 	"github.com/6667084/HS-PRX/internal/daemon"
 	"github.com/6667084/HS-PRX/internal/desktop"
+	"github.com/6667084/HS-PRX/internal/geoip"
 	"github.com/6667084/HS-PRX/internal/notify"
 	"github.com/6667084/HS-PRX/internal/stats"
 	"github.com/6667084/HS-PRX/internal/ui"
@@ -120,6 +121,8 @@ func run(rawArgs []string) int {
 		return cmdServe(ctx, sub)
 	case "status":
 		return cmdStatus(ctx)
+	case "group", "groups":
+		return cmdGroup(ctx, sub)
 	case "node":
 		return cmdNode(ctx, sub)
 	case "port", "endpoint":
@@ -225,9 +228,13 @@ func cmdApp(ctx *cliContext, args []string) int {
 
 	apiBase := ctx.apiURL
 	apiTok := ctx.token
+	deskKey := ""
 	if !attached && srv != nil {
 		apiBase = srv.URL()
 		apiTok = strings.TrimSpace(eng.Config().API.Token)
+		deskKey = srv.DesktopKey()
+	} else if attached {
+		_, deskKey = readRuntimeAPIInfo(ctx.paths)
 	}
 
 	if !attached && eng != nil {
@@ -245,12 +252,13 @@ func cmdApp(ctx *cliContext, args []string) int {
 	}()
 
 	err = desktop.Run(desktop.Options{
-		Engine:    eng,
-		APIURL:    apiBase,
-		APIToken:  apiTok,
-		URL:       uiURL,
-		Title:     "HS-PRX",
-		Minimized: *minimized,
+		Engine:     eng,
+		APIURL:     apiBase,
+		APIToken:   apiTok,
+		DesktopKey: deskKey,
+		URL:        uiURL,
+		Title:      "HS-PRX",
+		Minimized:  *minimized,
 		OnQuit: func() {
 			if !attached {
 				shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -289,7 +297,7 @@ func cmdServe(ctx *cliContext, args []string) int {
 
 	if *noWeb {
 		_ = ctx.mutateOffline(func(c *config.Config) error {
-			c.API.WebUIDisabled = true
+			c.API.SetWebUIEnabled(false)
 			return nil
 		})
 	} else if *webRandom && strings.TrimSpace(*listen) == "" {
@@ -338,9 +346,9 @@ func cmdServe(ctx *cliContext, args []string) int {
 	})
 
 	// Never log passwords or API tokens to stdout/stderr or launchd/systemd logs.
-	fmt.Printf("HS-PRX v%s 已启动，管理界面与 API 地址：%s\n", app.Version, srv.URL())
+	fmt.Printf("HS-PRX v%s 已启动，控制 API 地址：%s\n", app.Version, srv.URL())
 	liveCfg := eng.Config()
-	if !liveCfg.API.WebUIDisabled {
+	if liveCfg.API.IsWebUIEnabled() {
 		if urls := buildAccessibleWebURLs(srv.Addr()); len(urls) > 0 {
 			for _, u := range urls {
 				fmt.Printf("  Web 管理入口：%s\n", u)
@@ -350,7 +358,7 @@ func cmdServe(ctx *cliContext, args []string) int {
 			}
 		}
 	} else {
-		fmt.Println("  Web 管理界面已关闭（仅本地 API / CLI 模式；如需开启请执行：hs-prx web enable）")
+		fmt.Println("  Web 管理界面已关闭（仅本地 API / CLI 模式；如需开启请执行：hs-prx web on 或 hs-prx web enable）")
 	}
 
 	select {
@@ -365,6 +373,26 @@ func cmdServe(ctx *cliContext, args []string) int {
 	return 0
 }
 
+func buildDesktopUIURL(baseURL, token, desktopKey string) string {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	q := u.Query()
+	q.Set("desktop", "1")
+	if desktopKey != "" {
+		q.Set("dk", desktopKey)
+	}
+	if token != "" {
+		q.Set("token", token)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func startOrAttachRuntime(ctx *cliContext, listenOverride string, allowAttach bool) (*daemon.InstanceLock, *app.Engine, *api.Server, string, bool, error) {
 	if err := ctx.paths.Ensure(); err != nil {
 		return nil, nil, nil, "", false, err
@@ -376,10 +404,8 @@ func startOrAttachRuntime(ctx *cliContext, listenOverride string, allowAttach bo
 			// Verify the already-running daemon responds cleanly; attach desktop window to it!
 			var snap app.StatusSnapshot
 			if pingErr := ctx.apiDo(http.MethodGet, "/api/status", nil, &snap); pingErr == nil {
-				attachURL := ctx.apiURL
-				if ctx.token != "" {
-					attachURL += "/?token=" + url.QueryEscape(ctx.token)
-				}
+				_, rtKey := readRuntimeAPIInfo(ctx.paths)
+				attachURL := buildDesktopUIURL(ctx.apiURL, ctx.token, rtKey)
 				return nil, nil, nil, attachURL, true, nil
 			}
 		}
@@ -409,7 +435,10 @@ func startOrAttachRuntime(ctx *cliContext, listenOverride string, allowAttach bo
 		return nil, nil, nil, "", false, err
 	}
 	uiURL := "http://" + bound
-	if tok := strings.TrimSpace(eng.Config().API.Token); tok != "" {
+	tok := strings.TrimSpace(eng.Config().API.Token)
+	if allowAttach {
+		uiURL = buildDesktopUIURL(uiURL, tok, srv.DesktopKey())
+	} else if tok != "" {
 		uiURL += "/?token=" + url.QueryEscape(tok)
 	}
 	return lock, eng, srv, uiURL, false, nil
@@ -468,20 +497,25 @@ func cmdStatus(ctx *cliContext) int {
 
 func cmdNode(ctx *cliContext, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hs-prx node <ls|add|import|rm|probe>")
+		fmt.Fprintln(os.Stderr, "usage: hs-prx node <ls|add|import|country|rm|probe>")
 		return 2
 	}
 	switch args[0] {
 	case "ls", "list":
-		var list []app.NodeRuntime
-		err := ctx.apiDo(http.MethodGet, "/api/nodes", nil, &list)
+		var snap app.StatusSnapshot
+		err := ctx.apiDo(http.MethodGet, "/api/status", nil, &snap)
 		if err == nil {
+			list := snap.Nodes
 			if ctx.jsonOut {
 				return printJSON(list)
 			}
 			if len(list) == 0 {
 				fmt.Println("（暂无节点）")
 				return 0
+			}
+			groupNames := map[string]string{}
+			for _, g := range snap.Groups {
+				groupNames[g.ID] = g.Name
 			}
 			for _, nr := range list {
 				realLat := "-"
@@ -504,8 +538,12 @@ func cmdNode(ctx *cliContext, args []string) int {
 				if nr.Health.CountryFlag != "" {
 					nameCol = nr.Health.CountryFlag + " " + nameCol
 				}
-				fmt.Printf("%-14s %-22s %s:%d  %-8s 真实:%-7s TCP:%-7s 速度:%s\n",
-					nr.Node.ID, nameCol, nr.Node.Server, nr.Node.Port, nr.Health.Status, realLat, tcpLat, spdStr)
+				grpCol := ""
+				if gn := groupNames[nr.Node.GroupID]; gn != "" {
+					grpCol = "[" + gn + "] "
+				}
+				fmt.Printf("%-14s %s%-22s %s:%d  %-8s 真实:%-7s TCP:%-7s 速度:%s\n",
+					nr.Node.ID, grpCol, nameCol, nr.Node.Server, nr.Node.Port, nr.Health.Status, realLat, tcpLat, spdStr)
 			}
 			return 0
 		}
@@ -534,6 +572,8 @@ func cmdNode(ctx *cliContext, args []string) int {
 		insecure := fs.Bool("insecure", false, "skip TLS cert verification")
 		alpn := fs.String("alpn", "", "comma-separated ALPN list")
 		fp := fs.String("fp", "", "uTLS fingerprint")
+		group := fs.String("group", "", "node group ID")
+		country := fs.String("country", "", "2-letter ISO country code (e.g. US, HK, JP)")
 		bind := fs.String("bind", "", "endpoint ID to bind")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"insecure": true}); err != nil {
 			return 2
@@ -548,6 +588,8 @@ func cmdNode(ctx *cliContext, args []string) int {
 		}
 		payload := map[string]any{
 			"name":             *name,
+			"group_id":         strings.TrimSpace(*group),
+			"country_code":     strings.TrimSpace(*country),
 			"server":           *server,
 			"port":             *port,
 			"password":         *password,
@@ -569,6 +611,8 @@ func cmdNode(ctx *cliContext, args []string) int {
 		node := config.Node{
 			ID:          config.NewID("node"),
 			Name:        *name,
+			GroupID:     strings.TrimSpace(*group),
+			CountryCode: strings.TrimSpace(*country),
 			Server:      *server,
 			Port:        *port,
 			Password:    *password,
@@ -579,12 +623,17 @@ func cmdNode(ctx *cliContext, args []string) int {
 			Enabled:     true,
 		}
 		if err := ctx.mutateOffline(func(c *config.Config) error {
-			c.Nodes = append(c.Nodes, node)
 			if *bind != "" {
 				found := false
 				for i := range c.Endpoints {
 					if c.Endpoints[i].ID == *bind {
-						c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, node.ID)
+						if c.Endpoints[i].GroupID != "" {
+							if node.GroupID == "" {
+								node.GroupID = c.Endpoints[i].GroupID
+							}
+						} else {
+							c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, node.ID)
+						}
 						found = true
 						break
 					}
@@ -593,6 +642,7 @@ func cmdNode(ctx *cliContext, args []string) int {
 					return fmt.Errorf("bind endpoint %q not found", *bind)
 				}
 			}
+			c.Nodes = append(c.Nodes, node)
 			return nil
 		}); err != nil {
 			return fail(err)
@@ -602,12 +652,13 @@ func cmdNode(ctx *cliContext, args []string) int {
 
 	case "import":
 		fs := flag.NewFlagSet("node import", flag.ContinueOnError)
+		group := fs.String("group", "", "node group ID for imported nodes")
 		bind := fs.String("bind", "", "endpoint ID to bind imported nodes")
 		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 			return 2
 		}
 		if fs.NArg() < 1 {
-			fmt.Fprintln(os.Stderr, "usage: hs-prx node import [--bind ep-default] <uri|file|url>")
+			fmt.Fprintln(os.Stderr, "usage: hs-prx node import [--group grp-xxx] [--bind ep-default] <uri|file|url>")
 			return 2
 		}
 		source := fs.Arg(0)
@@ -622,6 +673,7 @@ func cmdNode(ctx *cliContext, args []string) int {
 		var resp map[string]any
 		err := ctx.apiDo(http.MethodPost, "/api/nodes/import", map[string]string{
 			"input":            input,
+			"group_id":         strings.TrimSpace(*group),
 			"bind_endpoint_id": *bind,
 		}, &resp)
 		if err == nil {
@@ -640,14 +692,27 @@ func cmdNode(ctx *cliContext, args []string) int {
 		if err != nil {
 			return fail(err)
 		}
+		gid := strings.TrimSpace(*group)
 		if err := ctx.mutateOffline(func(c *config.Config) error {
-			c.Nodes = append(c.Nodes, nodes...)
+			if gid != "" {
+				for i := range nodes {
+					nodes[i].GroupID = gid
+				}
+			}
 			if *bind != "" {
 				found := false
 				for i := range c.Endpoints {
 					if c.Endpoints[i].ID == *bind {
-						for _, n := range nodes {
-							c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, n.ID)
+						if c.Endpoints[i].GroupID != "" {
+							if gid == "" {
+								for j := range nodes {
+									nodes[j].GroupID = c.Endpoints[i].GroupID
+								}
+							}
+						} else {
+							for _, n := range nodes {
+								c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, n.ID)
+							}
 						}
 						found = true
 						break
@@ -657,6 +722,7 @@ func cmdNode(ctx *cliContext, args []string) int {
 					return fmt.Errorf("bind endpoint %q not found", *bind)
 				}
 			}
+			c.Nodes = append(c.Nodes, nodes...)
 			return nil
 		}); err != nil {
 			return fail(err)
@@ -665,6 +731,49 @@ func cmdNode(ctx *cliContext, args []string) int {
 			nodes[i].Password = ""
 		}
 		return printResult(ctx, map[string]any{"count": len(nodes), "nodes": nodes}, fmt.Sprintf("imported %d node(s) (offline)", len(nodes)))
+
+	case "country":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: hs-prx node country <node-id> <ISO-2-code|--auto>")
+			return 2
+		}
+		id := args[1]
+		code := strings.TrimSpace(args[2])
+		if code == "--auto" || strings.EqualFold(code, "auto") || code == "-" {
+			code = ""
+		}
+		var resp map[string]any
+		err := ctx.apiDo(http.MethodPut, "/api/nodes/"+url.PathEscape(id)+"/country", map[string]string{
+			"country_code": code,
+		}, &resp)
+		if err == nil {
+			if code == "" {
+				return printResult(ctx, resp, fmt.Sprintf("节点 %s 已恢复自动识别归属地", id))
+			}
+			return printResult(ctx, resp, fmt.Sprintf("节点 %s 归属地已设为 %v %v (%v)", id, resp["country_flag"], resp["country_name"], resp["country_code"]))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		norm := ""
+		if code != "" {
+			norm = geoip.NormalizeCountryCode(code)
+			if norm == "" {
+				return fail(fmt.Errorf("无效的国家代码 %q", code))
+			}
+		}
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			for i := range c.Nodes {
+				if c.Nodes[i].ID == id {
+					c.Nodes[i].CountryCode = norm
+					return nil
+				}
+			}
+			return fmt.Errorf("node %q not found", id)
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, map[string]string{"id": id, "country_code": norm}, fmt.Sprintf("updated node %s country=%q (offline)", id, norm))
 
 	case "rm", "delete":
 		if len(args) < 2 {
@@ -748,9 +857,233 @@ func cmdNode(ctx *cliContext, args []string) int {
 	}
 }
 
+func cmdGroup(ctx *cliContext, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "用法：hs-prx group <ls|add|rename|assign|reorder|rm>")
+		return 2
+	}
+	switch args[0] {
+	case "ls", "list":
+		var list []map[string]any
+		err := ctx.apiDo(http.MethodGet, "/api/groups", nil, &list)
+		if err == nil {
+			if ctx.jsonOut {
+				return printJSON(list)
+			}
+			if len(list) == 0 {
+				fmt.Println("（暂无节点分组）")
+				return 0
+			}
+			for _, g := range list {
+				nids, _ := g["node_ids"].([]any)
+				epids, _ := g["endpoint_ids"].([]any)
+				fmt.Printf("%-14s %-18s 节点:%d  绑定端口:%d\n", g["id"], g["name"], len(nids), len(epids))
+			}
+			return 0
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		cfg, err := ctx.store.Load()
+		if err != nil {
+			return fail(err)
+		}
+		if ctx.jsonOut {
+			return printJSON(cfg.Groups)
+		}
+		if len(cfg.Groups) == 0 {
+			fmt.Println("（暂无节点分组）")
+			return 0
+		}
+		for _, g := range cfg.Groups {
+			fmt.Printf("%-14s %-18s 节点:%d\n", g.ID, g.Name, len(cfg.GroupNodeIDs(g.ID)))
+		}
+		return 0
+
+	case "add", "create":
+		fs := flag.NewFlagSet("group add", flag.ContinueOnError)
+		nodesFlag := fs.String("nodes", "", "初始归入该分组的节点 ID（逗号分隔）")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx group add <分组名称> [--nodes node1,node2]")
+			return 2
+		}
+		name := strings.TrimSpace(fs.Arg(0))
+		var nids []string
+		if *nodesFlag != "" {
+			for _, s := range strings.Split(*nodesFlag, ",") {
+				if t := strings.TrimSpace(s); t != "" {
+					nids = append(nids, t)
+				}
+			}
+		}
+		var created map[string]any
+		err := ctx.apiDo(http.MethodPost, "/api/groups", map[string]any{
+			"name":     name,
+			"node_ids": nids,
+		}, &created)
+		if err == nil {
+			return printResult(ctx, created, fmt.Sprintf("已创建分组 %v（%v）", created["id"], created["name"]))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		gid := config.NewID("grp")
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			c.Groups = append(c.Groups, config.NodeGroup{ID: gid, Name: name})
+			if len(nids) > 0 {
+				nodeByID := make(map[string]config.Node, len(c.Nodes))
+				for _, n := range c.Nodes {
+					nodeByID[n.ID] = n
+				}
+				seen := make(map[string]struct{}, len(nids))
+				orderedMembers := make([]config.Node, 0, len(nids))
+				for _, id := range nids {
+					if _, dup := seen[id]; dup {
+						continue
+					}
+					n, ok := nodeByID[id]
+					if !ok {
+						return fmt.Errorf("未找到节点 %q", id)
+					}
+					seen[id] = struct{}{}
+					n.GroupID = gid
+					orderedMembers = append(orderedMembers, n)
+				}
+				others := make([]config.Node, 0, len(c.Nodes))
+				for _, n := range c.Nodes {
+					if _, inNew := seen[n.ID]; !inNew {
+						others = append(others, n)
+					}
+				}
+				c.Nodes = append(others, orderedMembers...)
+			}
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, config.NodeGroup{ID: gid, Name: name}, fmt.Sprintf("已创建分组 %s（%s，离线）", gid, name))
+
+	case "rename":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx group rename <group-id> <新名称>")
+			return 2
+		}
+		gid, name := args[1], strings.TrimSpace(args[2])
+		var updated map[string]any
+		err := ctx.apiDo(http.MethodPut, "/api/groups/"+url.PathEscape(gid), map[string]any{"name": name}, &updated)
+		if err == nil {
+			return printResult(ctx, updated, fmt.Sprintf("已重命名分组 %s → %s", gid, name))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			for i := range c.Groups {
+				if c.Groups[i].ID == gid {
+					c.Groups[i].Name = name
+					return nil
+				}
+			}
+			return fmt.Errorf("未找到分组 %q", gid)
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, config.NodeGroup{ID: gid, Name: name}, fmt.Sprintf("已重命名分组 %s → %s（离线）", gid, name))
+
+	case "assign":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx group assign <group-id> <node1,node2,...|--clear>")
+			return 2
+		}
+		gid := args[1]
+		var nids []string
+		if args[2] != "--clear" {
+			for _, s := range strings.Split(args[2], ",") {
+				if t := strings.TrimSpace(s); t != "" {
+					nids = append(nids, t)
+				}
+			}
+		}
+		var updated map[string]any
+		err := ctx.apiDo(http.MethodPut, "/api/groups/"+url.PathEscape(gid), map[string]any{"node_ids": nids}, &updated)
+		if err == nil {
+			return printResult(ctx, updated, fmt.Sprintf("已更新分组 %s 内 %d 个节点（按指定顺序）", gid, len(nids)))
+		}
+		return fail(err)
+
+	case "reorder":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx group reorder <grp-id1,grp-id2,...>")
+			return 2
+		}
+		var gids []string
+		for _, s := range strings.Split(args[1], ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				gids = append(gids, t)
+			}
+		}
+		var resp map[string]any
+		if err := ctx.apiDo(http.MethodPost, "/api/groups/reorder", map[string]any{"group_ids": gids}, &resp); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, resp, fmt.Sprintf("已调整 %d 个分组顺序", len(gids)))
+
+	case "rm", "delete":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx group rm <group-id>")
+			return 2
+		}
+		gid := args[1]
+		var resp map[string]any
+		err := ctx.apiDo(http.MethodDelete, "/api/groups/"+url.PathEscape(gid), nil, &resp)
+		if err == nil {
+			return printResult(ctx, resp, "已删除分组 "+gid)
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			idx := -1
+			for i, g := range c.Groups {
+				if g.ID == gid {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return fmt.Errorf("未找到分组 %q", gid)
+			}
+			former := c.GroupNodeIDs(gid)
+			c.Groups = append(c.Groups[:idx], c.Groups[idx+1:]...)
+			for i := range c.Nodes {
+				if c.Nodes[i].GroupID == gid {
+					c.Nodes[i].GroupID = ""
+				}
+			}
+			for i := range c.Endpoints {
+				if c.Endpoints[i].GroupID == gid {
+					c.Endpoints[i].GroupID = ""
+					c.Endpoints[i].NodeIDs = former
+				}
+			}
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, map[string]string{"deleted": gid}, "已删除分组 "+gid)
+
+	default:
+		fmt.Fprintf(os.Stderr, "未知 group 子命令 %q\n", args[0])
+		return 2
+	}
+}
+
 func cmdPort(ctx *cliContext, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hs-prx port <ls|add|set|bind|use|rm>")
+		fmt.Fprintln(os.Stderr, "usage: hs-prx port <ls|add|set|bind|use|reorder|rm>")
 		return 2
 	}
 	switch args[0] {
@@ -763,8 +1096,12 @@ func cmdPort(ctx *cliContext, args []string) int {
 			}
 			for _, er := range list {
 				ep := er.Endpoint
-				fmt.Printf("%-14s %-12s %s:%d %-6s auth=%v active=%s queue=%v\n",
-					ep.ID, ep.Name, ep.Listen, ep.Port, ep.Protocol, ep.Auth.Enabled, er.ActiveNodeName, ep.NodeIDs)
+				bindInfo := fmt.Sprintf("queue=%v", er.EffectiveNodeIDs)
+				if er.GroupID != "" {
+					bindInfo = fmt.Sprintf("group=%s(%s) queue=%v", er.GroupName, er.GroupID, er.EffectiveNodeIDs)
+				}
+				fmt.Printf("%-14s %-12s %s:%d %-6s auth=%v active=%s %s\n",
+					ep.ID, ep.Name, ep.Listen, ep.Port, ep.Protocol, ep.Auth.Enabled, er.ActiveNodeName, bindInfo)
 			}
 			return 0
 		}
@@ -779,8 +1116,12 @@ func cmdPort(ctx *cliContext, args []string) int {
 			return printJSON(cfg.Redacted().Endpoints)
 		}
 		for _, ep := range cfg.Endpoints {
-			fmt.Printf("%-14s %-12s %s:%d %-6s auth=%v queue=%v\n",
-				ep.ID, ep.Name, ep.Listen, ep.Port, ep.Protocol, ep.Auth.Enabled, ep.NodeIDs)
+			bindInfo := fmt.Sprintf("queue=%v", cfg.EffectiveEndpointNodeIDs(ep))
+			if ep.GroupID != "" {
+				bindInfo = fmt.Sprintf("group=%s queue=%v", ep.GroupID, cfg.EffectiveEndpointNodeIDs(ep))
+			}
+			fmt.Printf("%-14s %-12s %s:%d %-6s auth=%v %s\n",
+				ep.ID, ep.Name, ep.Listen, ep.Port, ep.Protocol, ep.Auth.Enabled, bindInfo)
 		}
 		return 0
 
@@ -792,12 +1133,13 @@ func cmdPort(ctx *cliContext, args []string) int {
 		port := fs.Int("port", 23334, "listen port")
 		authUser := fs.String("auth-user", "", "auth username")
 		authPass := fs.String("auth-pass", "", "auth password")
+		groupID := fs.String("group", "", "node group ID to route automatically by group order")
 		nodes := fs.String("nodes", "", "comma-separated ordered node IDs")
 		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 			return 2
 		}
 		var nids []string
-		if *nodes != "" {
+		if *nodes != "" && strings.TrimSpace(*groupID) == "" {
 			for _, s := range strings.Split(*nodes, ",") {
 				if t := strings.TrimSpace(s); t != "" {
 					nids = append(nids, t)
@@ -815,6 +1157,7 @@ func cmdPort(ctx *cliContext, args []string) int {
 				Username: *authUser,
 				Password: *authPass,
 			},
+			GroupID: strings.TrimSpace(*groupID),
 			NodeIDs: nids,
 			Enabled: true,
 		}
@@ -933,11 +1276,23 @@ func cmdPort(ctx *cliContext, args []string) int {
 
 	case "bind":
 		if len(args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: hs-prx port bind <ep-id> <node1,node2,...|--all>")
+			fmt.Fprintln(os.Stderr, "usage: hs-prx port bind <ep-id> <node1,node2,...|--all|--group <group-id>>")
 			return 2
 		}
 		epID := args[1]
-		target := args[2]
+		bindGroupID := ""
+		target := ""
+		if args[2] == "--group" {
+			if len(args) < 4 || strings.TrimSpace(args[3]) == "" {
+				fmt.Fprintln(os.Stderr, "usage: hs-prx port bind <ep-id> --group <group-id>")
+				return 2
+			}
+			bindGroupID = strings.TrimSpace(args[3])
+		} else if strings.HasPrefix(args[2], "--group=") {
+			bindGroupID = strings.TrimSpace(strings.TrimPrefix(args[2], "--group="))
+		} else {
+			target = args[2]
+		}
 		resolveQueue := func(c config.Config) []string {
 			if target == "--all" {
 				out := make([]string, 0, len(c.Nodes))
@@ -964,10 +1319,19 @@ func cmdPort(ctx *cliContext, args []string) int {
 			if !ok {
 				return fail(fmt.Errorf("endpoint %q not found", epID))
 			}
-			ep.NodeIDs = resolveQueue(cfg)
+			if bindGroupID != "" {
+				ep.GroupID = bindGroupID
+				ep.NodeIDs = []string{}
+			} else {
+				ep.GroupID = ""
+				ep.NodeIDs = resolveQueue(cfg)
+			}
 			var updated config.Endpoint
 			if err := ctx.apiDo(http.MethodPut, "/api/endpoints/"+url.PathEscape(epID), ep, &updated); err != nil {
 				return fail(err)
+			}
+			if updated.GroupID != "" {
+				return printResult(ctx, updated, fmt.Sprintf("bound group %s to %s", updated.GroupID, epID))
 			}
 			return printResult(ctx, updated, fmt.Sprintf("bound %d node(s) to %s", len(updated.NodeIDs), epID))
 		}
@@ -978,7 +1342,13 @@ func cmdPort(ctx *cliContext, args []string) int {
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == epID {
-					c.Endpoints[i].NodeIDs = resolveQueue(*c)
+					if bindGroupID != "" {
+						c.Endpoints[i].GroupID = bindGroupID
+						c.Endpoints[i].NodeIDs = []string{}
+					} else {
+						c.Endpoints[i].GroupID = ""
+						c.Endpoints[i].NodeIDs = resolveQueue(*c)
+					}
 					out = c.Endpoints[i]
 					return nil
 				}
@@ -988,6 +1358,9 @@ func cmdPort(ctx *cliContext, args []string) int {
 			return fail(err)
 		}
 		out.Auth.Password = ""
+		if out.GroupID != "" {
+			return printResult(ctx, out, fmt.Sprintf("bound group %s to %s (offline)", out.GroupID, epID))
+		}
 		return printResult(ctx, out, fmt.Sprintf("bound %d node(s) to %s (offline)", len(out.NodeIDs), epID))
 
 	case "use":
@@ -1791,6 +2164,14 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	if u, parseErr := url.Parse(c.apiURL); parseErr == nil {
+		h := strings.Trim(u.Hostname(), "[]")
+		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+			if _, rtKey := readRuntimeAPIInfo(c.paths); rtKey != "" {
+				req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: rtKey})
+			}
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -1970,24 +2351,40 @@ func printProbeStatusLine(st map[string]any) {
 	fmt.Printf("%-14s 状态:%-8s 真实延迟:%-16s TCP Ping:%-14s 真实速度:%s\n", id, status, realStr, tcpStr, spdStr)
 }
 
-func readRuntimeAPIListen(paths config.Paths) string {
+func readRuntimeAPIInfo(paths config.Paths) (listen, desktopKey string) {
+	if paths.RuntimeDir != "" {
+		if rawKey, err := os.ReadFile(filepath.Join(paths.RuntimeDir, "desktop.key")); err == nil {
+			if k := strings.TrimSpace(string(rawKey)); len(k) >= 24 {
+				desktopKey = k
+			}
+		}
+	}
 	data, err := os.ReadFile(filepath.Join(paths.RuntimeDir, "api-listen.json"))
 	if err != nil {
-		return ""
+		return "", desktopKey
 	}
 	var payload struct {
-		Listen string `json:"listen"`
-		PID    int    `json:"pid"`
+		Listen     string `json:"listen"`
+		PID        int    `json:"pid"`
+		DesktopKey string `json:"desktop_key"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil || strings.TrimSpace(payload.Listen) == "" {
-		return ""
+		return "", desktopKey
 	}
 	if payload.PID > 0 {
 		if err := syscall.Kill(payload.PID, 0); err != nil {
-			return ""
+			return "", desktopKey
 		}
 	}
-	return strings.TrimSpace(payload.Listen)
+	if k := strings.TrimSpace(payload.DesktopKey); k != "" {
+		desktopKey = k
+	}
+	return strings.TrimSpace(payload.Listen), desktopKey
+}
+
+func readRuntimeAPIListen(paths config.Paths) string {
+	listen, _ := readRuntimeAPIInfo(paths)
+	return listen
 }
 
 func pickRandomAvailablePort(bindHost string, usedPorts map[int]bool) (int, error) {
@@ -2030,7 +2427,7 @@ func ensureRandomWebConfig(ctx *cliContext) error {
 		return err
 	}
 	host, portStr, splitErr := net.SplitHostPort(strings.TrimSpace(cfg.API.Listen))
-	if splitErr == nil && host != "127.0.0.1" && host != "localhost" && host != "::1" && portStr != "0" && cfg.API.HasWebCredentials() && !cfg.API.WebUIDisabled {
+	if splitErr == nil && host != "127.0.0.1" && host != "localhost" && host != "::1" && portStr != "0" && cfg.API.HasWebCredentials() && cfg.API.IsWebUIEnabled() {
 		return nil
 	}
 	used := map[int]bool{}
@@ -2042,7 +2439,7 @@ func ensureRandomWebConfig(ctx *cliContext) error {
 		return err
 	}
 	cfg.API.Listen = net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
-	cfg.API.WebUIDisabled = false
+	cfg.API.SetWebUIEnabled(true)
 	if strings.TrimSpace(cfg.API.WebUsername) == "" {
 		cfg.API.WebUsername = "admin"
 	}
@@ -2135,8 +2532,9 @@ func cmdWeb(ctx *cliContext, args []string) int {
 				remoteEnabled = false
 			}
 		}
+		webUIEnabled := cfg.API.IsWebUIEnabled()
 		info := map[string]any{
-			"web_ui_enabled":   !cfg.API.WebUIDisabled,
+			"web_ui_enabled":   webUIEnabled,
 			"listen":           listen,
 			"port":             portNum,
 			"remote_enabled":   remoteEnabled,
@@ -2151,15 +2549,20 @@ func cmdWeb(ctx *cliContext, args []string) int {
 			return printJSON(info)
 		}
 		uiState := "已开启"
-		if cfg.API.WebUIDisabled {
+		if !webUIEnabled {
 			uiState = "已关闭"
+			if runtime.GOOS == "darwin" && cfg.API.WebUIEnabled == nil {
+				uiState = "已关闭（macOS 默认）"
+			}
 		}
 		fmt.Printf("Web 管理界面：%s · 监听：%s（远程访问：%v · 账号密码认证：%v）\n",
 			uiState, listen, remoteEnabled, cfg.API.HasWebCredentials())
-		if !cfg.API.WebUIDisabled {
+		if webUIEnabled {
 			for _, u := range urls {
 				fmt.Printf("  访问地址：%s\n", u)
 			}
+		} else {
+			fmt.Println("  如需开启外部浏览器访问，可执行：hs-prx web on（本机）或 hs-prx web enable（远程）")
 		}
 		if cfg.API.HasWebCredentials() {
 			fmt.Printf("  登录账号：%s\n", cfg.API.WebUsername)
@@ -2169,6 +2572,34 @@ func cmdWeb(ctx *cliContext, args []string) int {
 			fmt.Printf("  CLI 令牌：%s\n", tok)
 		}
 		return 0
+
+	case "on", "off":
+		enable := sub == "on"
+		var apiRes map[string]any
+		apiErr := ctx.apiDo(http.MethodPut, "/api/web", map[string]bool{"enabled": enable}, &apiRes)
+		if apiErr == nil {
+			msg := "已开启 Web 管理界面（立即生效）"
+			if !enable {
+				msg = "已关闭 Web 管理界面（立即生效，桌面端客户端与命令行不受影响）"
+			}
+			return printResult(ctx, apiRes, msg)
+		}
+		if !isDaemonUnreachable(apiErr) {
+			return fail(apiErr)
+		}
+		var savedListen string
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			c.API.SetWebUIEnabled(enable)
+			savedListen = c.API.Listen
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		msg := "已开启 Web 管理界面（离线写入，启动服务后生效）"
+		if !enable {
+			msg = "已关闭 Web 管理界面（离线写入，启动服务后生效）"
+		}
+		return printResult(ctx, map[string]any{"web_ui_enabled": enable, "listen": savedListen, "live_reloaded": false}, msg)
 
 	case "enable":
 		fs := flag.NewFlagSet("web enable", flag.ContinueOnError)
@@ -2208,7 +2639,7 @@ func cmdWeb(ctx *cliContext, args []string) int {
 			return fail(fmt.Errorf("无效端口号：%d", chosenPort))
 		}
 		cfg.API.Listen = net.JoinHostPort(*listenHost, strconv.Itoa(chosenPort))
-		cfg.API.WebUIDisabled = false
+		cfg.API.SetWebUIEnabled(true)
 
 		if strings.TrimSpace(*userFlag) != "" {
 			cfg.API.WebUsername = strings.TrimSpace(*userFlag)
@@ -2226,8 +2657,22 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		if strings.TrimSpace(cfg.API.Token) == "" || *rotateToken {
 			cfg.API.Token = config.RandomSecret(16)
 		}
-		if err := ctx.store.Save(cfg); err != nil {
-			return fail(err)
+		liveSynced := false
+		var curSnap app.StatusSnapshot
+		if pingErr := ctx.apiDo(http.MethodGet, "/api/status", nil, &curSnap); pingErr == nil {
+			// Sync through running daemon's PUT /api/config so its in-memory config stays in sync
+			// and won't clobber these fields on future saves; Web UI & credentials take effect live.
+			var putRes config.Config
+			if putErr := ctx.apiDo(http.MethodPut, "/api/config", cfg, &putRes); putErr != nil {
+				return fail(putErr)
+			}
+			liveSynced = true
+		} else if isDaemonUnreachable(pingErr) {
+			if err := ctx.store.Save(cfg); err != nil {
+				return fail(err)
+			}
+		} else {
+			return fail(pingErr)
 		}
 		urls := buildAccessibleWebURLs(cfg.API.Listen)
 		out := map[string]any{
@@ -2240,12 +2685,16 @@ func cmdWeb(ctx *cliContext, args []string) int {
 			"password":         cfg.API.WebPassword,
 			"token_protected":  true,
 			"token":            cfg.API.Token,
+			"live_synced":      liveSynced,
 			"urls":             urls,
 		}
 		if ctx.jsonOut {
 			return printJSON(out)
 		}
 		fmt.Printf("已开启远程 Web 管理界面：%s\n", cfg.API.Listen)
+		if liveSynced && curSnap.APIListen != cfg.API.Listen {
+			fmt.Printf("  提示：检测到后台服务正在监听 %s，Web 开关与账号密码已同步；监听端口变更需重启服务后生效\n", curSnap.APIListen)
+		}
 		for _, u := range urls {
 			fmt.Printf("  管理地址：%s\n", u)
 		}
@@ -2298,7 +2747,6 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			c.API.WebUsername = nextUser
 			c.API.WebPassword = nextPass
-			c.API.WebUIDisabled = false
 			return nil
 		}); err != nil {
 			return fail(err)
@@ -2312,22 +2760,45 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		if err := parseFlagsFlexible(fs, rest, map[string]bool{"disable-ui": true}); err != nil {
 			return 2
 		}
-		var saved string
-		if err := ctx.mutateOffline(func(c *config.Config) error {
-			c.API.Listen = "127.0.0.1:23330"
-			if *disableUI {
-				c.API.WebUIDisabled = true
-			}
-			saved = c.API.Listen
-			return nil
-		}); err != nil {
+		cfg, err := ctx.store.Load()
+		if err != nil {
 			return fail(err)
 		}
+		cfg.API.Listen = "127.0.0.1:23330"
+		if *disableUI {
+			cfg.API.SetWebUIEnabled(false)
+		}
+		liveSynced := false
+		var curSnap app.StatusSnapshot
+		if pingErr := ctx.apiDo(http.MethodGet, "/api/status", nil, &curSnap); pingErr == nil {
+			var putRes config.Config
+			if putErr := ctx.apiDo(http.MethodPut, "/api/config", cfg, &putRes); putErr != nil {
+				return fail(putErr)
+			}
+			liveSynced = true
+		} else if isDaemonUnreachable(pingErr) {
+			if err := ctx.store.Save(cfg); err != nil {
+				return fail(err)
+			}
+		} else {
+			return fail(pingErr)
+		}
+		actualUIEnabled := cfg.API.IsWebUIEnabled()
 		msg := "已关闭远程 Web 访问并切回仅本机监听（127.0.0.1:23330），重启服务后生效"
 		if *disableUI {
-			msg = "已彻底关闭 Web 管理页面（仅保留本机 CLI / API），重启服务后生效"
+			if liveSynced {
+				msg = "已立即关闭 Web 管理页面（仅保留本机 CLI / API；监听地址变更需重启服务生效）"
+			} else {
+				msg = "已彻底关闭 Web 管理页面（仅保留本机 CLI / API），重启服务后生效"
+			}
 		}
-		return printResult(ctx, map[string]any{"listen": saved, "remote_enabled": false, "web_ui_disabled": *disableUI}, msg)
+		return printResult(ctx, map[string]any{
+			"listen":          cfg.API.Listen,
+			"remote_enabled":  false,
+			"web_ui_enabled":  actualUIEnabled,
+			"web_ui_disabled": !actualUIEnabled,
+			"live_synced":     liveSynced,
+		}, msg)
 
 	case "rotate-token":
 		var newTok string
@@ -2341,7 +2812,7 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		return printResult(ctx, map[string]any{"token": newTok}, fmt.Sprintf("已轮换 CLI API 令牌：%s（重启服务后生效）", newTok))
 
 	default:
-		fmt.Fprintln(os.Stderr, "用法：hs-prx web <info|enable|passwd|disable|rotate-token> [--listen 0.0.0.0] [--port 0] [--user admin] [--pass 密码] [--disable-ui]")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx web <info|on|off|enable|passwd|disable|rotate-token> [--listen 0.0.0.0] [--port 0] [--user admin] [--pass 密码] [--disable-ui]")
 		return 2
 	}
 }
@@ -2361,14 +2832,16 @@ func printHelp() {
   app [--minimized]           启动 Magpie 风格菜单栏桌面应用（如后台服务已运行则自动附着）
   serve [--listen 地址] [--web-random] [--no-web]
                               运行代理引擎、本地/远程 Web 管理界面与 API
-  web <info|enable|passwd|disable|rotate-token> [--port 0] [--user admin] [--pass 密码]
-                              可选配置无头远程 Web 管理（随机端口 + 可修改的账号密码身份验证）
+  web <info|on|off|enable|passwd|disable|rotate-token> [--port 0] [--user admin] [--pass 密码]
+                              开关或配置 Web 管理界面（macOS 默认关闭，支持随机端口与账号密码认证）
   status                      查看内核、端口、节点、分流与 DNS 状态
   stats [reset]               查看流量统计、实时速率与用量热力图（或清空统计）
-  node <ls|add|import|rm|probe>
-                              管理 AnyTLS 节点与分别/逐一测试真实延迟、TCP Ping、真实速度
+  group <ls|add|rename|assign|reorder|rm>
+                              管理节点分组与组内节点归类排序
+  node <ls|add|import|country|rm|probe>
+                              管理 AnyTLS 节点、手动指定国家代码及分别/逐一测速
   port <ls|add|set|bind|use|reorder|rm>
-                              管理多端口代理监听、排序、认证与故障转移队列
+                              管理多端口代理监听、排序、认证与节点/分组路由绑定
   routing <get|mode|add|rm>   管理绕过中国大陆 / 白名单 / 黑名单分流规则
   dns <get|set|probe|fastest> 配置多厂商加密 DNS、经代理测速优选与 RFC 8767 乐观缓存
   update <status|app|core|rules>

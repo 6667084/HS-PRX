@@ -71,7 +71,7 @@ func Run(opts Options) error {
 		})
 		go pushLinuxSnapshot(opts.Engine.Status())
 	} else if opts.APIURL != "" {
-		go watchAttachedDaemon(watchCtx, opts.APIURL, opts.APIToken,
+		go watchAttachedDaemon(watchCtx, opts.APIURL, opts.APIToken, opts.DesktopKey,
 			func(snap app.StatusSnapshot) {
 				pushLinuxSnapshot(snap)
 			},
@@ -139,7 +139,7 @@ func hsPrxLinuxProbeNow() {
 	}
 	if opts.APIURL != "" {
 		go func() {
-			_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodPost, "/api/nodes/probe", map[string]string{}, nil)
+			_ = desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodPost, "/api/nodes/probe", map[string]string{}, nil)
 		}()
 	}
 }

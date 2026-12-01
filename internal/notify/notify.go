@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,7 +82,7 @@ func NewDispatcher() *Dispatcher {
 		maxHistory: 200,
 		subs:       map[chan Event]struct{}{},
 		httpClient: &http.Client{Timeout: 8 * time.Second},
-		webhookSem: make(chan struct{}, 4),
+		webhookSem: make(chan struct{}, 16),
 	}
 }
 
@@ -343,30 +345,100 @@ func hasLinuxDesktop() bool {
 	return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
 }
 
-func (d *Dispatcher) postWebhook(webhookURL string, ev Event) {
-	select {
-	case d.webhookSem <- struct{}{}:
-		defer func() { <-d.webhookSem }()
-	default:
-		return
+// SendWebhookTest records a test event and synchronously delivers it to webhookURL,
+// verifying the HTTP status code without triggering any local OS notifications or dialogs.
+func (d *Dispatcher) SendWebhookTest(ctx context.Context, webhookURL string, ev Event) (Event, error) {
+	webhookURL = strings.TrimSpace(webhookURL)
+	if webhookURL == "" {
+		return Event{}, errors.New("未配置告警回调地址（Webhook）")
+	}
+	if ev.ID == "" {
+		ev.ID = config.NewID("evt")
+	}
+	if ev.Timestamp.IsZero() {
+		ev.Timestamp = time.Now()
+	}
+	if ev.Severity == "" {
+		ev.Severity = SeverityInfo
 	}
 
+	d.mu.Lock()
+	if len(d.history) >= d.maxHistory {
+		d.history = d.history[1:]
+	}
+	d.history = append(d.history, ev)
+	for ch := range d.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	sink := d.logSink
+	d.mu.Unlock()
+
+	if sink != nil {
+		_, _ = fmt.Fprintf(sink, "[%s] [%s] %s: %s\n",
+			ev.Timestamp.Format(time.RFC3339), ev.Severity, ev.Title, ev.Message)
+	}
+
+	if err := d.sendWebhookHTTP(ctx, webhookURL, ev); err != nil {
+		if sink != nil {
+			_, _ = fmt.Fprintf(sink, "[%s] [warning] Webhook 测试发送失败：%v\n", time.Now().Format(time.RFC3339), err)
+		}
+		return ev, err
+	}
+	return ev, nil
+}
+
+func (d *Dispatcher) sendWebhookHTTP(ctx context.Context, webhookURL string, ev Event) error {
 	payload, err := json.Marshal(ev)
 	if err != nil {
-		return
+		return fmt.Errorf("编码 Webhook 载荷失败：%w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, webhookURL, bytes.NewReader(payload))
 	if err != nil {
-		return
+		return fmt.Errorf("构造 Webhook 请求失败：%w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "HS-PRX/1.0")
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
+		return fmt.Errorf("Webhook 请求失败：%w", err)
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(string(bodyBytes))
+		if snippet != "" {
+			return fmt.Errorf("Webhook 返回 HTTP %d：%s", resp.StatusCode, snippet)
+		}
+		return fmt.Errorf("Webhook 返回非成功状态码 HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (d *Dispatcher) postWebhook(webhookURL string, ev Event) {
+	select {
+	case d.webhookSem <- struct{}{}:
+		defer func() { <-d.webhookSem }()
+	default:
+		d.mu.RLock()
+		sink := d.logSink
+		d.mu.RUnlock()
+		if sink != nil {
+			_, _ = fmt.Fprintf(sink, "[%s] [warning] Webhook 并发队列已满，已跳过投递：%s\n", time.Now().Format(time.RFC3339), ev.Title)
+		}
 		return
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
+
+	if err := d.sendWebhookHTTP(context.Background(), webhookURL, ev); err != nil {
+		d.mu.RLock()
+		sink := d.logSink
+		d.mu.RUnlock()
+		if sink != nil {
+			_, _ = fmt.Fprintf(sink, "[%s] [warning] Webhook 投递失败：%v\n", time.Now().Format(time.RFC3339), err)
+		}
+	}
 }

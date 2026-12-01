@@ -22,12 +22,14 @@ import (
 	"github.com/6667084/HS-PRX/internal/app"
 	"github.com/6667084/HS-PRX/internal/config"
 	"github.com/6667084/HS-PRX/internal/daemon"
+	"github.com/6667084/HS-PRX/internal/geoip"
 	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
 )
 
 const (
 	sessionCookieName  = "hs_prx_session"
+	desktopCookieName  = "hs_prx_desktop"
 	sessionTTL         = 7 * 24 * time.Hour
 	maxLoginFailures   = 6
 	loginWindowSeconds = 60
@@ -50,6 +52,7 @@ type Server struct {
 	http        *http.Server
 	ln          net.Listener
 	addr        string
+	desktopKey  string
 	shutdownCtx context.Context
 	shutdownFn  context.CancelFunc
 
@@ -57,13 +60,19 @@ type Server struct {
 	credGen       uint64
 	sessions      map[string]sessionEntry
 	loginAttempts map[string]*loginAttempt
+	lastTestAlert time.Time
 }
 
 func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
 	sCtx, sCancel := context.WithCancel(context.Background())
+	runtimeDir := ""
+	if engine != nil {
+		runtimeDir = strings.TrimSpace(engine.Paths().RuntimeDir)
+	}
 	s := &Server{
 		engine:        engine,
 		uiFS:          uiFS,
+		desktopKey:    loadOrCreateDesktopKey(runtimeDir),
 		shutdownCtx:   sCtx,
 		shutdownFn:    sCancel,
 		sessions:      map[string]sessionEntry{},
@@ -120,19 +129,72 @@ func (s *Server) runtimeListenFile() string {
 	return filepath.Join(dir, "api-listen.json")
 }
 
+func (s *Server) DesktopKey() string {
+	return s.desktopKey
+}
+
+func loadOrCreateDesktopKey(runtimeDir string) string {
+	if runtimeDir == "" {
+		return config.RandomSecret(16)
+	}
+	keyPath := filepath.Join(runtimeDir, "desktop.key")
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		if k := strings.TrimSpace(string(raw)); len(k) >= 24 {
+			_ = os.Chmod(keyPath, 0o600)
+			return k
+		}
+	}
+	k := config.RandomSecret(16)
+	_ = os.MkdirAll(runtimeDir, 0o700)
+	_ = writeAtomicPrivateFile(keyPath, []byte(k+"\n"))
+	return k
+}
+
+func writeAtomicPrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".hs-prx-rt-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (s *Server) writeRuntimeListenFile() {
 	p := s.runtimeListenFile()
 	if p == "" || s.addr == "" {
 		return
 	}
 	payload, err := json.Marshal(map[string]any{
-		"listen": s.addr,
-		"pid":    os.Getpid(),
+		"listen":      s.addr,
+		"pid":         os.Getpid(),
+		"desktop_key": s.desktopKey,
 	})
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(p, append(payload, '\n'), 0o600)
+	_ = writeAtomicPrivateFile(p, append(payload, '\n'))
 }
 
 func (s *Server) removeRuntimeListenFile() {
@@ -179,8 +241,19 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		}
 
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
-			if s.engine.Config().API.WebUIDisabled {
-				http.Error(w, "Web 管理界面未启用（如需开启请执行：hs-prx web enable）", http.StatusNotFound)
+			isDesk := s.isDesktopRequest(r)
+			if isDesk && strings.TrimSpace(r.URL.Query().Get("dk")) != "" {
+				http.SetCookie(w, &http.Cookie{
+					Name:     desktopCookieName,
+					Value:    s.desktopKey,
+					Path:     "/",
+					HttpOnly: true,
+					SameSite: http.SameSiteStrictMode,
+				})
+			}
+			if !isDesk && !s.engine.Config().API.IsWebUIEnabled() {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				http.Error(w, "Web 管理界面未启用（macOS 默认关闭；如需开启请在 HS-PRX 桌面端「设置 → Web 管理界面」打开开关，或执行：hs-prx web on）", http.StatusNotFound)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -260,9 +333,54 @@ func (s *Server) isSessionCookieValid(r *http.Request) (string, bool) {
 	return ent.username, true
 }
 
+func isLoopbackRemote(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func (s *Server) isDesktopRequest(r *http.Request) bool {
+	if s.desktopKey == "" || !isLoopbackRemote(r.RemoteAddr) {
+		return false
+	}
+	if dk := strings.TrimSpace(r.URL.Query().Get("dk")); dk != "" &&
+		subtle.ConstantTimeCompare([]byte(dk), []byte(s.desktopKey)) == 1 {
+		return true
+	}
+	if cookie, err := r.Cookie(desktopCookieName); err == nil && cookie.Value != "" &&
+		subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.desktopKey)) == 1 {
+		return true
+	}
+	return false
+}
+
+func (s *Server) isExternalWebRequest(r *http.Request) bool {
+	return !s.isDesktopRequest(r) && !s.isBearerTokenValid(r, s.engine.Config().API)
+}
+
+func (s *Server) revokeWebSessions() {
+	s.authMu.Lock()
+	s.credGen++
+	s.sessions = map[string]sessionEntry{}
+	s.authMu.Unlock()
+}
+
 func (s *Server) isRequestAuthenticated(r *http.Request, apiCfg config.APIConfig) bool {
+	if s.isDesktopRequest(r) {
+		return true
+	}
 	if s.isBearerTokenValid(r, apiCfg) {
 		return true
+	}
+	if !apiCfg.IsWebUIEnabled() {
+		return false
 	}
 	if _, ok := s.isSessionCookieValid(r); ok {
 		return true
@@ -444,6 +562,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("PUT /api/auth/credentials", s.handleUpdateAuthCredentials)
+	mux.HandleFunc("PUT /api/web", s.handlePutWeb)
 
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
@@ -452,9 +571,19 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/desktop", s.handleGetDesktop)
 	mux.HandleFunc("PUT /api/desktop", s.handlePutDesktop)
 
+	mux.HandleFunc("GET /api/geo/countries", s.handleListCountries)
+
+	mux.HandleFunc("GET /api/groups", s.handleListGroups)
+	mux.HandleFunc("POST /api/groups", s.handleAddGroup)
+	mux.HandleFunc("POST /api/groups/reorder", s.handleReorderGroups)
+	mux.HandleFunc("PUT /api/groups/{id}", s.handleUpdateGroup)
+	mux.HandleFunc("DELETE /api/groups/{id}", s.handleDeleteGroup)
+
 	mux.HandleFunc("GET /api/nodes", s.handleListNodes)
 	mux.HandleFunc("POST /api/nodes", s.handleAddNode)
+	mux.HandleFunc("POST /api/nodes/reorder", s.handleReorderNodes)
 	mux.HandleFunc("PUT /api/nodes/{id}", s.handleUpdateNode)
+	mux.HandleFunc("PUT /api/nodes/{id}/country", s.handleSetNodeCountry)
 	mux.HandleFunc("DELETE /api/nodes/{id}", s.handleDeleteNode)
 	mux.HandleFunc("GET /api/nodes/{id}/uri", s.handleNodeURI)
 	mux.HandleFunc("POST /api/nodes/import", s.handleImportNodes)
@@ -522,22 +651,29 @@ func (s *Server) statusWithListen() app.StatusSnapshot {
 
 func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 	apiCfg := s.engine.Config().API
+	isDesk := s.isDesktopRequest(r)
 	authed := !apiCfg.HasAuth() || s.isRequestAuthenticated(r, apiCfg)
 	user := apiCfg.WebUsername
 	if u, ok := s.isSessionCookieValid(r); ok && u != "" {
 		user = u
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_required":    apiCfg.HasAuth(),
-		"web_auth_enabled": apiCfg.HasWebCredentials(),
-		"token_protected":  strings.TrimSpace(apiCfg.Token) != "",
-		"authenticated":    authed,
-		"username":         user,
+		"auth_required":     apiCfg.HasAuth(),
+		"web_ui_enabled":    apiCfg.IsWebUIEnabled(),
+		"web_auth_enabled":  apiCfg.HasWebCredentials(),
+		"token_protected":   strings.TrimSpace(apiCfg.Token) != "",
+		"authenticated":     authed,
+		"client_is_desktop": isDesk,
+		"username":          user,
 	})
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	apiCfg := s.engine.Config().API
+	if !apiCfg.IsWebUIEnabled() && !s.isDesktopRequest(r) {
+		writeError(w, http.StatusForbidden, "Web 管理界面已关闭，无法通过浏览器登录")
+		return
+	}
 	if !apiCfg.HasAuth() {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
 		return
@@ -639,7 +775,6 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		c.API.WebUsername = nextUser
 		c.API.WebPassword = nextPass
-		c.API.WebUIDisabled = false
 		return nil
 	}, false)
 	if err != nil {
@@ -648,16 +783,45 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Revoke all previously issued browser sessions and seamlessly re-issue one for the current client.
-	s.authMu.Lock()
-	s.credGen++
-	s.sessions = map[string]sessionEntry{}
-	s.authMu.Unlock()
-	if !usedMasterToken {
+	s.revokeWebSessions()
+	if !usedMasterToken && !s.isDesktopRequest(r) && saved.API.IsWebUIEnabled() {
 		s.issueSessionCookie(w, r, saved.API.WebUsername)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"username":         saved.API.WebUsername,
+		"web_auth_enabled": saved.API.HasWebCredentials(),
+		"web_ui_enabled":   saved.API.IsWebUIEnabled(),
+	})
+}
+
+func (s *Server) handlePutWeb(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		c.API.SetWebUIEnabled(req.Enabled)
+		return nil
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !req.Enabled {
+		// Revoke active external Web browser sessions immediately when Web UI is switched off.
+		s.revokeWebSessions()
+	}
+	listen := saved.API.Listen
+	if s.addr != "" {
+		listen = s.addr
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"web_ui_enabled":   saved.API.IsWebUIEnabled(),
+		"listen":           listen,
 		"web_auth_enabled": saved.API.HasWebCredentials(),
 	})
 }
@@ -676,7 +840,10 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	isExtWeb := s.isExternalWebRequest(r)
+	prevWebUI := false
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		prevWebUI = c.API.IsWebUIEnabled()
 		// Preserve redacted secrets and immutable binary path override when omitted.
 		if next.API.Token == "" {
 			next.API.Token = c.API.Token
@@ -689,6 +856,16 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if next.API.Listen == "" {
 			next.API.Listen = c.API.Listen
+		}
+		if next.API.WebUIEnabled == nil && !next.API.WebUIDisabled {
+			next.API.WebUIEnabled = c.API.WebUIEnabled
+			next.API.WebUIDisabled = c.API.WebUIDisabled
+		}
+		if isExtWeb {
+			// External Web clients cannot mutate host-local desktop chrome or OS notification settings.
+			next.Desktop = c.Desktop
+			next.Alerts.DesktopNotify = c.Alerts.DesktopNotify
+			next.Alerts.CriticalPopup = c.Alerts.CriticalPopup
 		}
 		// Never allow clearing all auth credentials while the live server socket is bound non-loopback.
 		if s.addr != "" && !isLoopbackAddr(s.addr) && !next.API.HasAuth() {
@@ -725,6 +902,9 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if prevWebUI && !saved.API.IsWebUIEnabled() {
+		s.revokeWebSessions()
+	}
 	writeJSON(w, http.StatusOK, saved.Redacted())
 }
 
@@ -756,6 +936,10 @@ func (s *Server) handleGetDesktop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
+	if s.isExternalWebRequest(r) {
+		writeError(w, http.StatusForbidden, "Web 管理界面不支持修改桌面窗口与状态栏设置，请在桌面客户端中操作")
+		return
+	}
 	var req config.DesktopConfig
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -770,6 +954,434 @@ func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, saved.Desktop)
+}
+
+func (s *Server) handleListCountries(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, geoip.CountryCatalog())
+}
+
+type groupView struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	NodeIDs     []string `json:"node_ids"`
+	EndpointIDs []string `json:"endpoint_ids"`
+}
+
+func buildGroupViews(cfg config.Config) []groupView {
+	out := make([]groupView, 0, len(cfg.Groups))
+	for _, g := range cfg.Groups {
+		epIDs := make([]string, 0)
+		for _, ep := range cfg.Endpoints {
+			if ep.GroupID == g.ID {
+				epIDs = append(epIDs, ep.ID)
+			}
+		}
+		out = append(out, groupView{
+			ID:          g.ID,
+			Name:        g.Name,
+			NodeIDs:     cfg.GroupNodeIDs(g.ID),
+			EndpointIDs: epIDs,
+		})
+	}
+	return out
+}
+
+func effectiveQueuesChanged(a, b config.Config) bool {
+	enabledA := map[string][]string{}
+	for _, ep := range a.Endpoints {
+		if ep.Enabled {
+			enabledA[ep.ID] = a.EffectiveEndpointNodeIDs(ep)
+		}
+	}
+	enabledB := map[string][]string{}
+	for _, ep := range b.Endpoints {
+		if ep.Enabled {
+			enabledB[ep.ID] = b.EffectiveEndpointNodeIDs(ep)
+		}
+	}
+	if len(enabledA) != len(enabledB) {
+		return true
+	}
+	for id, qa := range enabledA {
+		qb, ok := enabledB[id]
+		if !ok || len(qa) != len(qb) {
+			return true
+		}
+		for i := range qa {
+			if qa[i] != qb[i] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func applyGroupMembership(c *config.Config, groupID string, requestedNodeIDs []string) error {
+	nodeByID := make(map[string]config.Node, len(c.Nodes))
+	for _, n := range c.Nodes {
+		nodeByID[n.ID] = n
+	}
+	seen := make(map[string]struct{}, len(requestedNodeIDs))
+	orderedMembers := make([]config.Node, 0, len(requestedNodeIDs))
+	for _, rawID := range requestedNodeIDs {
+		nid := strings.TrimSpace(rawID)
+		if nid == "" {
+			continue
+		}
+		if _, dup := seen[nid]; dup {
+			continue
+		}
+		n, ok := nodeByID[nid]
+		if !ok {
+			return fmt.Errorf("未找到节点 %q", nid)
+		}
+		seen[nid] = struct{}{}
+		n.GroupID = groupID
+		orderedMembers = append(orderedMembers, n)
+	}
+
+	// Preserve relative order of all nodes outside this group; place the group's ordered
+	// members cleanly at the position where the group previously appeared (or at end).
+	insertIdx := -1
+	others := make([]config.Node, 0, len(c.Nodes))
+	for _, n := range c.Nodes {
+		if _, inNew := seen[n.ID]; inNew {
+			if insertIdx < 0 && n.GroupID == groupID {
+				insertIdx = len(others)
+			}
+			continue
+		}
+		if n.GroupID == groupID {
+			if insertIdx < 0 {
+				insertIdx = len(others)
+			}
+			n.GroupID = ""
+		}
+		others = append(others, n)
+	}
+	if insertIdx < 0 || insertIdx > len(others) {
+		insertIdx = len(others)
+	}
+	rebuilt := make([]config.Node, 0, len(others)+len(orderedMembers))
+	rebuilt = append(rebuilt, others[:insertIdx]...)
+	rebuilt = append(rebuilt, orderedMembers...)
+	rebuilt = append(rebuilt, others[insertIdx:]...)
+	c.Nodes = rebuilt
+	return nil
+}
+
+func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, buildGroupViews(s.engine.Config()))
+}
+
+func (s *Server) handleAddGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID      string   `json:"id"`
+		Name    string   `json:"name"`
+		NodeIDs []string `json:"node_ids,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "分组名称不能为空")
+		return
+	}
+	grpID := strings.TrimSpace(req.ID)
+	if grpID == "" {
+		grpID = config.NewID("grp")
+	}
+
+	mutate := func(c *config.Config) error {
+		c.Groups = append(c.Groups, config.NodeGroup{ID: grpID, Name: name})
+		if len(req.NodeIDs) > 0 {
+			return applyGroupMembership(c, grpID, req.NodeIDs)
+		}
+		return nil
+	}
+
+	saved, err := s.engine.UpdateConfigSmart(r.Context(), mutate, effectiveQueuesChanged)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for _, gv := range buildGroupViews(saved) {
+		if gv.ID == grpID {
+			writeJSON(w, http.StatusCreated, gv)
+			return
+		}
+	}
+	writeJSON(w, http.StatusCreated, groupView{ID: grpID, Name: name, NodeIDs: []string{}, EndpointIDs: []string{}})
+}
+
+func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Name    *string   `json:"name,omitempty"`
+		NodeIDs *[]string `json:"node_ids,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	mutate := func(c *config.Config) error {
+		idx := -1
+		for i, g := range c.Groups {
+			if g.ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("未找到节点分组 %q", id)
+		}
+		if req.Name != nil {
+			nextName := strings.TrimSpace(*req.Name)
+			if nextName == "" {
+				return errors.New("分组名称不能为空")
+			}
+			c.Groups[idx].Name = nextName
+		}
+		if req.NodeIDs != nil {
+			if err := applyGroupMembership(c, id, *req.NodeIDs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	saved, err := s.engine.UpdateConfigSmart(r.Context(), mutate, effectiveQueuesChanged)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for _, gv := range buildGroupViews(saved) {
+		if gv.ID == id {
+			writeJSON(w, http.StatusOK, gv)
+			return
+		}
+	}
+	writeError(w, http.StatusNotFound, "group not found")
+}
+
+func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var migratedEndpoints []string
+	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		idx := -1
+		for i, g := range c.Groups {
+			if g.ID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return fmt.Errorf("未找到节点分组 %q", id)
+		}
+		formerNodes := c.GroupNodeIDs(id)
+		c.Groups = append(c.Groups[:idx], c.Groups[idx+1:]...)
+		for i := range c.Nodes {
+			if c.Nodes[i].GroupID == id {
+				c.Nodes[i].GroupID = ""
+			}
+		}
+		for i := range c.Endpoints {
+			if c.Endpoints[i].GroupID == id {
+				c.Endpoints[i].GroupID = ""
+				c.Endpoints[i].NodeIDs = append([]string(nil), formerNodes...)
+				migratedEndpoints = append(migratedEndpoints, c.Endpoints[i].ID)
+			}
+		}
+		return nil
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":            id,
+		"migrated_endpoints": migratedEndpoints,
+	})
+}
+
+func (s *Server) handleReorderGroups(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		GroupIDs []string `json:"group_ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.GroupIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "group_ids 不能为空")
+		return
+	}
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		if len(req.GroupIDs) != len(c.Groups) {
+			return fmt.Errorf("分组排序列表长度不匹配（收到 %d，当前共 %d 个分组）", len(req.GroupIDs), len(c.Groups))
+		}
+		byID := make(map[string]config.NodeGroup, len(c.Groups))
+		for _, g := range c.Groups {
+			byID[g.ID] = g
+		}
+		seen := make(map[string]struct{}, len(req.GroupIDs))
+		reordered := make([]config.NodeGroup, 0, len(c.Groups))
+		for _, gid := range req.GroupIDs {
+			if _, dup := seen[gid]; dup {
+				return fmt.Errorf("分组排序列表包含重复 ID：%q", gid)
+			}
+			g, ok := byID[gid]
+			if !ok {
+				return fmt.Errorf("未找到节点分组 %q", gid)
+			}
+			seen[gid] = struct{}{}
+			reordered = append(reordered, g)
+		}
+		c.Groups = reordered
+		return nil
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := make([]string, 0, len(saved.Groups))
+	for _, g := range saved.Groups {
+		ids = append(ids, g.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"group_ids": ids})
+}
+
+func (s *Server) handleReorderNodes(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NodeIDs []string `json:"node_ids,omitempty"`
+		Nodes   []struct {
+			ID      string  `json:"id"`
+			GroupID *string `json:"group_id,omitempty"`
+		} `json:"nodes,omitempty"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	type itemSpec struct {
+		id         string
+		hasGroupID bool
+		groupID    string
+	}
+	var specs []itemSpec
+	if len(req.Nodes) > 0 {
+		specs = make([]itemSpec, 0, len(req.Nodes))
+		for _, item := range req.Nodes {
+			sp := itemSpec{id: strings.TrimSpace(item.ID)}
+			if item.GroupID != nil {
+				sp.hasGroupID = true
+				sp.groupID = strings.TrimSpace(*item.GroupID)
+			}
+			specs = append(specs, sp)
+		}
+	} else if len(req.NodeIDs) > 0 {
+		specs = make([]itemSpec, 0, len(req.NodeIDs))
+		for _, id := range req.NodeIDs {
+			specs = append(specs, itemSpec{id: strings.TrimSpace(id)})
+		}
+	} else {
+		writeError(w, http.StatusBadRequest, "nodes 或 node_ids 不能为空")
+		return
+	}
+
+	mutate := func(c *config.Config) error {
+		if len(specs) != len(c.Nodes) {
+			return fmt.Errorf("节点排序列表长度不匹配（收到 %d，当前共 %d 个节点）", len(specs), len(c.Nodes))
+		}
+		byID := make(map[string]config.Node, len(c.Nodes))
+		for _, n := range c.Nodes {
+			byID[n.ID] = n
+		}
+		seen := make(map[string]struct{}, len(specs))
+		reordered := make([]config.Node, 0, len(c.Nodes))
+		for _, sp := range specs {
+			if _, dup := seen[sp.id]; dup {
+				return fmt.Errorf("节点排序列表包含重复 ID：%q", sp.id)
+			}
+			n, ok := byID[sp.id]
+			if !ok {
+				return fmt.Errorf("未找到节点 %q", sp.id)
+			}
+			if sp.hasGroupID {
+				n.GroupID = sp.groupID
+			}
+			seen[sp.id] = struct{}{}
+			reordered = append(reordered, n)
+		}
+		c.Nodes = reordered
+		return nil
+	}
+
+	saved, err := s.engine.UpdateConfigSmart(r.Context(), mutate, effectiveQueuesChanged)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := make([]string, 0, len(saved.Nodes))
+	for _, n := range saved.Nodes {
+		ids = append(ids, n.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node_ids": ids})
+}
+
+func (s *Server) handleSetNodeCountry(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		CountryCode string `json:"country_code"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	raw := strings.TrimSpace(req.CountryCode)
+	norm := ""
+	if raw != "" {
+		norm = geoip.NormalizeCountryCode(raw)
+		if norm == "" {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("无效的国家代码 %q（请填写 2 位 ISO 国家代码，例如 US、HK、JP）", raw))
+			return
+		}
+	}
+
+	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		for i := range c.Nodes {
+			if c.Nodes[i].ID == id {
+				c.Nodes[i].CountryCode = norm
+				return nil
+			}
+		}
+		return fmt.Errorf("未找到节点 %q", id)
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if norm == "" {
+		s.engine.Monitor().RefreshGeoForNode(id)
+	}
+
+	resp := map[string]any{
+		"id":           id,
+		"country_code": norm,
+		"country_name": "",
+		"country_flag": "",
+		"geo_source":   "",
+	}
+	if info, ok := geoip.ManualInfo(norm); ok {
+		resp["country_name"] = info.CountryName
+		resp["country_flag"] = info.Flag
+		resp["geo_source"] = info.Source
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
@@ -796,12 +1408,17 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 		node.Enabled = true
 	}
 	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		c.Nodes = append(c.Nodes, node)
 		if req.BindEndpointID != "" {
 			found := false
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == req.BindEndpointID {
-					c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, node.ID)
+					if c.Endpoints[i].GroupID != "" {
+						if node.GroupID == "" {
+							node.GroupID = c.Endpoints[i].GroupID
+						}
+					} else {
+						c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, node.ID)
+					}
 					found = true
 					break
 				}
@@ -810,6 +1427,7 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 				return fmt.Errorf("bind_endpoint_id %q not found", req.BindEndpointID)
 			}
 		}
+		c.Nodes = append(c.Nodes, node)
 		return nil
 	}, true)
 	if err != nil {
@@ -822,7 +1440,11 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var req config.Node
+	var req struct {
+		config.Node
+		GroupIDPtr     *string `json:"group_id"`
+		CountryCodePtr *string `json:"country_code"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -831,12 +1453,23 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		for i := range c.Nodes {
 			if c.Nodes[i].ID == id {
-				req.ID = id
-				if req.Password == "" {
-					req.Password = c.Nodes[i].Password
+				node := req.Node
+				node.ID = id
+				if node.Password == "" {
+					node.Password = c.Nodes[i].Password
 				}
-				c.Nodes[i] = req
-				updated = req
+				if req.GroupIDPtr != nil {
+					node.GroupID = *req.GroupIDPtr
+				} else {
+					node.GroupID = c.Nodes[i].GroupID
+				}
+				if req.CountryCodePtr != nil {
+					node.CountryCode = *req.CountryCodePtr
+				} else {
+					node.CountryCode = c.Nodes[i].CountryCode
+				}
+				c.Nodes[i] = node
+				updated = node
 				return nil
 			}
 		}
@@ -899,6 +1532,7 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Input          string `json:"input"`
 		URL            string `json:"url"`
+		GroupID        string `json:"group_id"`
 		BindEndpointID string `json:"bind_endpoint_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -938,14 +1572,27 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	groupID := strings.TrimSpace(req.GroupID)
 	_, err = s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		c.Nodes = append(c.Nodes, parsed...)
+		if groupID != "" {
+			for i := range parsed {
+				parsed[i].GroupID = groupID
+			}
+		}
 		if req.BindEndpointID != "" {
 			found := false
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == req.BindEndpointID {
-					for _, n := range parsed {
-						c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, n.ID)
+					if c.Endpoints[i].GroupID != "" {
+						if groupID == "" {
+							for j := range parsed {
+								parsed[j].GroupID = c.Endpoints[i].GroupID
+							}
+						}
+					} else {
+						for _, n := range parsed {
+							c.Endpoints[i].NodeIDs = append(c.Endpoints[i].NodeIDs, n.ID)
+						}
 					}
 					found = true
 					break
@@ -955,6 +1602,7 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 				return fmt.Errorf("bind_endpoint_id %q not found", req.BindEndpointID)
 			}
 		}
+		c.Nodes = append(c.Nodes, parsed...)
 		return nil
 	}, true)
 	if err != nil {
@@ -1302,7 +1950,13 @@ func (s *Server) handlePutAlerts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	isExtWeb := s.isExternalWebRequest(r)
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		if isExtWeb {
+			// External Web sessions may only update WebhookURL; host desktop/popup flags stay unchanged.
+			ac.DesktopNotify = c.Alerts.DesktopNotify
+			ac.CriticalPopup = c.Alerts.CriticalPopup
+		}
 		c.Alerts = ac
 		return nil
 	}, false)
@@ -1323,7 +1977,44 @@ func (s *Server) handleTestAlert(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	s.authMu.Lock()
+	if !s.lastTestAlert.IsZero() && time.Since(s.lastTestAlert) < time.Second {
+		s.authMu.Unlock()
+		writeError(w, http.StatusTooManyRequests, "测试告警触发过于频繁，请 1 秒后再试")
+		return
+	}
+	s.lastTestAlert = time.Now()
+	s.authMu.Unlock()
+
+	isExtWeb := s.isExternalWebRequest(r)
+	if isExtWeb && req.Critical {
+		writeError(w, http.StatusForbidden, "Web 管理界面不支持触发宿主机强提醒弹窗，请在桌面客户端中测试")
+		return
+	}
+
 	cfg := s.engine.Config()
+	if isExtWeb {
+		wh := strings.TrimSpace(cfg.Alerts.WebhookURL)
+		if wh == "" {
+			writeError(w, http.StatusBadRequest, "请先填写并保存告警回调地址（Webhook）")
+			return
+		}
+		ev := notify.Event{
+			Type:     notify.TypeTest,
+			Severity: notify.SeverityWarning,
+			Title:    "HS-PRX Webhook 测试告警",
+			Message:  "这是一条来自 Web 管理界面的告警回调连通性测试。",
+		}
+		emitted, err := s.engine.Notifier().SendWebhookTest(r.Context(), wh, ev)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, emitted)
+		return
+	}
+
 	ev := notify.Event{
 		Type:     notify.TypeTest,
 		Severity: notify.SeverityWarning,
@@ -1344,6 +2035,10 @@ func (s *Server) handleGetAlertPermission(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleRequestAlertPermission(w http.ResponseWriter, r *http.Request) {
+	if !s.isDesktopRequest(r) && !s.isBearerTokenValid(r, s.engine.Config().API) {
+		writeError(w, http.StatusBadRequest, "Web 管理界面不支持请求本机桌面通知权限，请在桌面客户端中操作")
+		return
+	}
 	info := s.engine.Notifier().RequestNotificationPermission()
 	s.engine.NotifyChange()
 	writeJSON(w, http.StatusOK, info)
@@ -1468,6 +2163,17 @@ func (s *Server) handleDaemonInstall(w http.ResponseWriter, r *http.Request) {
 	if req.System != nil {
 		useSystem = *req.System
 	}
+	isWebBrowser := !s.isDesktopRequest(r) && !s.isBearerTokenValid(r, s.engine.Config().API)
+	if isWebBrowser {
+		if mode == "app" {
+			writeError(w, http.StatusBadRequest, "Web 管理界面不支持配置桌面托盘自启，请在桌面客户端或本机终端操作")
+			return
+		}
+		if !useSystem || !daemon.WebSystemManageable() {
+			writeError(w, http.StatusBadRequest, "当前环境不支持在 Web 管理界面直接配置系统开机自启，请在本机终端使用 hs-prx daemon 命令或在桌面端操作")
+			return
+		}
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1489,6 +2195,11 @@ func (s *Server) handleDaemonInstall(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDaemonUninstall(w http.ResponseWriter, r *http.Request) {
+	isWebBrowser := !s.isDesktopRequest(r) && !s.isBearerTokenValid(r, s.engine.Config().API)
+	if isWebBrowser && !daemon.WebSystemManageable() {
+		writeError(w, http.StatusBadRequest, "当前环境不支持在 Web 管理界面直接卸载系统开机自启，请在本机终端执行 hs-prx daemon uninstall 或在桌面端操作")
+		return
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

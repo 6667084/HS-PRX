@@ -17,13 +17,14 @@ import (
 )
 
 type Options struct {
-	Engine    *app.Engine
-	APIURL    string
-	APIToken  string
-	URL       string
-	Title     string
-	Minimized bool
-	OnQuit    func()
+	Engine     *app.Engine
+	APIURL     string
+	APIToken   string
+	DesktopKey string
+	URL        string
+	Title      string
+	Minimized  bool
+	OnQuit     func()
 }
 
 type TrayModel struct {
@@ -85,10 +86,16 @@ func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
 			default:
 				detail = nodeLabel
 			}
+		} else if er.GroupName != "" {
+			detail = fmt.Sprintf("分组「%s」暂无节点", er.GroupName)
 		} else {
 			detail = "未绑定节点"
 		}
-		m.Endpoints = append(m.Endpoints, fmt.Sprintf(":%d (%s) → %s", er.Endpoint.Port, er.Endpoint.Protocol, detail))
+		grpPrefix := ""
+		if er.GroupName != "" {
+			grpPrefix = fmt.Sprintf("[%s] ", er.GroupName)
+		}
+		m.Endpoints = append(m.Endpoints, fmt.Sprintf(":%d (%s) %s→ %s", er.Endpoint.Port, er.Endpoint.Protocol, grpPrefix, detail))
 	}
 	if len(m.Endpoints) == 0 {
 		m.Endpoints = []string{"无启用端口"}
@@ -110,14 +117,14 @@ func resolveInitialDesktopConfig(opts Options) config.DesktopConfig {
 	}
 	if opts.APIURL != "" {
 		var snap app.StatusSnapshot
-		if err := desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodGet, "/api/status", nil, &snap); err == nil {
+		if err := desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodGet, "/api/status", nil, &snap); err == nil {
 			return snap.Desktop
 		}
 	}
 	return config.DefaultConfig().Desktop
 }
 
-func desktopAPIDo(baseURL, token, method, path string, body any, out any) error {
+func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out any) error {
 	if strings.TrimSpace(baseURL) == "" {
 		return fmt.Errorf("missing API URL")
 	}
@@ -143,6 +150,9 @@ func desktopAPIDo(baseURL, token, method, path string, body any, out any) error 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	if desktopKey != "" {
+		req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: desktopKey})
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -163,7 +173,7 @@ func desktopAPIDo(baseURL, token, method, path string, body any, out any) error 
 
 // watchAttachedDaemon subscribes to an already-running HS-PRX daemon's SSE stream so that
 // attached desktop instances still get real-time tray updates, desktop visibility sync, native notifications, and critical popups.
-func watchAttachedDaemon(ctx context.Context, baseURL, token string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool)) {
+func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool)) {
 	if strings.TrimSpace(baseURL) == "" {
 		return
 	}
@@ -182,6 +192,9 @@ func watchAttachedDaemon(ctx context.Context, baseURL, token string, onStatus fu
 		req.Header.Set("Accept", "text/event-stream")
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if desktopKey != "" {
+			req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: desktopKey})
 		}
 		resp, err := client.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {

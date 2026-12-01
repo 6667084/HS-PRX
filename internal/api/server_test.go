@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -31,9 +35,10 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		StateFile:  filepath.Join(dir, "updater-state.json"),
 	}
 
-	// Pre-seed token-protected config.
+	// Pre-seed token-protected config with Web UI explicitly enabled.
 	cfg := config.DefaultConfig()
 	cfg.API.Token = "test-secret-token"
+	cfg.API.SetWebUIEnabled(true)
 	if err := config.NewStore(paths).Save(cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -582,5 +587,505 @@ func TestWebPasswordLoginChangeLogoutAndOptionalUI(t *testing.T) {
 	uiResp.Body.Close()
 	if uiResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 when WebUIDisabled=true, got %d", uiResp.StatusCode)
+	}
+}
+
+func TestNodeCountryGroupsDragReorderAndEndpointGroupBinding(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+		LogFile:    filepath.Join(dir, "hs-prx.log"),
+		StateFile:  filepath.Join(dir, "updater-state.json"),
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "US-Alpha", Server: "198.51.100.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n2", Name: "US-Beta", Server: "198.51.100.2", Port: 443, Password: "p", Enabled: true},
+		{ID: "n3", Name: "JP-Tokyo", Server: "198.51.100.3", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].NodeIDs = []string{"n1"}
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	base := "http://" + addr
+	client := &http.Client{Timeout: 5 * time.Second}
+	doJSON := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, base+path, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	// 1. Country catalog returns >= 200 entries.
+	code, body := doJSON(http.MethodGet, "/api/geo/countries", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/geo/countries -> %d %s", code, body)
+	}
+	var countries []map[string]any
+	if err := json.Unmarshal(body, &countries); err != nil || len(countries) < 200 {
+		t.Fatalf("unexpected countries catalog len=%d err=%v", len(countries), err)
+	}
+
+	// 2. Manual country code set, alias normalization (uk -> GB), invalid rejection, and reset.
+	code, body = doJSON(http.MethodPut, "/api/nodes/n1/country", `{"country_code":"us"}`)
+	if code != http.StatusOK || !strings.Contains(string(body), `"country_code":"US"`) || !strings.Contains(string(body), "🇺🇸") {
+		t.Fatalf("set country US failed: %d %s", code, body)
+	}
+	code, body = doJSON(http.MethodPut, "/api/nodes/n2/country", `{"country_code":"uk"}`)
+	if code != http.StatusOK || !strings.Contains(string(body), `"country_code":"GB"`) {
+		t.Fatalf("set country uk->GB failed: %d %s", code, body)
+	}
+	code, _ = doJSON(http.MethodPut, "/api/nodes/n2/country", `{"country_code":"XX"}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid country XX, got %d", code)
+	}
+	code, _ = doJSON(http.MethodPut, "/api/nodes/n2/country", `{"country_code":"US"}`)
+	if code != http.StatusOK {
+		t.Fatalf("set n2 country US failed: %d", code)
+	}
+
+	// 3. Create groups "US" (n1, n2) and "JP" (n3), then reorder groups to ["JP", "US"].
+	code, body = doJSON(http.MethodPost, "/api/groups", `{"name":"US","node_ids":["n1","n2"]}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create US group failed: %d %s", code, body)
+	}
+	var grpUS map[string]any
+	_ = json.Unmarshal(body, &grpUS)
+	usID := grpUS["id"].(string)
+
+	code, body = doJSON(http.MethodPost, "/api/groups", `{"name":"JP","node_ids":["n3"]}`)
+	if code != http.StatusCreated {
+		t.Fatalf("create JP group failed: %d %s", code, body)
+	}
+	var grpJP map[string]any
+	_ = json.Unmarshal(body, &grpJP)
+	jpID := grpJP["id"].(string)
+
+	code, body = doJSON(http.MethodPost, "/api/groups/reorder", fmt.Sprintf(`{"group_ids":[%q,%q]}`, jpID, usID))
+	if code != http.StatusOK {
+		t.Fatalf("reorder groups failed: %d %s", code, body)
+	}
+
+	// 4. Bind ep-default directly to group US.
+	epPayload := fmt.Sprintf(`{"name":"默认端口","protocol":"mixed","listen":"127.0.0.1","port":23333,"enabled":true,"auth":{"enabled":false},"group_id":%q,"node_ids":[]}`, usID)
+	code, body = doJSON(http.MethodPut, "/api/endpoints/ep-default", epPayload)
+	if code != http.StatusOK {
+		t.Fatalf("bind endpoint to group failed: %d %s", code, body)
+	}
+
+	// Verify status reflects group binding and order [n1, n2].
+	code, body = doJSON(http.MethodGet, "/api/status", "")
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d", code)
+	}
+	var snap app.StatusSnapshot
+	if err := json.Unmarshal(body, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Groups) != 2 || snap.Groups[0].ID != jpID || snap.Groups[1].ID != usID {
+		t.Fatalf("unexpected group order in snapshot: %+v", snap.Groups)
+	}
+	epRT := snap.Endpoints[0]
+	if epRT.GroupID != usID || epRT.GroupName != "US" || len(epRT.EffectiveNodeIDs) != 2 || epRT.EffectiveNodeIDs[0] != "n1" || epRT.EffectiveNodeIDs[1] != "n2" {
+		t.Fatalf("unexpected group-bound endpoint runtime: %+v", epRT)
+	}
+
+	// 5. Drag-reorder nodes (swap n2 before n1 in US, and move n3 into US at #3) via POST /api/nodes/reorder!
+	reorderNodesBody := fmt.Sprintf(`{"nodes":[{"id":"n2","group_id":%q},{"id":"n1","group_id":%q},{"id":"n3","group_id":%q}]}`, usID, usID, usID)
+	code, body = doJSON(http.MethodPost, "/api/nodes/reorder", reorderNodesBody)
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/nodes/reorder failed: %d %s", code, body)
+	}
+	_, body = doJSON(http.MethodGet, "/api/status", "")
+	snap = app.StatusSnapshot{}
+	_ = json.Unmarshal(body, &snap)
+	epRT = snap.Endpoints[0]
+	if len(epRT.EffectiveNodeIDs) != 3 || epRT.EffectiveNodeIDs[0] != "n2" || epRT.EffectiveNodeIDs[1] != "n1" || epRT.EffectiveNodeIDs[2] != "n3" {
+		t.Fatalf("expected endpoint effective queue to dynamically follow reordered group [n2 n1 n3], got %v", epRT.EffectiveNodeIDs)
+	}
+	if epRT.ActiveNodeID != "n2" {
+		t.Fatalf("expected active node to switch immediately to new #1 node n2, got %q", epRT.ActiveNodeID)
+	}
+
+	// 6. Deleting group US ungroups its nodes and migrates ep-default cleanly to explicit node_ids [n2, n1, n3] (zero outage!).
+	code, body = doJSON(http.MethodDelete, "/api/groups/"+usID, "")
+	if code != http.StatusOK {
+		t.Fatalf("DELETE /api/groups/%s failed: %d %s", usID, code, body)
+	}
+	_, body = doJSON(http.MethodGet, "/api/status", "")
+	snap = app.StatusSnapshot{}
+	_ = json.Unmarshal(body, &snap)
+	epRT = snap.Endpoints[0]
+	if epRT.GroupID != "" || len(epRT.EffectiveNodeIDs) != 3 || epRT.EffectiveNodeIDs[0] != "n2" {
+		t.Fatalf("expected seamless endpoint migration on group deletion, got %+v", epRT)
+	}
+}
+
+func TestWebUIToggleAndDesktopKeyIsolation(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+		LogFile:    filepath.Join(dir, "hs-prx.log"),
+		StateFile:  filepath.Join(dir, "updater-state.json"),
+	}
+
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	base := "http://" + addr
+
+	extClient := &http.Client{Timeout: 5 * time.Second}
+	resp, err := extClient.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	if runtime.GOOS == "darwin" {
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected external GET / to return 404 by default on darwin, got %d", resp.StatusCode)
+		}
+	} else {
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected external GET / to return 200 by default on %s, got %d", runtime.GOOS, resp.StatusCode)
+		}
+	}
+
+	// Spoofed ?desktop=1 without valid desktop key must NOT grant desktop access.
+	spoofResp, err := extClient.Get(base + "/api/auth/info?desktop=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spoofInfo map[string]any
+	_ = json.NewDecoder(spoofResp.Body).Decode(&spoofInfo)
+	spoofResp.Body.Close()
+	if spoofInfo["client_is_desktop"] != false {
+		t.Fatalf("expected spoofed ?desktop=1 to report client_is_desktop=false, got %+v", spoofInfo)
+	}
+
+	// Native desktop client with valid dk query gets 200 + HttpOnly hs_prx_desktop cookie even when Web UI is OFF.
+	deskJar, _ := cookiejar.New(nil)
+	deskClient := &http.Client{Timeout: 5 * time.Second, Jar: deskJar}
+	deskResp, err := deskClient.Get(base + "/?desktop=1&dk=" + srv.DesktopKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	deskBody, _ := io.ReadAll(deskResp.Body)
+	deskResp.Body.Close()
+	if deskResp.StatusCode != http.StatusOK || !strings.Contains(string(deskBody), "HS-PRX") {
+		t.Fatalf("expected desktop GET /?desktop=1&dk=... to return 200, got %d", deskResp.StatusCode)
+	}
+
+	// Subsequent subresource & API requests from desktop WebView succeed via hs_prx_desktop cookie without dk in URL.
+	jsResp, err := deskClient.Get(base + "/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, jsResp.Body)
+	jsResp.Body.Close()
+	if jsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected desktop cookie subresource GET /app.js to return 200, got %d", jsResp.StatusCode)
+	}
+
+	deskAuthResp, err := deskClient.Get(base + "/api/auth/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deskInfo map[string]any
+	_ = json.NewDecoder(deskAuthResp.Body).Decode(&deskInfo)
+	deskAuthResp.Body.Close()
+	if deskInfo["client_is_desktop"] != true || deskInfo["authenticated"] != true {
+		t.Fatalf("expected desktop client_is_desktop=true and authenticated=true, got %+v", deskInfo)
+	}
+
+	// Toggle Web UI ON via PUT /api/web from desktop client.
+	putWeb := func(enabled bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"enabled":%t}`, enabled)
+		req, _ := http.NewRequest(http.MethodPut, base+"/api/web", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		r, err := deskClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("PUT /api/web enabled=%t failed: %d", enabled, r.StatusCode)
+		}
+	}
+
+	putWeb(true)
+	onResp, err := extClient.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, onResp.Body)
+	onResp.Body.Close()
+	if onResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected external GET / to return 200 after enabling Web UI, got %d", onResp.StatusCode)
+	}
+
+	// External browser must be blocked from desktop-only daemon install (mode=app).
+	appDaemonReq, _ := http.NewRequest(http.MethodPost, base+"/api/daemon/install", strings.NewReader(`{"mode":"app","system":false}`))
+	appDaemonReq.Header.Set("Content-Type", "application/json")
+	appDaemonResp, err := extClient.Do(appDaemonReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, appDaemonResp.Body)
+	appDaemonResp.Body.Close()
+	if appDaemonResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected external web daemon app install to return 400, got %d", appDaemonResp.StatusCode)
+	}
+
+	// Toggle Web UI OFF again: external browser gets 404, while desktop WebView still works seamlessly.
+	putWeb(false)
+	offResp, err := extClient.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, offResp.Body)
+	offResp.Body.Close()
+	if offResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected external GET / to return 404 after disabling Web UI, got %d", offResp.StatusCode)
+	}
+	deskAgain, err := deskClient.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, deskAgain.Body)
+	deskAgain.Body.Close()
+	if deskAgain.StatusCode != http.StatusOK {
+		t.Fatalf("expected desktop GET / to remain 200 when Web UI is OFF, got %d", deskAgain.StatusCode)
+	}
+}
+
+func TestCodexAuditSecurityAndPersistenceFixes(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+		LogFile:    filepath.Join(dir, "hs-prx.log"),
+		StateFile:  filepath.Join(dir, "updater-state.json"),
+	}
+
+	// Mock Webhook receiver for synchronous Web test verification.
+	webhookHits := 0
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webhookHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.API.WebUsername = "admin"
+	cfg.API.WebPassword = "secret123"
+	cfg.API.SetWebUIEnabled(true)
+	cfg.Alerts.DesktopNotify = true
+	cfg.Alerts.CriticalPopup = true
+	cfg.Groups = []config.NodeGroup{{ID: "grp-us", Name: "US"}}
+	cfg.Nodes = []config.Node{{
+		ID: "n1", Name: "US-1", GroupID: "grp-us", CountryCode: "US",
+		Server: "1.1.1.1", Port: 443, Password: "p", Enabled: true,
+	}}
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "http://" + addr
+
+	// 1. Login as external Web browser.
+	webJar, _ := cookiejar.New(nil)
+	webClient := &http.Client{Timeout: 5 * time.Second, Jar: webJar}
+	doReq := func(cl *http.Client, method, p, body string) *http.Response {
+		t.Helper()
+		var r io.Reader
+		if body != "" {
+			r = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, base+p, r)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := cl.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	loginResp := doReq(webClient, http.MethodPost, "/api/auth/login", `{"username":"admin","password":"secret123"}`)
+	loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusOK {
+		t.Fatalf("web login failed: %d", loginResp.StatusCode)
+	}
+
+	// 2. External Web CANNOT mutate desktop settings (403) or trigger critical host popup (403).
+	rDesk := doReq(webClient, http.MethodPut, "/api/desktop", `{"popover_mode":false,"hide_dock_icon":false,"hide_menu_bar_icon":false,"hide_status_bar":true}`)
+	rDesk.Body.Close()
+	if rDesk.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for external Web PUT /api/desktop, got %d", rDesk.StatusCode)
+	}
+
+	rCrit := doReq(webClient, http.MethodPost, "/api/alerts/test", `{"critical":true}`)
+	rCrit.Body.Close()
+	if rCrit.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for external Web critical test alert, got %d", rCrit.StatusCode)
+	}
+
+	// 3. External Web PUT /api/alerts can set WebhookURL while preserving host desktop_notify & critical_popup!
+	rAlerts := doReq(webClient, http.MethodPut, "/api/alerts", fmt.Sprintf(`{"desktop_notify":false,"critical_popup":false,"webhook_url":%q}`, whSrv.URL))
+	var savedAlerts config.AlertConfig
+	_ = json.NewDecoder(rAlerts.Body).Decode(&savedAlerts)
+	rAlerts.Body.Close()
+	if rAlerts.StatusCode != http.StatusOK || !savedAlerts.DesktopNotify || !savedAlerts.CriticalPopup || savedAlerts.WebhookURL != whSrv.URL {
+		t.Fatalf("expected host alert flags preserved & webhook updated, got code=%d alerts=%+v", rAlerts.StatusCode, savedAlerts)
+	}
+
+	// Wait past 1s rate limit, then test synchronous Webhook delivery from Web client.
+	time.Sleep(1100 * time.Millisecond)
+	rWh := doReq(webClient, http.MethodPost, "/api/alerts/test", `{"critical":false}`)
+	rWh.Body.Close()
+	if rWh.StatusCode != http.StatusOK || webhookHits != 1 {
+		t.Fatalf("expected synchronous webhook test 200 with 1 hit, got code=%d hits=%d", rWh.StatusCode, webhookHits)
+	}
+
+	// 4. PUT /api/nodes/{id} without group_id/country_code preserves existing group & manual country!
+	rNode := doReq(webClient, http.MethodPut, "/api/nodes/n1", `{"name":"US-1-Renamed","server":"1.1.1.1","port":443,"enabled":true}`)
+	var savedNode config.Node
+	_ = json.NewDecoder(rNode.Body).Decode(&savedNode)
+	rNode.Body.Close()
+	if rNode.StatusCode != http.StatusOK || savedNode.GroupID != "grp-us" || savedNode.CountryCode != "US" {
+		t.Fatalf("expected PUT /api/nodes/{id} to preserve omitted group_id/country_code, got %+v", savedNode)
+	}
+
+	// 5. Turning Web UI OFF invalidates existing Web session AND blocks fresh /api/auth/login (403)!
+	deskJar, _ := cookiejar.New(nil)
+	deskClient := &http.Client{Timeout: 5 * time.Second, Jar: deskJar}
+	rInitDesk := doReq(deskClient, http.MethodGet, "/?desktop=1&dk="+srv.DesktopKey(), "")
+	rInitDesk.Body.Close()
+	if rInitDesk.StatusCode != http.StatusOK {
+		t.Fatalf("desktop init failed: %d", rInitDesk.StatusCode)
+	}
+
+	rOff := doReq(deskClient, http.MethodPut, "/api/web", `{"enabled":false}`)
+	rOff.Body.Close()
+	if rOff.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/web false failed: %d", rOff.StatusCode)
+	}
+	rOldSess := doReq(webClient, http.MethodGet, "/api/status", "")
+	rOldSess.Body.Close()
+	if rOldSess.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for revoked Web session after Web UI off, got %d", rOldSess.StatusCode)
+	}
+	rReLogin := doReq(webClient, http.MethodPost, "/api/auth/login", `{"username":"admin","password":"secret123"}`)
+	rReLogin.Body.Close()
+	if rReLogin.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for Web login while Web UI is OFF, got %d", rReLogin.StatusCode)
+	}
+
+	// 6. Changing credentials via PUT /api/auth/credentials MUST NOT re-enable a disabled Web UI!
+	rCred := doReq(deskClient, http.MethodPut, "/api/auth/credentials", `{"username":"admin","current_password":"secret123","new_password":"newpass456"}`)
+	rCred.Body.Close()
+	if rCred.StatusCode != http.StatusOK {
+		t.Fatalf("desktop PUT /api/auth/credentials failed: %d", rCred.StatusCode)
+	}
+	if eng.Config().API.IsWebUIEnabled() {
+		t.Fatalf("PUT /api/auth/credentials silently re-enabled disabled Web UI!")
+	}
+
+	// 7. Persistent desktop.key survives server restart so existing desktop cookie stays valid!
+	firstKey := srv.DesktopKey()
+	_ = srv.Shutdown(context.Background())
+
+	srv2 := NewServer(eng, ui.FS())
+	if srv2.DesktopKey() != firstKey {
+		t.Fatalf("expected persistent desktopKey %q across restart, got %q", firstKey, srv2.DesktopKey())
+	}
+	addr2, err := srv2.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Shutdown(context.Background())
+
+	// Send previous desktop cookie to new server instance while Web UI is OFF -> must succeed!
+	req2, _ := http.NewRequest(http.MethodGet, "http://"+addr2+"/", nil)
+	req2.AddCookie(&http.Cookie{Name: desktopCookieName, Value: firstKey})
+	resp2, err := (&http.Client{Timeout: 5 * time.Second}).Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected persisted desktop cookie to succeed after restart, got %d", resp2.StatusCode)
 	}
 }

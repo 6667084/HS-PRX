@@ -87,7 +87,7 @@ func Run(opts Options) error {
 		})
 		go pushTraySnapshot(opts.Engine.Status())
 	} else if opts.APIURL != "" {
-		go watchAttachedDaemon(watchCtx, opts.APIURL, opts.APIToken,
+		go watchAttachedDaemon(watchCtx, opts.APIURL, opts.APIToken, opts.DesktopKey,
 			func(snap app.StatusSnapshot) {
 				pushTraySnapshot(snap)
 			},
@@ -234,9 +234,9 @@ func hsPrxDarwinSetRoutingMode(cMode *C.char) {
 	if opts.APIURL != "" {
 		go func() {
 			var rt config.RoutingConfig
-			if err := desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodGet, "/api/routing", nil, &rt); err == nil {
+			if err := desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodGet, "/api/routing", nil, &rt); err == nil {
 				rt.Mode = mode
-				_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodPut, "/api/routing", rt, nil)
+				_ = desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodPut, "/api/routing", rt, nil)
 			}
 		}()
 	}
@@ -255,7 +255,7 @@ func hsPrxDarwinProbeNow() {
 	}
 	if opts.APIURL != "" {
 		go func() {
-			_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodPost, "/api/nodes/probe", map[string]string{"mode": "real"}, nil)
+			_ = desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodPost, "/api/nodes/probe", map[string]string{"mode": "real"}, nil)
 		}()
 	}
 }
@@ -288,9 +288,9 @@ func hsPrxDarwinUpdateDesktop(popoverMode, hideDockIcon, hideMenuBarIcon C.int) 
 	if opts.APIURL != "" {
 		go func() {
 			var d config.DesktopConfig
-			_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodGet, "/api/desktop", nil, &d)
+			_ = desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodGet, "/api/desktop", nil, &d)
 			apply(&d)
-			_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodPut, "/api/desktop", d, nil)
+			_ = desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodPut, "/api/desktop", d, nil)
 		}()
 	}
 }

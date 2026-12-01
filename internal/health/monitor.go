@@ -446,6 +446,10 @@ func (m *Monitor) SetGeoCache(cache *geoip.Cache) {
 		if !ok || st == nil {
 			continue
 		}
+		if info, manual := geoip.ManualInfo(n.CountryCode); manual {
+			applyGeoToStatus(st, info)
+			continue
+		}
 		if info, hit := cache.Get(n.ID, nodeServerKey(n)); hit {
 			applyGeoToStatus(st, info)
 		}
@@ -464,11 +468,16 @@ func applyGeoToStatus(st *NodeStatus, info geoip.Info) {
 	st.CountryCode = info.CountryCode
 	st.CountryName = info.CountryName
 	st.CountryFlag = info.Flag
-	st.ExitIP = info.IP
+	if info.IP != "" || info.Source != geoip.SourceManual {
+		st.ExitIP = info.IP
+	}
 	st.GeoSource = info.Source
 }
 
 func (m *Monitor) scheduleGeoLookup(n config.Node, proxyHealthy bool) {
+	if _, manual := geoip.ManualInfo(n.CountryCode); manual {
+		return
+	}
 	locator, ok := m.prober.(GeoLocator)
 	if !ok || strings.TrimSpace(n.Server) == "" {
 		return
@@ -524,6 +533,13 @@ func (m *Monitor) scheduleGeoLookup(n config.Node, proxyHealthy bool) {
 
 		changed := false
 		m.mu.Lock()
+		// Never overwrite a manual country code chosen while the async lookup was in flight.
+		if curNode, found := m.cfg.FindNode(n.ID); found {
+			if _, manual := geoip.ManualInfo(curNode.CountryCode); manual {
+				m.mu.Unlock()
+				return
+			}
+		}
 		if st, exists := m.nodes[n.ID]; exists && st != nil {
 			if st.CountryCode != info.CountryCode || st.ExitIP != info.IP || st.GeoSource != info.Source {
 				applyGeoToStatus(st, info)
@@ -535,6 +551,21 @@ func (m *Monitor) scheduleGeoLookup(n config.Node, proxyHealthy bool) {
 			m.fireDelta()
 		}
 	}()
+}
+
+// RefreshGeoForNode asynchronously resolves GeoIP for a single node (skipped if manually overridden).
+func (m *Monitor) RefreshGeoForNode(nodeID string) {
+	m.mu.RLock()
+	n, ok := m.cfg.FindNode(nodeID)
+	healthy := false
+	if st, exists := m.nodes[nodeID]; exists && st != nil && st.Status == StatusHealthy {
+		healthy = true
+	}
+	m.mu.RUnlock()
+	if !ok {
+		return
+	}
+	m.scheduleGeoLookup(n, healthy)
 }
 
 // RefreshGeoForAll asynchronously resolves country flags for nodes missing fresh GeoIP records.
@@ -575,6 +606,12 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 	m.geoMu.Unlock()
 
 	m.mu.Lock()
+	prevCfg := m.cfg
+	prevValidNodes := make(map[string]config.Node, len(prevCfg.Nodes))
+	for _, n := range prevCfg.Nodes {
+		prevValidNodes[n.ID] = n
+	}
+
 	m.cfg = cfg.Clone()
 	m.cfgGen++
 
@@ -591,17 +628,26 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 			}
 			m.nodes[n.ID] = st
 		}
+		if info, manual := geoip.ManualInfo(n.CountryCode); manual {
+			applyGeoToStatus(st, info)
+			continue
+		}
 		if cache != nil {
 			if info, hit := cache.Get(n.ID, nodeServerKey(n)); hit {
 				applyGeoToStatus(st, info)
 			} else if st.CountryCode != "" {
-				// Server changed -> clear stale flag until re-resolved.
+				// Server changed or manual country cleared -> clear stale flag until re-resolved.
 				st.CountryCode = ""
 				st.CountryName = ""
 				st.CountryFlag = ""
 				st.ExitIP = ""
 				st.GeoSource = ""
 			}
+		} else if st.GeoSource == geoip.SourceManual {
+			st.CountryCode = ""
+			st.CountryName = ""
+			st.CountryFlag = ""
+			st.GeoSource = ""
 		}
 	}
 	for id := range m.nodes {
@@ -613,7 +659,7 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 	validEps := make(map[string]struct{}, len(cfg.Endpoints))
 	for _, ep := range cfg.Endpoints {
 		validEps[ep.ID] = struct{}{}
-		enabledBound := filterEnabledNodes(ep.NodeIDs, validNodes)
+		enabledBound := filterEnabledNodes(cfg.EffectiveEndpointNodeIDs(ep), validNodes)
 		st, exists := m.endpoints[ep.ID]
 		if !exists {
 			st = &EndpointStatus{EndpointID: ep.ID}
@@ -626,14 +672,28 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 			st.AllDownAlerted = false
 			continue
 		}
+
+		prevFirst := ""
+		var prevBound []string
+		if prevEp, ok := prevCfg.FindEndpoint(ep.ID); ok {
+			prevBound = filterEnabledNodes(prevCfg.EffectiveEndpointNodeIDs(prevEp), prevValidNodes)
+			if len(prevBound) > 0 {
+				prevFirst = prevBound[0]
+			}
+		}
+
+		queueChanged := !stringSlicesEqual(prevBound, enabledBound)
 		if !containsString(enabledBound, st.ActiveNodeID) {
-			st.ActiveNodeID = enabledBound[0]
+			st.ActiveNodeID = m.pickBestActiveLocked(enabledBound)
 			st.ManualPinned = false
 			st.AllDown = false
 			st.AllDownAlerted = false
+		} else if queueChanged && prevFirst != "" && prevFirst != enabledBound[0] && !st.ManualPinned {
+			// Primary node in group or port queue changed -> follow new priority order immediately.
+			st.ActiveNodeID = m.pickBestActiveLocked(enabledBound)
 		}
 		// If user moved a node to #1, unpin previous manual choice so new primary order takes effect.
-		if st.ActiveNodeID == enabledBound[0] {
+		if queueChanged && st.ActiveNodeID == enabledBound[0] {
 			st.ManualPinned = false
 		}
 	}
@@ -647,6 +707,38 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 	if cache != nil {
 		cache.Prune(validNodeIDs)
 	}
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *Monitor) pickBestActiveLocked(queue []string) string {
+	if len(queue) == 0 {
+		return ""
+	}
+	firstNonDown := ""
+	for _, nid := range queue {
+		st := m.nodeStatusLocked(nid)
+		if st == StatusHealthy {
+			return nid
+		}
+		if st != StatusDown && firstNonDown == "" {
+			firstNonDown = nid
+		}
+	}
+	if firstNonDown != "" {
+		return firstNonDown
+	}
+	return queue[0]
 }
 
 func (m *Monitor) ActiveMap() map[string]string {
@@ -694,6 +786,7 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 	ep, ok := m.cfg.FindEndpoint(endpointID)
 	node, nodeOK := m.cfg.FindNode(nodeID)
 	nodeSt := m.nodeStatusLocked(nodeID)
+	effectiveNodes := m.cfg.EffectiveEndpointNodeIDs(ep)
 	m.mu.RUnlock()
 
 	if !ok {
@@ -702,7 +795,7 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 	if !nodeOK || !node.Enabled {
 		return fmt.Errorf("节点 %q 不存在或已停用", nodeID)
 	}
-	if !containsString(ep.NodeIDs, nodeID) {
+	if !containsString(effectiveNodes, nodeID) {
 		return fmt.Errorf("节点 %q 未绑定到端口 %q", nodeID, endpointID)
 	}
 	if m.switcher != nil {
@@ -724,7 +817,7 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 	st.ActiveNodeID = nodeID
 	// Pin manual choice so AutoRecover won't immediately snap back until the chosen node fails
 	// (or user selects the primary node #1 again).
-	st.ManualPinned = len(ep.NodeIDs) > 0 && ep.NodeIDs[0] != nodeID
+	st.ManualPinned = len(effectiveNodes) > 0 && effectiveNodes[0] != nodeID
 	if nodeSt != StatusDown {
 		st.AllDown = false
 		st.AllDownAlerted = false
@@ -1589,7 +1682,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 		if !ep.Enabled {
 			continue
 		}
-		queue := filterEnabledNodes(ep.NodeIDs, nodeMap)
+		queue := filterEnabledNodes(cfg.EffectiveEndpointNodeIDs(ep), nodeMap)
 		if len(queue) == 0 {
 			continue
 		}

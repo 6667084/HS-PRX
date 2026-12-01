@@ -20,6 +20,7 @@ import (
 const (
 	SourceExit   = "exit"
 	SourceServer = "server"
+	SourceManual = "manual"
 
 	ExitTTL   = 6 * time.Hour
 	ServerTTL = 15 * time.Minute
@@ -33,9 +34,23 @@ type Info struct {
 	CountryCode string    `json:"country_code,omitempty"`
 	CountryName string    `json:"country_name,omitempty"`
 	Flag        string    `json:"flag,omitempty"`
-	Source      string    `json:"source,omitempty"` // "exit" | "server"
+	Source      string    `json:"source,omitempty"` // "exit" | "server" | "manual"
 	ServerKey   string    `json:"server_key,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+}
+
+// ManualInfo builds a validated manual geographic Info from an ISO 3166-1 alpha-2 country code.
+func ManualInfo(code string) (Info, bool) {
+	norm := NormalizeCountryCode(code)
+	if norm == "" {
+		return Info{}, false
+	}
+	return Info{
+		CountryCode: norm,
+		CountryName: CountryNameZH(norm),
+		Flag:        CountryFlag(norm),
+		Source:      SourceManual,
+	}, true
 }
 
 // ByteCounter records bytes transferred during GeoIP lookups so traffic stats can exclude them.
@@ -54,7 +69,8 @@ func CountryFlag(code string) string {
 	return string([]rune{r0, r1})
 }
 
-// NormalizeCountryCode validates and uppercases a 2-letter ISO country code.
+// NormalizeCountryCode validates and uppercases a 2-letter ISO country/region code
+// present in the known country catalog (including standard alias UK -> GB and XK).
 func NormalizeCountryCode(code string) string {
 	c := strings.ToUpper(strings.TrimSpace(code))
 	if c == "UK" {
@@ -66,9 +82,7 @@ func NormalizeCountryCode(code string) string {
 	if c[0] < 'A' || c[0] > 'Z' || c[1] < 'A' || c[1] > 'Z' {
 		return ""
 	}
-	// Exclude reserved / unknown / Tor / private placeholders.
-	switch c {
-	case "XX", "ZZ", "T1", "A1", "A2", "O1":
+	if _, ok := countryNamesZH[c]; !ok {
 		return ""
 	}
 	return c
@@ -84,93 +98,6 @@ func CountryNameZH(code string) string {
 		return name
 	}
 	return c
-}
-
-var countryNamesZH = map[string]string{
-	"US": "美国",
-	"JP": "日本",
-	"HK": "中国香港",
-	"TW": "中国台湾",
-	"MO": "中国澳门",
-	"SG": "新加坡",
-	"KR": "韩国",
-	"GB": "英国",
-	"DE": "德国",
-	"FR": "法国",
-	"NL": "荷兰",
-	"CA": "加拿大",
-	"AU": "澳大利亚",
-	"CN": "中国大陆",
-	"IN": "印度",
-	"RU": "俄罗斯",
-	"CH": "瑞士",
-	"SE": "瑞典",
-	"NO": "挪威",
-	"FI": "芬兰",
-	"DK": "丹麦",
-	"IE": "爱尔兰",
-	"ES": "西班牙",
-	"IT": "意大利",
-	"PT": "葡萄牙",
-	"PL": "波兰",
-	"TR": "土耳其",
-	"AE": "阿联酋",
-	"BR": "巴西",
-	"MX": "墨西哥",
-	"AR": "阿根廷",
-	"CL": "智利",
-	"CO": "哥伦比亚",
-	"PE": "秘鲁",
-	"ZA": "南非",
-	"MY": "马来西亚",
-	"TH": "泰国",
-	"VN": "越南",
-	"PH": "菲律宾",
-	"ID": "印度尼西亚",
-	"NZ": "新西兰",
-	"IL": "以色列",
-	"UA": "乌克兰",
-	"AT": "奥地利",
-	"BE": "比利时",
-	"CZ": "捷克",
-	"RO": "罗马尼亚",
-	"HU": "匈牙利",
-	"BG": "保加利亚",
-	"GR": "希腊",
-	"LU": "卢森堡",
-	"IS": "冰岛",
-	"EE": "爱沙尼亚",
-	"LV": "拉脱维亚",
-	"LT": "立陶宛",
-	"SK": "斯洛伐克",
-	"SI": "斯洛文尼亚",
-	"HR": "克罗地亚",
-	"RS": "塞尔维亚",
-	"MD": "摩尔多瓦",
-	"KZ": "哈萨克斯坦",
-	"AM": "亚美尼亚",
-	"GE": "格鲁吉亚",
-	"SA": "沙特阿拉伯",
-	"QA": "卡塔尔",
-	"KW": "科威特",
-	"BH": "巴林",
-	"OM": "阿曼",
-	"EG": "埃及",
-	"NG": "尼日利亚",
-	"KE": "肯尼亚",
-	"PA": "巴拿马",
-	"PK": "巴基斯坦",
-	"BD": "孟加拉国",
-	"KH": "柬埔寨",
-	"MM": "缅甸",
-	"LA": "老挝",
-	"MN": "蒙古",
-	"CY": "塞浦路斯",
-	"MT": "马耳他",
-	"BY": "白俄罗斯",
-	"UZ": "乌兹别克斯坦",
-	"NP": "尼泊尔",
-	"LK": "斯里兰卡",
 }
 
 // Endpoint describes a GeoIP HTTP API endpoint.

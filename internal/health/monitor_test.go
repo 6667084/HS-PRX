@@ -420,3 +420,100 @@ func TestSelectiveAndSequentialProbeModes(t *testing.T) {
 		t.Fatalf("expected progress cleared after batch completion, got %+v", p)
 	}
 }
+
+func TestManualCountryOverrideAndGroupBoundRoutingOrder(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Groups = []config.NodeGroup{
+		{ID: "grp-us", Name: "US"},
+		{ID: "grp-jp", Name: "JP"},
+	}
+	cfg.Nodes = []config.Node{
+		{ID: "n-us1", Name: "US-1", GroupID: "grp-us", CountryCode: "us", Server: "1.1.1.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n-us2", Name: "US-2", GroupID: "grp-us", Server: "2.2.2.2", Port: 443, Password: "p", Enabled: true},
+		{ID: "n-jp1", Name: "JP-1", GroupID: "grp-jp", CountryCode: "JP", Server: "3.3.3.3", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].GroupID = "grp-us"
+	cfg.Endpoints[0].NodeIDs = nil
+	cfg.Health.FailThreshold = 1
+	cfg.Health.RecoverThreshold = 1
+	cfg.Health.AutoRecover = true
+	cfg.Normalize()
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n-us1": true, "n-us2": true, "n-jp1": true},
+		lat: map[string]int64{"n-us1": 30, "n-us2": 40, "n-jp1": 50},
+	}
+	switcher := &fakeSwitcher{selected: map[string]string{}}
+	mon := NewMonitor(cfg, prober, switcher, nil)
+	ctx := context.Background()
+
+	// 1. Manual country code populates CountryFlag/CountryName/GeoSource="manual" immediately.
+	stUS1 := mon.NodeStatuses()["n-us1"]
+	if stUS1.CountryCode != "US" || stUS1.CountryFlag != "🇺🇸" || stUS1.CountryName != "美国" || stUS1.GeoSource != "manual" {
+		t.Fatalf("unexpected manual geo status on n-us1: %+v", stUS1)
+	}
+
+	// 2. Group-bound endpoint routes to #1 node in grp-us (n-us1), and fails over to #2 (n-us2) on outage.
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n-us1" {
+		t.Fatalf("expected active n-us1, got %s", got)
+	}
+	prober.set("n-us1", false, 0)
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n-us2" {
+		t.Fatalf("expected group failover to n-us2, got %s", got)
+	}
+	// Recover n-us1 -> auto-recovers to #1 in group.
+	prober.set("n-us1", true, 25)
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n-us1" {
+		t.Fatalf("expected group auto-recovery to n-us1, got %s", got)
+	}
+
+	// 3. Reordering nodes inside grp-us (n-us2 before n-us1) immediately aligns ActiveNodeID to n-us2!
+	reordered := cfg.Clone()
+	reordered.Nodes = []config.Node{reordered.Nodes[1], reordered.Nodes[0], reordered.Nodes[2]}
+	mon.UpdateConfig(reordered)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n-us2" {
+		t.Fatalf("expected active node to follow new group order (n-us2), got %s", got)
+	}
+
+	// 4. Switching endpoint to grp-jp immediately aligns ActiveNodeID to n-jp1,
+	// and clearing manual country code clears manual geo cleanly.
+	switched := reordered.Clone()
+	switched.Endpoints[0].GroupID = "grp-jp"
+	switched.Nodes[1].CountryCode = "" // n-us1
+	mon.UpdateConfig(switched)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n-jp1" {
+		t.Fatalf("expected active node after switching group to grp-jp -> n-jp1, got %s", got)
+	}
+	if stCleared := mon.NodeStatuses()["n-us1"]; stCleared.CountryCode != "" || stCleared.GeoSource != "" {
+		t.Fatalf("expected cleared manual country on n-us1, got %+v", stCleared)
+	}
+
+	// 5. Deleting a group while preserving effective queue keeps manual pin aligned with sing-box!
+	pinCfg := cfg.Clone()
+	pinCfg.Nodes = append(pinCfg.Nodes, config.Node{ID: "n-us3", Name: "US-3", GroupID: "grp-us", Server: "4.4.4.4", Port: 443, Password: "p", Enabled: true})
+	prober.set("n-us3", true, 35)
+	mon.UpdateConfig(pinCfg)
+	if err := mon.ManualSelect(ctx, "ep-default", "n-us3"); err != nil {
+		t.Fatalf("ManualSelect n-us3 failed: %v", err)
+	}
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n-us3" {
+		t.Fatalf("expected pinned n-us3, got %s", got)
+	}
+	deletedGrp := pinCfg.Clone()
+	deletedGrp.Groups = []config.NodeGroup{{ID: "grp-jp", Name: "JP"}}
+	for i := range deletedGrp.Nodes {
+		if deletedGrp.Nodes[i].GroupID == "grp-us" {
+			deletedGrp.Nodes[i].GroupID = ""
+		}
+	}
+	deletedGrp.Endpoints[0].GroupID = ""
+	deletedGrp.Endpoints[0].NodeIDs = []string{"n-us1", "n-us2", "n-us3"}
+	mon.UpdateConfig(deletedGrp)
+	epSt := mon.EndpointStatuses()["ep-default"]
+	if epSt.ActiveNodeID != "n-us3" || !epSt.ManualPinned {
+		t.Fatalf("deleting group with identical effective queue must preserve manual pin n-us3, got %+v", epSt)
+	}
+}

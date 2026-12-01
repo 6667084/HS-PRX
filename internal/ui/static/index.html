@@ -258,14 +258,15 @@
         <div class="surface group-list" id="portsList"></div>
       </section>
 
-      <!-- 节点：支持分别或自动逐一测试真实延迟、TCP Ping 与真实速度 -->
+      <!-- 节点：支持分组管理、拖拽排序、手动选择国家代码及单项/逐一测速 -->
       <section class="view" id="view-nodes">
         <div class="section-bar nodes-section-bar">
           <div class="section-kicker">
             <span>状态节点</span>
-            <span class="kicker-sub">支持单项独立测试或自动逐一全测（真实延迟 · TCP Ping · 真实速度）</span>
+            <span class="kicker-sub">支持分组归类与拖拽排序 · 点击国旗图标可手动选择或搜索国家代码</span>
           </div>
           <div class="section-tools">
+            <button class="ghost-text" id="addGroupBtn">+ 新建分组</button>
             <button class="ghost-text" id="importNodeBtn">导入链接 / 订阅</button>
             <button class="ghost-text strong" id="addNodeBtn">+ 添加节点</button>
           </div>
@@ -279,7 +280,7 @@
             <button type="button" class="btn sm primary" id="nodesProbeAllBtn" title="自动逐一为每个节点依次执行：真实延迟 → TCP Ping → 真实速度">自动逐一全测</button>
             <button type="button" class="btn sm danger-outline hidden" id="nodesProbeCancelBtn">停止测试</button>
           </div>
-          <span class="small muted node-test-hint">点击节点行内任意指标胶囊可单独重测该项</span>
+          <span class="small muted node-test-hint">拖动 ⋮⋮ 可排序或跨分组归类 · 点击指标胶囊可单项重测</span>
         </div>
 
         <div class="probe-progress-bar surface hidden" id="probeProgressBar">
@@ -295,9 +296,10 @@
           </div>
         </div>
 
-        <div class="surface group-list top-gap-sm" id="nodesList"></div>
+        <div class="nodes-groups-stack top-gap-sm" id="nodesList"></div>
 
         <div class="list-footer">
+          <button class="ghost-text" id="addGroupFootBtn">+ 新建分组</button>
           <button class="ghost-text" id="addNodeFootBtn">+ 添加节点</button>
           <button class="ghost-text" id="importNodeFootBtn">导入链接 / 订阅</button>
         </div>
@@ -522,16 +524,16 @@
 
       <!-- 系统设置 -->
       <section class="view" id="view-system">
-        <div class="section-bar">
-          <div class="section-kicker">窗口、状态栏与开机自启</div>
+        <div class="section-bar" id="desktopDaemonSectionBar">
+          <div class="section-kicker" id="desktopDaemonSectionTitle">窗口、状态栏与开机自启</div>
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2" id="desktopDaemonGrid">
           <div class="surface group-list" id="desktopSettingsCard">
             <div class="group-row compact">
               <div class="row-main">
                 <div class="row-title">吸附顶部菜单栏</div>
-                <div class="row-sub">点击顶部菜单栏图标弹出精简状态面板（右上角支持刷新、新窗口打开与设置）</div>
+                <div class="row-sub">点击顶部菜单栏图标弹出精简状态卡，支持快捷刷新、新窗口打开与设置</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="deskPopoverChk" />
@@ -570,7 +572,7 @@
             </div>
           </div>
 
-          <div class="surface group-list">
+          <div class="surface group-list" id="daemonSettingsCard">
             <div class="group-row">
               <div class="row-main">
                 <div class="row-title">系统重启自启服务</div>
@@ -581,7 +583,7 @@
             <div class="group-row compact">
               <div class="row-main">
                 <div class="row-sub mono" id="daemonMetaLine">—</div>
-                <div class="row-sub">点击「开机后台自启」将自动弹出系统授权窗口，同意后自动完成配置</div>
+                <div class="row-sub" id="daemonHelpSub">点击「开机后台自启」将自动弹出系统授权窗口，同意后自动完成配置</div>
               </div>
             </div>
             <div class="group-row compact hidden" id="daemonWarnRow">
@@ -597,7 +599,7 @@
           </div>
         </div>
 
-        <div class="section-bar top-gap-lg">
+        <div class="section-bar top-gap-lg" id="updatesSectionBar">
           <div class="section-kicker">应用、内核与规则更新</div>
         </div>
 
@@ -618,15 +620,21 @@
           <div class="group-row compact" id="webAccessRow">
             <div class="row-main">
               <div class="row-title">
-                <span>Web 管理界面与身份验证</span>
-                <span class="pill-badge mono" id="webListenBadge">—</span>
+                <span>Web 管理界面</span>
+                <span class="pill-badge" id="webStateBadge">—</span>
+                <span class="pill-badge mono hidden" id="webListenBadge">—</span>
                 <span class="pill-badge ok hidden" id="webAuthBadge">账号密码保护</span>
               </div>
-              <div class="row-sub" id="webAccessSub">支持账号密码身份验证并随时修改；无头 Linux 可通过 hs-prx web enable 按需开启随机端口</div>
+              <div class="row-sub" id="webAccessSub">macOS 默认关闭外部浏览器访问；开启后可通过浏览器管理并设置账号密码</div>
             </div>
             <div class="row-actions">
-              <button class="btn sm" id="webAuthEditBtn">修改账号密码</button>
+              <button class="btn sm hidden" id="webCopyUrlBtn" title="复制 Web 管理访问地址">复制地址</button>
+              <button class="btn sm hidden" id="webAuthEditBtn">修改账号密码</button>
               <button class="btn sm danger-outline hidden" id="webLogoutBtn">退出登录</button>
+              <label class="switch" title="开启或关闭外部浏览器 Web 管理界面">
+                <input type="checkbox" id="webUiEnabledSwitch" />
+                <span class="switch-track"></span>
+              </label>
             </div>
           </div>
         </div>
@@ -721,11 +729,11 @@
 
           <div class="surface pad">
             <div class="card-head-row">
-              <span class="card-head">系统通知、异常提醒与更新镜像</span>
+              <span class="card-head" id="alertsCardTitle">系统通知、异常提醒与更新镜像</span>
               <button class="btn sm" id="saveAlertsBtn">保存</button>
             </div>
             <div class="stack-sm">
-              <div class="perm-box">
+              <div class="perm-box" id="notifyPermBox">
                 <div class="perm-head">
                   <div class="perm-title-row">
                     <span class="perm-title">系统通知权限</span>
@@ -735,14 +743,14 @@
                 </div>
                 <div class="perm-sub" id="notifyPermMsg">正在检查 macOS / Linux 原生通知中心状态…</div>
               </div>
-              <div class="switch-row">
+              <div class="switch-row" id="aDesktopRow">
                 <span>节点 / DNS 切换与恢复系统通知</span>
                 <label class="switch">
                   <input type="checkbox" id="aDesktopChk" />
                   <span class="switch-track"></span>
                 </label>
               </div>
-              <div class="switch-row">
+              <div class="switch-row" id="aCriticalRow">
                 <span>全部节点故障置顶强提醒弹窗</span>
                 <label class="switch">
                   <input type="checkbox" id="aCriticalChk" />

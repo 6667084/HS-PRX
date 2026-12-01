@@ -82,6 +82,22 @@ func ServiceFilePath(system bool) (string, error) {
 	}
 }
 
+// WebSystemManageable reports whether system-level auto-start installation/uninstallation
+// can execute directly from a headless Web API call without an interactive OS GUI prompt.
+func WebSystemManageable() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	if os.Geteuid() != 0 {
+		return false
+	}
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return false
+	}
+	st, err := os.Stat("/run/systemd/system")
+	return err == nil && st.IsDir()
+}
+
 // InstallPrivileged installs user-level or system-level auto-start.
 // When opts.System is true and the process is not running as root, it automatically displays
 // the native OS administrator authorization dialog (macOS Touch ID / password sheet or Linux pkexec)

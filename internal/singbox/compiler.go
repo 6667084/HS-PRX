@@ -188,7 +188,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 
 		var epNodeIDs []string
 		var epNodeTags []string
-		for _, nid := range ep.NodeIDs {
+		for _, nid := range cfg.EffectiveEndpointNodeIDs(ep) {
 			if _, ok := enabledNodes[nid]; ok {
 				epNodeIDs = append(epNodeIDs, nid)
 				epNodeTags = append(epNodeTags, NodeTag(nid))

@@ -25,12 +25,25 @@ create_dmg() {
   cp -R "$app_path" "$stage/HS-PRX.app"
   ln -s /Applications "$stage/Applications"
 
-  hdiutil create \
-    -volname "$vol_name" \
-    -srcfolder "$stage" \
-    -ov \
-    -format UDZO \
-    "$dmg_path" >/dev/null
+  local attempt=1
+  while true; do
+    if hdiutil create \
+      -volname "$vol_name" \
+      -srcfolder "$stage" \
+      -ov \
+      -format UDZO \
+      "$dmg_path" >/dev/null; then
+      break
+    fi
+    if [ "$attempt" -ge 5 ]; then
+      echo "Error: hdiutil create failed for $dmg_path after ${attempt} attempts" >&2
+      exit 1
+    fi
+    echo "hdiutil busy for $dmg_path (attempt ${attempt}/5), retrying in 3s..." >&2
+    rm -f "$dmg_path"
+    attempt=$((attempt + 1))
+    sleep 3
+  done
   echo "DMG: $dmg_path"
 }
 

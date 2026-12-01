@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -75,10 +76,43 @@ func (s *Server) Start(listenAddr string) (string, error) {
 	}
 	s.ln = ln
 	s.addr = ln.Addr().String()
+	s.writeRuntimeListenFile()
 	go func() {
 		_ = s.http.Serve(ln)
 	}()
 	return s.addr, nil
+}
+
+func (s *Server) runtimeListenFile() string {
+	if s.engine == nil {
+		return ""
+	}
+	dir := strings.TrimSpace(s.engine.Paths().RuntimeDir)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "api-listen.json")
+}
+
+func (s *Server) writeRuntimeListenFile() {
+	p := s.runtimeListenFile()
+	if p == "" || s.addr == "" {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"listen": s.addr,
+		"pid":    os.Getpid(),
+	})
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(p, append(payload, '\n'), 0o600)
+}
+
+func (s *Server) removeRuntimeListenFile() {
+	if p := s.runtimeListenFile(); p != "" {
+		_ = os.Remove(p)
+	}
 }
 
 func (s *Server) Addr() string {
@@ -94,6 +128,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.shutdownFn != nil {
 		s.shutdownFn()
 	}
+	s.removeRuntimeListenFile()
 	if s.http == nil {
 		return nil
 	}
@@ -127,7 +162,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 
 		// Reject cross-site browser requests (CSRF / cross-origin fetch protection).
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !s.isAllowedOrigin(origin) {
+			if !s.isAllowedOrigin(origin, r.Host) {
 				writeError(w, http.StatusForbidden, "cross-origin API request denied")
 				return
 			}
@@ -174,33 +209,66 @@ func isLoopbackAddr(addrPort string) bool {
 	return err == nil && addr.Unmap().IsLoopback()
 }
 
+func (s *Server) isUnspecifiedBind() bool {
+	if s.addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(s.addr)
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsUnspecified()
+}
+
 func (s *Server) isAllowedHost(rawHost string) bool {
-	if rawHost == "" {
+	if rawHost == "" || strings.ContainsAny(rawHost, " \t\r\n/@\\") {
 		return false
 	}
 	host := rawHost
-	if h, _, err := net.SplitHostPort(rawHost); err == nil {
+	reqPort := ""
+	if h, p, err := net.SplitHostPort(rawHost); err == nil {
 		host = h
+		reqPort = p
 	}
 	host = strings.ToLower(strings.Trim(host, "[]"))
+	if host == "" {
+		return false
+	}
 	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
 		return true
 	}
 	if s.addr != "" {
-		if lh, _, err := net.SplitHostPort(s.addr); err == nil {
+		if lh, lp, err := net.SplitHostPort(s.addr); err == nil {
 			lh = strings.ToLower(strings.Trim(lh, "[]"))
 			if lh != "" && host == lh {
 				return true
+			}
+			// When bound to 0.0.0.0 / :: for headless remote Web UI (token auth is mandatory),
+			// allow requests addressed to any LAN/public IP or hostname matching the bound port
+			// (or standard reverse-proxy 80/443 when port is omitted).
+			if s.isUnspecifiedBind() && strings.TrimSpace(s.engine.Config().API.Token) != "" {
+				if reqPort == "" || reqPort == lp {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
-func (s *Server) isAllowedOrigin(origin string) bool {
+func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
+	}
+	if s.isUnspecifiedBind() {
+		// Enforce strict same-origin when exposed on all interfaces.
+		return strings.EqualFold(u.Host, reqHost) && s.isAllowedHost(u.Host)
 	}
 	return s.isAllowedHost(u.Host)
 }
@@ -227,6 +295,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/endpoints", s.handleListEndpoints)
 	mux.HandleFunc("POST /api/endpoints", s.handleAddEndpoint)
+	mux.HandleFunc("POST /api/endpoints/reorder", s.handleReorderEndpoints)
 	mux.HandleFunc("PUT /api/endpoints/{id}", s.handleUpdateEndpoint)
 	mux.HandleFunc("DELETE /api/endpoints/{id}", s.handleDeleteEndpoint)
 	mux.HandleFunc("POST /api/endpoints/{id}/select", s.handleSelectEndpointNode)
@@ -272,8 +341,16 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	}
 }
 
+func (s *Server) statusWithListen() app.StatusSnapshot {
+	snap := s.engine.Status()
+	if s.addr != "" {
+		snap.APIListen = s.addr
+	}
+	return snap
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Status())
+	writeJSON(w, http.StatusOK, s.statusWithListen())
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -695,6 +772,53 @@ func (s *Server) handleAddEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	ep.Auth.Password = ""
 	writeJSON(w, http.StatusCreated, ep)
+}
+
+func (s *Server) handleReorderEndpoints(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EndpointIDs []string `json:"endpoint_ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.EndpointIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "endpoint_ids 不能为空")
+		return
+	}
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		if len(req.EndpointIDs) != len(c.Endpoints) {
+			return fmt.Errorf("端口排序列表长度不匹配（收到 %d，当前共 %d 个端口）", len(req.EndpointIDs), len(c.Endpoints))
+		}
+		byID := make(map[string]config.Endpoint, len(c.Endpoints))
+		for _, ep := range c.Endpoints {
+			byID[ep.ID] = ep
+		}
+		seen := make(map[string]struct{}, len(req.EndpointIDs))
+		reordered := make([]config.Endpoint, 0, len(c.Endpoints))
+		for _, id := range req.EndpointIDs {
+			if _, dup := seen[id]; dup {
+				return fmt.Errorf("端口排序列表包含重复 ID：%q", id)
+			}
+			ep, ok := byID[id]
+			if !ok {
+				return fmt.Errorf("未找到代理端口 %q", id)
+			}
+			seen[id] = struct{}{}
+			reordered = append(reordered, ep)
+		}
+		c.Endpoints = reordered
+		return nil
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := make([]string, 0, len(saved.Endpoints))
+	for _, ep := range saved.Endpoints {
+		ids = append(ids, ep.ID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"endpoint_ids": ids})
 }
 
 func (s *Server) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
@@ -1123,7 +1247,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 
-		if snap, err := json.Marshal(s.engine.Status()); err == nil {
+		if snap, err := json.Marshal(s.statusWithListen()); err == nil {
 			if !writeSSE("status", snap) {
 				return
 			}
@@ -1147,7 +1271,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
-				if snap, err := json.Marshal(s.engine.Status()); err == nil {
+				if snap, err := json.Marshal(s.statusWithListen()); err == nil {
 					if !writeSSE("status", snap) {
 						return
 					}
@@ -1156,13 +1280,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				if !open {
 					return
 				}
-				if snap, err := json.Marshal(s.engine.Status()); err == nil {
+				if snap, err := json.Marshal(s.statusWithListen()); err == nil {
 					if !writeSSE("status", snap) {
 						return
 					}
 				}
 			case <-heartbeat.C:
-				if snap, err := json.Marshal(s.engine.Status()); err == nil {
+				if snap, err := json.Marshal(s.statusWithListen()); err == nil {
 					if !writeSSE("status", snap) {
 						return
 					}

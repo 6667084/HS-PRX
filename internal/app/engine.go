@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/geoip"
 	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
 	"github.com/6667084/HS-PRX/internal/singbox"
@@ -21,7 +22,7 @@ import (
 )
 
 var (
-	Version   = "1.6.0"
+	Version   = "1.7.0"
 	BuildMode = "cli"
 )
 
@@ -37,6 +38,8 @@ type StatusSnapshot struct {
 	OS                     string                `json:"os"`
 	Arch                   string                `json:"arch"`
 	Language               string                `json:"language"`
+	APIListen              string                `json:"api_listen,omitempty"`
+	TokenProtected         bool                  `json:"token_protected,omitempty"`
 	Desktop                config.DesktopConfig  `json:"desktop"`
 	Core                   singbox.Status        `json:"core"`
 	Routing                config.RoutingConfig  `json:"routing"`
@@ -132,6 +135,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 
 	prober := &health.SingboxProber{Manager: coreMgr}
 	monitor := health.NewMonitor(cfg, prober, coreMgr, notifier)
+	monitor.SetGeoCache(geoip.NewCache(paths.DataDir))
 
 	eng := &Engine{
 		store:      store,
@@ -611,6 +615,9 @@ func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) err
 	e.mu.Unlock()
 
 	e.monitor.UpdateConfig(next)
+	if len(next.Nodes) > 0 && wasRunning {
+		e.monitor.RefreshGeoForAll()
+	}
 	if reloadCore && wasRunning {
 		if err := e.reloadCoreLocked(); err != nil {
 			// Roll back persisted & active config and restore last-known-good core if live bind/start failed!
@@ -814,10 +821,12 @@ func (e *Engine) Status() StatusSnapshot {
 	return StatusSnapshot{
 		Version:      Version,
 		BuildMode:    BuildMode,
-		OS:           runtime.GOOS,
-		Arch:         runtime.GOARCH,
-		Language:     cfg.Language,
-		Desktop:      cfg.Desktop,
+		OS:                     runtime.GOOS,
+		Arch:                   runtime.GOARCH,
+		Language:               cfg.Language,
+		APIListen:              cfg.API.Listen,
+		TokenProtected:         strings.TrimSpace(cfg.API.Token) != "",
+		Desktop:                cfg.Desktop,
 		Core:         e.core.Status(),
 		Routing:      cfg.Routing,
 		DNS:          cfg.DNS,

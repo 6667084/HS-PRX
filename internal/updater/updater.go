@@ -712,7 +712,7 @@ func (m *Manager) downloadBytesWithClient(ctx context.Context, cl *http.Client, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HS-PRX/1.6")
+	req.Header.Set("User-Agent", "HS-PRX/1.7")
 	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, err

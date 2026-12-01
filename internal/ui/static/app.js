@@ -69,7 +69,21 @@ const TEXT = {
 
 const URL_PARAMS = new URLSearchParams(window.location.search);
 const IS_POPOVER = URL_PARAMS.get('view') === 'popover';
-const API_TOKEN = URL_PARAMS.get('token') || '';
+let apiToken = (() => {
+  const fromURL = URL_PARAMS.get('token') || '';
+  if (fromURL) {
+    try { localStorage.setItem('hs-prx-api-token', fromURL); } catch {}
+    if (!IS_POPOVER && !URL_PARAMS.get('desktop')) {
+      try {
+        const clean = new URL(window.location.href);
+        clean.searchParams.delete('token');
+        window.history.replaceState({}, '', clean.toString());
+      } catch {}
+    }
+    return fromURL;
+  }
+  try { return localStorage.getItem('hs-prx-api-token') || ''; } catch { return ''; }
+})();
 
 let status = null;
 let statsReport = null;
@@ -80,7 +94,11 @@ let sysDirty = false;
 let toastTimer = null;
 let lastStatsFetchAt = 0;
 let statsFetchPending = false;
+let lastFlowSig = '';
+let sseSource = null;
+let authGateOpen = false;
 const activeNodeTests = new Set(); // `${nodeId}:${mode}`
+const expandedPopPorts = new Set(); // Menu bar popover: ports are collapsed by default; tracks expanded IDs
 
 function postNative(payload) {
   try {
@@ -125,8 +143,9 @@ function applyThemeLocal(mode, syncNative = true, persist = true) {
     postNative({ action: 'setTheme', theme: mode || 'auto' });
   }
   if (!IS_POPOVER) {
-    drawFlowLines();
-    requestAnimationFrame(drawFlowLines);
+    lastFlowSig = '';
+    drawFlowLines(true);
+    requestAnimationFrame(() => drawFlowLines(true));
   }
 }
 
@@ -206,10 +225,39 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
 }
 
+function showAuthGate(errMsg = '') {
+  const gate = document.getElementById('authGate');
+  if (!gate) return;
+  authGateOpen = true;
+  gate.classList.remove('hidden');
+  const errEl = document.getElementById('authGateErr');
+  if (errEl) {
+    if (errMsg) {
+      errEl.textContent = errMsg;
+      errEl.classList.remove('hidden');
+    } else {
+      errEl.classList.add('hidden');
+    }
+  }
+  const inp = document.getElementById('authTokenInput');
+  if (inp) {
+    setTimeout(() => inp.focus(), 60);
+  }
+}
+
+function hideAuthGate() {
+  const gate = document.getElementById('authGate');
+  if (!gate) return;
+  authGateOpen = false;
+  gate.classList.add('hidden');
+  const errEl = document.getElementById('authGateErr');
+  if (errEl) errEl.classList.add('hidden');
+}
+
 async function api(method, path, body) {
   const opts = { method, headers: {} };
-  if (API_TOKEN) {
-    opts.headers['Authorization'] = `Bearer ${API_TOKEN}`;
+  if (apiToken) {
+    opts.headers['Authorization'] = `Bearer ${apiToken}`;
   }
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
@@ -219,8 +267,16 @@ async function api(method, path, body) {
   const text = await resp.text();
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch {}
+  if (resp.status === 401) {
+    showAuthGate(apiToken ? '访问令牌无效或已更新，请重新输入' : '');
+    const err = new Error('需要输入管理访问令牌');
+    err.status = 401;
+    throw err;
+  }
   if (!resp.ok) {
-    throw new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+    const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -288,8 +344,26 @@ function fmtRate(bps) {
   return `${fmtBytes(bps)}/s`;
 }
 
+function nodeFlagHtml(h, sizeClass = '') {
+  const flag = (h && h.country_flag) || '';
+  const name = (h && h.country_name) || '';
+  const ip = (h && h.exit_ip) || '';
+  const srcLabel = h && h.geo_source === 'server' ? '服务器 IP' : '出口 IP';
+  const tip = flag
+    ? `${flag} ${name || h.country_code}${ip ? ` · ${srcLabel} ${ip}` : ''}`
+    : '归属地识别中';
+  if (flag) {
+    return `<span class="node-flag ${sizeClass}" title="${esc(tip)}">${esc(flag)}</span>`;
+  }
+  return `<span class="node-flag is-unknown ${sizeClass}" title="${esc(tip)}">🌐</span>`;
+}
+
 function fmtNodeTooltip(h) {
   const parts = [];
+  if (h && h.country_flag) {
+    const srcLabel = h.geo_source === 'server' ? '服务器' : '出口';
+    parts.push(`${h.country_flag} ${h.country_name || h.country_code}${h.exit_ip ? ` (${srcLabel} ${h.exit_ip})` : ''}`);
+  }
   if (h.latency_ms > 0) parts.push(`真实延迟：${h.latency_ms} ms`);
   else if (h.last_error) parts.push(`真实延迟：失败（${h.last_error}）`);
   if (h.tcp_ping_ms > 0) parts.push(`TCP Ping：${h.tcp_ping_ms} ms`);
@@ -297,6 +371,126 @@ function fmtNodeTooltip(h) {
   if (h.speed_mbps > 0) parts.push(`真实速度：${fmtSpeed(h.speed_mbps)}`);
   else if (h.speed_error) parts.push(`真实速度：失败（${h.speed_error}）`);
   return parts.join(' · ') || '点击切换为当前出口节点';
+}
+
+const DRAG_HANDLE_SVG = `<svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3.5" r="1.25"/><circle cx="8.5" cy="3.5" r="1.25"/><circle cx="3.5" cy="8" r="1.25"/><circle cx="8.5" cy="8" r="1.25"/><circle cx="3.5" cy="12.5" r="1.25"/><circle cx="8.5" cy="12.5" r="1.25"/></svg>`;
+const CHEVRON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>`;
+
+// Pointer-event vertical drag-and-drop sorter (WKWebView / Safari / Chrome / Firefox safe, zero ghost flicker).
+function attachVerticalDragSort(container, itemSelector, onReorder) {
+  if (!container || container.dataset.dragWired === '1') return;
+  container.dataset.dragWired = '1';
+
+  let draggingEl = null;
+  let targetEl = null;
+  let insertAfter = false;
+  let pointerId = null;
+
+  const clearIndicators = () => {
+    container.querySelectorAll('.drop-before, .drop-after').forEach(el => {
+      el.classList.remove('drop-before', 'drop-after');
+    });
+  };
+
+  container.addEventListener('pointerdown', e => {
+    const handle = e.target.closest('.drag-handle');
+    if (!handle || e.button !== 0) return;
+    const item = handle.closest(itemSelector);
+    if (!item || !container.contains(item)) return;
+    if (container.querySelectorAll(itemSelector).length < 2) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    draggingEl = item;
+    targetEl = null;
+    insertAfter = false;
+    pointerId = e.pointerId;
+    draggingEl.classList.add('is-dragging');
+    try { handle.setPointerCapture(pointerId); } catch {}
+  });
+
+  container.addEventListener('pointermove', e => {
+    if (!draggingEl) return;
+    e.preventDefault();
+    clearIndicators();
+    targetEl = null;
+    const items = Array.from(container.querySelectorAll(itemSelector));
+    const y = e.clientY;
+    for (const item of items) {
+      if (item === draggingEl) continue;
+      const r = item.getBoundingClientRect();
+      if (y >= r.top - 8 && y <= r.bottom + 8) {
+        targetEl = item;
+        insertAfter = y > r.top + r.height / 2;
+        item.classList.add(insertAfter ? 'drop-after' : 'drop-before');
+        break;
+      }
+    }
+    if (!targetEl && items.length) {
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (y < first.getBoundingClientRect().top && first !== draggingEl) {
+        targetEl = first;
+        insertAfter = false;
+        first.classList.add('drop-before');
+      } else if (y > last.getBoundingClientRect().bottom && last !== draggingEl) {
+        targetEl = last;
+        insertAfter = true;
+        last.classList.add('drop-after');
+      }
+    }
+  });
+
+  const finishDrag = () => {
+    if (!draggingEl) return;
+    const moved = draggingEl;
+    const ref = targetEl;
+    const after = insertAfter;
+    moved.classList.remove('is-dragging');
+    clearIndicators();
+    draggingEl = null;
+    targetEl = null;
+    pointerId = null;
+
+    if (ref && ref !== moved && container.contains(ref)) {
+      if (after) {
+        ref.after(moved);
+      } else {
+        ref.before(moved);
+      }
+      if (onReorder) {
+        const ids = Array.from(container.querySelectorAll(itemSelector)).map(el => el.dataset.sortId);
+        onReorder(ids);
+      }
+    }
+  };
+
+  container.addEventListener('pointerup', finishDrag);
+  container.addEventListener('pointercancel', finishDrag);
+}
+
+async function selectRoutingMode(mode) {
+  if (!status || !mode || status.routing.mode === mode) return;
+  syncRouteSelectors(mode);
+  try {
+    await api('PUT', '/api/routing', { ...status.routing, mode });
+    routingDirty = false;
+    toast(`已切换至「${t('routing.' + mode)}」模式`);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+    if (status && status.routing) syncRouteSelectors(status.routing.mode);
+  }
+}
+
+function syncRouteSelectors(mode) {
+  ['#popRouteSeg .route-seg-btn', '#routeQuickSeg .route-seg-btn'].forEach(sel => {
+    document.querySelectorAll(sel).forEach(btn => {
+      const on = btn.dataset.mode === mode;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+  });
 }
 
 function fmtTime(iso) {
@@ -340,12 +534,22 @@ function switchTab(tab) {
   }
   const btn = document.querySelector(`#navTabs .tab[data-tab="${tab}"]`);
   if (!btn) return;
+  const changed = activeTab !== tab;
   activeTab = tab;
   document.querySelectorAll('#navTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
-  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + activeTab));
+  document.querySelectorAll('.view').forEach(v => {
+    const isTarget = v.id === 'view-' + activeTab;
+    v.classList.toggle('active', isTarget);
+    v.classList.remove('view-enter');
+    if (isTarget && changed && document.body.classList.contains('ui-ready')) {
+      void v.offsetWidth;
+      v.classList.add('view-enter');
+    }
+  });
   if (activeTab === 'ports') {
-    drawFlowLines();
-    requestAnimationFrame(drawFlowLines);
+    lastFlowSig = '';
+    drawFlowLines(true);
+    requestAnimationFrame(() => drawFlowLines(true));
   }
   if (activeTab === 'stats') {
     refreshStats(true);
@@ -363,13 +567,16 @@ window.hsprxOnPopoverShow = () => {
 };
 window.hsprxOnWindowShow = () => {
   refresh().then(() => {
-    if (activeTab === 'ports') drawFlowLines();
+    if (activeTab === 'ports') {
+      lastFlowSig = '';
+      drawFlowLines(true);
+    }
     if (activeTab === 'stats') refreshStats(true);
   }).catch(() => {});
 };
 
 // ============================================================
-// Menu Bar Popover Renderer (Magpie-inspired compact view)
+// Menu Bar Popover Renderer (Magpie-inspired compact collapsible view)
 // ============================================================
 function renderPopover() {
   if (!status || !IS_POPOVER) return;
@@ -400,7 +607,7 @@ function renderPopover() {
   document.getElementById('popTodaySplit').textContent = `↑${fmtBytesCompact(st.today_upload || 0)} ↓${fmtBytesCompact(st.today_download || 0)}`;
   document.getElementById('popLiveRate').textContent = `↓ ${fmtRate(st.down_bps || 0)}`;
   document.getElementById('popActiveConns').textContent = `↑${fmtBytesCompact(st.up_bps || 0)}/s · ${st.active_connections || 0}连接`;
-  document.getElementById('popRouteMode').textContent = t('routing.' + status.routing.mode);
+  syncRouteSelectors(status.routing.mode);
 
   // Mini 14-day heatmap
   const mini = Array.isArray(st.recent_heatmap) ? st.recent_heatmap : [];
@@ -417,7 +624,7 @@ function renderPopover() {
     heatEl.innerHTML = Array.from({ length: 14 }, () => `<div class="pop-mini-cell lvl-0"></div>`).join('');
   }
 
-  // Ports & bound nodes (ONLY real proxy latency shown by default!)
+  // Ports & bound nodes (collapsed by default; click port header to expand/collapse; ONLY real latency shown)
   const nodeById = {};
   nodes.forEach(n => { nodeById[n.node.id] = n; });
 
@@ -429,6 +636,7 @@ function renderPopover() {
   } else {
     portsWrap.innerHTML = showEps.map(item => {
       const ep = item.endpoint;
+      const isExpanded = expandedPopPorts.has(ep.id);
       const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
       const rawHost = isLan ? '127.0.0.1' : ep.listen;
       const hostForCopy = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
@@ -437,6 +645,20 @@ function renderPopover() {
       const socksUrl = `socks5h://${authPrefix}${hostForCopy}:${ep.port}`;
       const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
       const boundIds = ep.node_ids || [];
+
+      const activeNr = item.active_node_id ? nodeById[item.active_node_id] : null;
+      let summaryHtml = `<span class="muted">${esc(t('ports.noNodes'))}</span>`;
+      if (item.all_down) {
+        summaryHtml = `<span class="danger">${esc(t('ports.allDown'))}</span>`;
+      } else if (activeNr) {
+        const aMS = activeNr.health.latency_ms || 0;
+        const aLat = aMS > 0 ? `${aMS} ms` : (activeNr.health.status === 'down' ? '故障' : '—');
+        const aCls = latencyTierClass(aMS, activeNr.health.status === 'down');
+        summaryHtml = `
+          ${nodeFlagHtml(activeNr.health, 'sm')}
+          <span class="pop-port-active-name">${esc(activeNr.node.name)}</span>
+          <span class="pop-lat mono ${aCls}" style="min-width:auto;">${esc(aLat)}</span>`;
+      }
 
       const rows = boundIds.map((nid, idx) => {
         const nr = nodeById[nid];
@@ -452,6 +674,7 @@ function renderPopover() {
             <div class="pop-node-left">
               <span class="${leadDot}"></span>
               <span class="mono muted small">#${idx + 1}</span>
+              ${nodeFlagHtml(nr.health, 'sm')}
               <span class="pop-node-name">${esc(nr.node.name)}</span>
             </div>
             <div class="pop-node-right">
@@ -462,19 +685,30 @@ function renderPopover() {
       }).join('');
 
       return `
-        <div class="surface pop-port-card">
-          <div class="pop-port-head">
-            <div class="pop-port-title">
-              <span class="dot ${dCls}"></span>
-              <span>${esc(ep.name)}</span>
-              <span class="pop-port-addr mono">${esc(ep.listen)}:${ep.port}</span>
+        <div class="surface pop-port-card ${isExpanded ? 'is-expanded' : ''}" data-pop-port-card="${esc(ep.id)}">
+          <div class="pop-port-head" data-pop-toggle-ep="${esc(ep.id)}" role="button" tabindex="0" aria-expanded="${isExpanded ? 'true' : 'false'}" title="点击展开或折叠节点列表">
+            <div class="pop-port-head-left">
+              <div class="pop-port-title">
+                <span class="dot ${dCls}"></span>
+                <span class="pop-port-name">${esc(ep.name)}</span>
+                <span class="pop-port-addr mono">:${ep.port}</span>
+                <span class="pop-port-count mono">${boundIds.length} 节点</span>
+              </div>
+              <div class="pop-port-summary">${summaryHtml}</div>
             </div>
-            <div class="pop-port-copy">
-              ${ep.protocol !== 'socks5' ? `<button type="button" class="copy-pill" data-copy="${esc(httpUrl)}" title="复制 HTTP 代理地址">HTTP</button>` : ''}
-              ${ep.protocol !== 'http' ? `<button type="button" class="copy-pill" data-copy="${esc(socksUrl)}" title="复制 SOCKS5 代理地址">S5</button>` : ''}
+            <div class="pop-port-head-right">
+              <div class="pop-port-copy">
+                ${ep.protocol !== 'socks5' ? `<button type="button" class="copy-pill" data-copy="${esc(httpUrl)}" title="复制 HTTP 代理地址">HTTP</button>` : ''}
+                ${ep.protocol !== 'http' ? `<button type="button" class="copy-pill" data-copy="${esc(socksUrl)}" title="复制 SOCKS5 代理地址">S5</button>` : ''}
+              </div>
+              <span class="pop-port-chev">${CHEVRON_SVG}</span>
             </div>
           </div>
-          ${rows || `<div class="empty" style="padding:14px;">${esc(t('ports.noNodes'))}</div>`}
+          <div class="pop-port-collapse">
+            <div class="pop-port-collapse-inner">
+              ${rows || `<div class="empty" style="padding:12px;">${esc(t('ports.noNodes'))}</div>`}
+            </div>
+          </div>
         </div>`;
     }).join('');
   }
@@ -525,7 +759,20 @@ function renderAll() {
     ? (status.core.version ? `sing-box ${status.core.version}` : t('core.running'))
     : t('core.stopped');
   setSwitch(document.getElementById('corePowerSwitch'), !!status.core.running);
-  document.getElementById('routeQuickBtn').textContent = t('routing.' + status.routing.mode);
+  syncRouteSelectors(status.routing.mode);
+
+  const webBadge = document.getElementById('webListenBadge');
+  const webTokBadge = document.getElementById('webTokenBadge');
+  const webLogoutBtn = document.getElementById('webLogoutBtn');
+  if (webBadge) {
+    webBadge.textContent = status.api_listen || window.location.host || '127.0.0.1:23330';
+  }
+  if (webTokBadge) {
+    webTokBadge.classList.toggle('hidden', !status.token_protected);
+  }
+  if (webLogoutBtn) {
+    webLogoutBtn.classList.toggle('hidden', !(status.token_protected && apiToken && !URL_PARAMS.get('desktop')));
+  }
 
   const flowLiveDot = document.getElementById('flowLiveDot');
   flowLiveDot.className = 'dot ' + (status.core.running ? (hasCrit ? 'down' : 'ok') : '');
@@ -602,12 +849,13 @@ function renderPorts() {
       </div>`;
   }).join('');
 
+  const hubLive = !!(status.core.running && fep.enabled && !focused.all_down && focused.active_node_id);
   document.getElementById('flowCenter').innerHTML = `
-    <div class="flow-hub" id="flowHub">
+    <div class="flow-hub ${hubLive ? 'is-live' : ''}" id="flowHub">
       <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
         <rect width="24" height="24" rx="6" fill="currentColor"/>
         <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
-        <circle cx="16.4" cy="12" r="2.2" fill="${focused.all_down ? '#ef4444' : '#22c55e'}"/>
+        <circle cx="16.4" cy="12" r="2.2" fill="${focused.all_down ? '#ef4444' : (status.core.running ? '#22c55e' : '#a1a1aa')}"/>
       </svg>
       <div class="flow-hub-title">HS-PRX</div>
       <div class="flow-hub-addr mono">${esc(fep.listen)}:${fep.port}</div>
@@ -630,12 +878,13 @@ function renderPorts() {
     } else if (realStr) {
       stateText = `${t('ports.standby')} · ${realStr}`;
     }
-    const leadDot = isActive ? 'dot ink' : (isDown ? 'dot down' : 'dot ring');
+    const leadDot = isActive ? (status.core.running ? 'dot ok pulse-ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring');
     return `
       <div class="flow-node-row ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}" data-select-ep="${esc(fep.id)}" data-select-node="${esc(nid)}" data-flow-node="${esc(nid)}" data-flow-state="${isActive ? 'active' : (isDown ? 'down' : 'idle')}" title="${esc(fmtNodeTooltip(nr.health))}">
         <div class="flow-node-left">
           <span class="${leadDot}"></span>
           <span class="flow-node-rank mono">#${idx + 1}</span>
+          ${nodeFlagHtml(nr.health)}
           <span class="flow-node-name">${esc(nr.node.name)}</span>
           <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
         </div>
@@ -653,7 +902,7 @@ function renderPorts() {
   const bindSelect = unboundNodes.length > 0 ? `
     <select class="flow-bind-select" data-bind-select="${esc(fep.id)}">
       <option value="">${esc(t('ports.bindAdd'))}</option>
-      ${unboundNodes.map(nr => `<option value="${esc(nr.node.id)}">${esc(nr.node.name)}</option>`).join('')}
+      ${unboundNodes.map(nr => `<option value="${esc(nr.node.id)}">${esc((nr.health.country_flag ? nr.health.country_flag + ' ' : '') + nr.node.name)}</option>`).join('')}
     </select>` : '';
 
   document.getElementById('flowNodes').innerHTML =
@@ -664,8 +913,9 @@ function renderPorts() {
   if (focused.all_down) {
     leadLine = `${fep.name} (:${fep.port}) · ${t('ports.allDown')}`;
   } else if (activeNr) {
+    const fl = activeNr.health.country_flag ? `${activeNr.health.country_flag} ` : '';
     const l = activeNr.health.latency_ms > 0 ? `（${activeNr.health.latency_ms} ms）` : '';
-    leadLine = `${fep.name} (:${fep.port}) 当前由 ${activeNr.node.name}${l} 承载流量`;
+    leadLine = `${fep.name} (:${fep.port}) 当前由 ${fl}${activeNr.node.name}${l} 承载流量`;
   }
   const evs = (status.recent_events || []).slice(0, 3);
   const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
@@ -702,7 +952,9 @@ function renderPorts() {
       </div>`}
     </div>`;
 
-  document.getElementById('portsList').innerHTML = eps.map(item => {
+  const portsListEl = document.getElementById('portsList');
+  const canSortPorts = eps.length > 1;
+  portsListEl.innerHTML = eps.map(item => {
     const ep = item.endpoint;
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
     const rawHost = isLan ? '127.0.0.1' : ep.listen;
@@ -713,7 +965,9 @@ function renderPorts() {
 
     const protoIcon = ep.protocol === 'http' ? 'HTTP' : (ep.protocol === 'socks5' ? 'S5' : '混合');
     const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
-    const activeName = item.active_node_name || (item.all_down ? t('ports.allDown') : t('ports.noNodes'));
+    const activeNrForEp = item.active_node_id ? nodeById[item.active_node_id] : null;
+    const activeFlag = activeNrForEp && activeNrForEp.health.country_flag ? `${activeNrForEp.health.country_flag} ` : '';
+    const activeName = item.active_node_name ? `${activeFlag}${item.active_node_name}` : (item.all_down ? t('ports.allDown') : t('ports.noNodes'));
     const subParts = [
       protoLabel(ep.protocol),
       isLan ? t('ports.lan') : t('ports.local'),
@@ -722,8 +976,9 @@ function renderPorts() {
     ].filter(Boolean).join(' · ');
 
     return `
-      <div class="group-row clickable ${item.all_down ? 'all-down' : ''}" data-focus-ep="${esc(ep.id)}">
+      <div class="group-row clickable ${item.all_down ? 'all-down' : ''}" data-focus-ep="${esc(ep.id)}" data-sort-id="${esc(ep.id)}">
         <div class="row-leading">
+          ${canSortPorts ? `<span class="drag-handle" data-stop-prop="1" title="上下拖动调整端口顺序">${DRAG_HANDLE_SVG}</span>` : ''}
           <span class="row-icon ${item.all_down ? 'down' : ''}">${protoIcon}</span>
           <div class="row-main">
             <div class="row-title">
@@ -751,11 +1006,22 @@ function renderPorts() {
       </div>`;
   }).join('');
 
-  drawFlowLines();
-  requestAnimationFrame(drawFlowLines);
+  attachVerticalDragSort(portsListEl, '.group-row[data-sort-id]', async orderedIds => {
+    try {
+      await api('POST', '/api/endpoints/reorder', { endpoint_ids: orderedIds });
+      toast('已更新代理端口顺序');
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+      await refresh();
+    }
+  });
+
+  drawFlowLines(false);
+  requestAnimationFrame(() => drawFlowLines(false));
 }
 
-function drawFlowLines() {
+function drawFlowLines(force = false) {
   if (IS_POPOVER) return;
   const stage = document.getElementById('flowStage');
   const svg = document.getElementById('flowSvg');
@@ -765,9 +1031,51 @@ function drawFlowLines() {
   const sRect = stage.getBoundingClientRect();
   if (sRect.width === 0 || sRect.height === 0) return;
 
+  // Adjust flow animation speed smoothly based on real-time traffic throughput without restarting SVG motion.
+  const st = (status && status.stats) || {};
+  const liveBps = (st.down_bps || 0) + (st.up_bps || 0);
+  let dashDur = '1.9s';
+  let pktDur = 2.4;
+  if (liveBps >= 1024 * 1024) {
+    dashDur = '0.75s';
+    pktDur = 1.15;
+  } else if (liveBps >= 64 * 1024) {
+    dashDur = '1.15s';
+    pktDur = 1.65;
+  } else if (liveBps > 0) {
+    dashDur = '1.45s';
+    pktDur = 2.0;
+  }
+  svg.style.setProperty('--flow-dur', dashDur);
+
+  const running = !!(status && status.core && status.core.running);
   const hRect = hub.getBoundingClientRect();
   const hubL = { x: hRect.left - sRect.left, y: hRect.top - sRect.top + hRect.height / 2 };
   const hubR = { x: hRect.right - sRect.left, y: hRect.top - sRect.top + hRect.height / 2 };
+
+  const epBoxes = Array.from(stage.querySelectorAll('.flow-ep-box'));
+  const nodeRows = Array.from(stage.querySelectorAll('.flow-node-row'));
+
+  // Build layout + state signature so 2s SSE stat ticks never reset SVG <animateMotion> particles.
+  const sigParts = [
+    Math.round(sRect.width), Math.round(sRect.height),
+    Math.round(hubL.x), Math.round(hubL.y), Math.round(hubR.x),
+    running ? 1 : 0,
+    isDarkMode() ? 'd' : 'l',
+    ...epBoxes.map(el => {
+      const r = el.getBoundingClientRect();
+      return `e:${el.dataset.focusEp}:${Math.round(r.top - sRect.top)}:${el.classList.contains('selected') ? 1 : 0}:${el.classList.contains('all-down') ? 1 : 0}`;
+    }),
+    ...nodeRows.map(el => {
+      const r = el.getBoundingClientRect();
+      return `n:${el.dataset.flowNode}:${Math.round(r.top - sRect.top)}:${el.dataset.flowState}`;
+    })
+  ];
+  const sig = sigParts.join('|');
+  if (!force && sig === lastFlowSig && svg.childNodes.length > 0) {
+    return;
+  }
+  lastFlowSig = sig;
 
   const cs = getComputedStyle(document.documentElement);
   const cIdle = cs.getPropertyValue('--line-idle').trim() || '#d4d4d8';
@@ -775,51 +1083,90 @@ function drawFlowLines() {
   const cDown = cs.getPropertyValue('--line-down').trim() || '#ef4444';
   const cOk = cs.getPropertyValue('--ok').trim() || '#16a34a';
 
-  const paths = [];
-  const curve = (x1, y1, x2, y2, stroke, width, dash) => {
-    const dx = Math.abs(x2 - x1) * 0.5;
-    const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-    return `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash ? `stroke-dasharray="${dash}"` : ''} stroke-linecap="round"/>`;
+  const els = [];
+  const curveD = (x1, y1, x2, y2) => {
+    const dx = Math.abs(x2 - x1) * 0.52;
+    return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+  };
+  const animatedPackets = (pathD, color, count, durSec) => {
+    let out = '';
+    for (let i = 0; i < count; i++) {
+      const begin = (-(durSec / count) * i).toFixed(2);
+      out += `
+        <circle r="3.1" fill="${color}" opacity="0.92">
+          <animateMotion dur="${durSec.toFixed(2)}s" begin="${begin}s" repeatCount="indefinite" path="${pathD}" />
+        </circle>
+        <circle r="6" fill="${color}" opacity="0.18">
+          <animateMotion dur="${durSec.toFixed(2)}s" begin="${begin}s" repeatCount="indefinite" path="${pathD}" />
+        </circle>`;
+    }
+    return out;
   };
 
-  stage.querySelectorAll('.flow-ep-box').forEach(el => {
+  let hasLiveOut = false;
+  nodeRows.forEach(el => {
+    if (el.dataset.flowState === 'active') hasLiveOut = true;
+  });
+
+  epBoxes.forEach(el => {
     const r = el.getBoundingClientRect();
     const x1 = r.right - sRect.left;
     const y1 = r.top - sRect.top + r.height / 2;
     const selected = el.classList.contains('selected');
     const down = el.classList.contains('all-down');
-    const color = down ? cDown : (selected ? cActive : cIdle);
-    paths.push(curve(x1, y1, hubL.x, hubL.y, color, selected ? 1.6 : 1.15, selected ? '4 4' : ''));
+    const d = curveD(x1, y1, hubL.x, hubL.y);
+    if (selected && running && !down && hasLiveOut) {
+      els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="4" class="flow-line-glow" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.7" stroke-dasharray="5 4" class="flow-line-moving-in" stroke-linecap="round"/>`);
+      els.push(animatedPackets(d, cActive, 1, pktDur * 0.92));
+      els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.6" fill="${cActive}"/>`);
+      els.push(`<circle cx="${hubL.x.toFixed(1)}" cy="${hubL.y.toFixed(1)}" r="2.6" fill="${cActive}"/>`);
+    } else if (down) {
+      els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.35" stroke-dasharray="3 4" stroke-linecap="round"/>`);
+    } else if (selected) {
+      els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.5" stroke-dasharray="4 4" stroke-linecap="round"/>`);
+    } else {
+      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" stroke-linecap="round"/>`);
+    }
   });
 
-  stage.querySelectorAll('.flow-node-row').forEach(el => {
+  nodeRows.forEach(el => {
     const r = el.getBoundingClientRect();
     const x2 = r.left - sRect.left;
     const y2 = r.top - sRect.top + r.height / 2;
-    const st = el.dataset.flowState;
-    if (st === 'active') {
-      paths.push(curve(hubR.x, hubR.y, x2, y2, cOk, 1.75, '4 4'));
-    } else if (st === 'down') {
-      paths.push(curve(hubR.x, hubR.y, x2, y2, cDown, 1.25, '3 4'));
+    const stState = el.dataset.flowState;
+    const d = curveD(hubR.x, hubR.y, x2, y2);
+    if (stState === 'active') {
+      if (running) {
+        els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="5" class="flow-line-glow" stroke-linecap="round"/>`);
+        els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="2" stroke-dasharray="6 5" class="flow-line-moving-out" stroke-linecap="round"/>`);
+        els.push(animatedPackets(d, cOk, 2, pktDur));
+        els.push(`<circle cx="${hubR.x.toFixed(1)}" cy="${hubR.y.toFixed(1)}" r="2.8" fill="${cOk}"/>`);
+        els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.8" fill="${cOk}"/>`);
+      } else {
+        els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.6" stroke-dasharray="4 4" stroke-linecap="round"/>`);
+      }
+    } else if (stState === 'down') {
+      els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.25" stroke-dasharray="3 4" stroke-linecap="round"/>`);
     } else {
-      paths.push(curve(hubR.x, hubR.y, x2, y2, cIdle, 1.15, ''));
+      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" stroke-dasharray="2.5 4" opacity="0.78" stroke-linecap="round"/>`);
     }
   });
 
   svg.setAttribute('viewBox', `0 0 ${sRect.width} ${sRect.height}`);
-  svg.innerHTML = paths.join('');
+  svg.innerHTML = els.join('');
 }
 
-window.addEventListener('resize', () => requestAnimationFrame(drawFlowLines));
+window.addEventListener('resize', () => requestAnimationFrame(() => drawFlowLines(true)));
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden && !IS_POPOVER && activeTab === 'ports') {
-    drawFlowLines();
+    drawFlowLines(true);
   }
 });
 if (typeof ResizeObserver !== 'undefined') {
   const stageEl = document.getElementById('flowStage');
   if (stageEl) {
-    new ResizeObserver(() => drawFlowLines()).observe(stageEl);
+    new ResizeObserver(() => drawFlowLines(true)).observe(stageEl);
   }
 }
 
@@ -878,7 +1225,11 @@ function renderNodes() {
       h.speed_error && h.speed_error !== h.last_error ? `速度：${h.speed_error}` : ''
     ].filter(Boolean).join(' · ');
 
+    const geoMeta = h.country_name
+      ? `${h.country_name}${h.exit_ip ? ` (${h.exit_ip})` : ''}`
+      : '';
     const subMeta = [
+      geoMeta,
       `${n.server}:${n.port}`,
       n.sni && n.sni !== n.server ? `SNI:${n.sni}` : '',
       n.fingerprint ? `指纹:${n.fingerprint}` : '',
@@ -891,12 +1242,15 @@ function renderNodes() {
       .map(e => `<span class="pill-badge mono">:${e.endpoint.port}</span>`)
       .join('');
 
-    const badgeTxt = (n.name || '节点').replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '节点';
+    const hasFlag = !!h.country_flag;
+    const flagTip = hasFlag
+      ? `${h.country_flag} ${h.country_name || h.country_code}${h.exit_ip ? ` · ${h.geo_source === 'server' ? '服务器 IP' : '出口 IP'} ${h.exit_ip}` : ''}`
+      : '自动识别出口 IP 归属地国旗';
 
     return `
       <div class="group-row clickable">
         <div class="row-leading" data-edit-node="${esc(n.id)}">
-          <span class="row-icon ${isDown ? 'down' : ''}">${esc(badgeTxt)}</span>
+          <span class="row-flag ${isDown ? 'down' : ''} ${hasFlag ? '' : 'is-unknown'}" title="${esc(flagTip)}">${hasFlag ? esc(h.country_flag) : '🌐'}</span>
           <div class="row-main">
             <div class="row-title">
               <span class="dot ${dotClass(h.status)}"></span>
@@ -1055,16 +1409,23 @@ function renderStats() {
     document.getElementById('stProxyRatioBar').style.width = '0%';
   }
 
-  // Node usage ranking
+  // Node usage ranking (prefixed with country flags)
+  const flagByNodeId = {};
+  ((status && status.nodes) || []).forEach(nr => {
+    if (nr.health && nr.health.country_flag) {
+      flagByNodeId[nr.node.id] = nr.health.country_flag;
+    }
+  });
   const nodeList = Array.isArray(r.nodes) ? r.nodes : [];
   const nodeMax = nodeList.length ? Math.max(nodeList[0].total_bytes, 1) : 1;
   document.getElementById('statsNodeRank').innerHTML = nodeList.length
     ? nodeList.slice(0, 8).map(n => {
         const pct = Math.max(3, Math.round((n.total_bytes / nodeMax) * 100));
+        const fl = flagByNodeId[n.node_id] ? `${flagByNodeId[n.node_id]} ` : '';
         return `
           <div class="rank-item">
             <div class="rank-top">
-              <span class="rank-name">${esc(n.node_name || n.node_id)}</span>
+              <span class="rank-name">${esc(fl + (n.node_name || n.node_id))}</span>
               <span class="rank-val mono">${esc(fmtBytes(n.total_bytes))} · ${n.connections} 次</span>
             </div>
             <div class="rank-track"><div class="rank-fill" style="width:${pct}%"></div></div>
@@ -1451,17 +1812,72 @@ function showEndpointModal(ep) {
     enabled: true
   };
   const nodes = status.nodes || [];
-  const nodeBoxes = nodes.map(nr => {
-    const chk = (data.node_ids || []).includes(nr.node.id);
+  const nodeById = {};
+  nodes.forEach(nr => { nodeById[nr.node.id] = nr; });
+
+  // Order nodes: currently bound nodes in exact priority order first, followed by unbound nodes.
+  const boundSet = new Set(data.node_ids || []);
+  const orderedNodes = [];
+  (data.node_ids || []).forEach(id => {
+    if (nodeById[id]) orderedNodes.push(nodeById[id]);
+  });
+  nodes.forEach(nr => {
+    if (!boundSet.has(nr.node.id)) orderedNodes.push(nr);
+  });
+
+  const nodeSortableRows = orderedNodes.map(nr => {
+    const chk = boundSet.has(nr.node.id);
+    const ms = nr.health.latency_ms || 0;
+    const latText = ms > 0 ? `${ms}ms` : '';
     return `
-    <div class="switch-row">
-      <span>${esc(nr.node.name)} <span class="mono small muted">${esc(nr.node.server)}:${nr.node.port}</span></span>
-      <label class="switch ${chk ? 'is-on' : ''}">
-        <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${chk ? 'checked' : ''} />
-        <span class="switch-track"></span>
-      </label>
-    </div>`;
+      <div class="sortable-item ${chk ? '' : 'is-unchecked'}" data-sort-id="${esc(nr.node.id)}">
+        <div class="sortable-item-left">
+          <span class="drag-handle" title="上下拖动调整节点优先级">${DRAG_HANDLE_SVG}</span>
+          <span class="rank-badge mono" data-rank-badge>—</span>
+          ${nodeFlagHtml(nr.health, 'sm')}
+          <div class="sortable-item-meta">
+            <span class="sortable-item-name">${esc(nr.node.name)}</span>
+            <span class="sortable-item-sub mono">${esc(latText || `${nr.node.server}:${nr.node.port}`)}</span>
+          </div>
+        </div>
+        <div class="sortable-item-right">
+          <div class="order-btns">
+            <button type="button" class="order-mini-btn" data-move-item="up" title="上移">↑</button>
+            <button type="button" class="order-mini-btn" data-move-item="down" title="下移">↓</button>
+          </div>
+          <label class="switch ${chk ? 'is-on' : ''}">
+            <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${chk ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>`;
   }).join('');
+
+  const allEps = status.endpoints || [];
+  const origEpOrder = allEps.map(x => x.endpoint.id);
+  const showPortsOrder = isEdit && allEps.length > 1;
+  const portSortableRows = showPortsOrder ? allEps.map(item => {
+    const itemEp = item.endpoint;
+    const isCur = itemEp.id === ep.id;
+    return `
+      <div class="sortable-item ${isCur ? 'is-current-ep' : ''}" data-sort-id="${esc(itemEp.id)}">
+        <div class="sortable-item-left">
+          <span class="drag-handle" title="上下拖动调整代理端口顺序">${DRAG_HANDLE_SVG}</span>
+          <span class="rank-badge mono ${isCur ? 'is-primary' : ''}" data-port-rank>—</span>
+          <div class="sortable-item-meta">
+            <span class="sortable-item-name">${esc(itemEp.name)}</span>
+            <span class="sortable-item-sub mono">${esc(itemEp.listen)}:${itemEp.port}</span>
+            ${isCur ? '<span class="pill-badge ok">当前编辑</span>' : ''}
+          </div>
+        </div>
+        <div class="sortable-item-right">
+          <div class="order-btns">
+            <button type="button" class="order-mini-btn" data-move-item="up" title="上移端口">↑</button>
+            <button type="button" class="order-mini-btn" data-move-item="down" title="下移端口">↓</button>
+          </div>
+        </div>
+      </div>`;
+  }).join('') : '';
 
   openModal(isEdit ? t('modal.editPort') : t('modal.addPort'), `
     <form id="epForm" class="stack-sm">
@@ -1492,7 +1908,22 @@ function showEndpointModal(ep) {
         <label><span>${esc(t('form.username'))}</span><input type="text" name="auth_user" value="${esc(data.auth?.username || '')}" /></label>
         <label><span>${esc(isEdit ? t('form.passwordKeep') : t('form.password'))}</span><input type="password" name="auth_pass" value="" /></label>
       </div>
-      ${nodes.length ? `<div class="field"><span>${esc(t('form.bindNodes'))}</span><div class="bind-list">${nodeBoxes}</div></div>` : ''}
+      ${nodes.length ? `
+      <div class="field">
+        <div class="modal-section-head">
+          <span>${esc(t('form.bindNodes'))}</span>
+          <span class="modal-section-tip">上下拖动 ⋮⋮ 调整节点优先级</span>
+        </div>
+        <div class="sortable-list" id="epNodesSortable">${nodeSortableRows}</div>
+      </div>` : ''}
+      ${showPortsOrder ? `
+      <div class="field">
+        <div class="modal-section-head">
+          <span>代理端口顺序</span>
+          <span class="modal-section-tip">上下拖动 ⋮⋮ 调整端口展示顺序</span>
+        </div>
+        <div class="sortable-list" id="epPortsSortable">${portSortableRows}</div>
+      </div>` : ''}
       <div class="modal-foot">
         <button type="button" class="btn sm" onclick="closeModal()">${esc(t('action.cancel'))}</button>
         <button type="submit" class="btn sm primary">${esc(t('action.save'))}</button>
@@ -1503,12 +1934,94 @@ function showEndpointModal(ep) {
     document.getElementById('epAuthFields').classList.toggle('hidden', !e.target.checked);
   });
 
+  // Wire node priority drag-sort + live rank badge updates
+  const nodesSortEl = document.getElementById('epNodesSortable');
+  const syncNodeBadges = () => {
+    if (!nodesSortEl) return;
+    let rank = 0;
+    const rows = Array.from(nodesSortEl.querySelectorAll('.sortable-item'));
+    rows.forEach((row, idx) => {
+      const inp = row.querySelector('input[name="node_ids"]');
+      const checked = !!(inp && inp.checked);
+      row.classList.toggle('is-unchecked', !checked);
+      const badge = row.querySelector('[data-rank-badge]');
+      if (badge) {
+        if (checked) {
+          rank++;
+          badge.textContent = rank === 1 ? '#1 主' : `#${rank}`;
+          badge.classList.toggle('is-primary', rank === 1);
+        } else {
+          badge.textContent = '未选';
+          badge.classList.remove('is-primary');
+        }
+      }
+      const upBtn = row.querySelector('[data-move-item="up"]');
+      const dnBtn = row.querySelector('[data-move-item="down"]');
+      if (upBtn) upBtn.disabled = idx === 0;
+      if (dnBtn) dnBtn.disabled = idx === rows.length - 1;
+    });
+  };
+  if (nodesSortEl) {
+    syncNodeBadges();
+    attachVerticalDragSort(nodesSortEl, '.sortable-item', syncNodeBadges);
+    nodesSortEl.addEventListener('change', syncNodeBadges);
+    nodesSortEl.addEventListener('click', e => {
+      const mv = e.target.closest('[data-move-item]');
+      if (!mv) return;
+      const item = mv.closest('.sortable-item');
+      if (!item) return;
+      if (mv.dataset.moveItem === 'up' && item.previousElementSibling) {
+        item.previousElementSibling.before(item);
+      } else if (mv.dataset.moveItem === 'down' && item.nextElementSibling) {
+        item.nextElementSibling.after(item);
+      }
+      syncNodeBadges();
+    });
+  }
+
+  // Wire endpoint order drag-sort inside edit modal
+  const portsSortEl = document.getElementById('epPortsSortable');
+  const syncPortBadges = () => {
+    if (!portsSortEl) return;
+    const rows = Array.from(portsSortEl.querySelectorAll('.sortable-item'));
+    rows.forEach((row, idx) => {
+      const badge = row.querySelector('[data-port-rank]');
+      if (badge) badge.textContent = `#${idx + 1}`;
+      const upBtn = row.querySelector('[data-move-item="up"]');
+      const dnBtn = row.querySelector('[data-move-item="down"]');
+      if (upBtn) upBtn.disabled = idx === 0;
+      if (dnBtn) dnBtn.disabled = idx === rows.length - 1;
+    });
+  };
+  if (portsSortEl) {
+    syncPortBadges();
+    attachVerticalDragSort(portsSortEl, '.sortable-item', syncPortBadges);
+    portsSortEl.addEventListener('click', e => {
+      const mv = e.target.closest('[data-move-item]');
+      if (!mv) return;
+      const item = mv.closest('.sortable-item');
+      if (!item) return;
+      if (mv.dataset.moveItem === 'up' && item.previousElementSibling) {
+        item.previousElementSibling.before(item);
+      } else if (mv.dataset.moveItem === 'down' && item.nextElementSibling) {
+        item.nextElementSibling.after(item);
+      }
+      syncPortBadges();
+    });
+  }
+
   document.getElementById('epForm').addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const checked = new Set(fd.getAll('node_ids'));
-    const ordered = (data.node_ids || []).filter(id => checked.has(id));
-    checked.forEach(id => { if (!ordered.includes(id)) ordered.push(id); });
+
+    // Read node_ids in exact visual drag-sorted DOM order!
+    const ordered = [];
+    if (nodesSortEl) {
+      nodesSortEl.querySelectorAll('.sortable-item').forEach(row => {
+        const inp = row.querySelector('input[name="node_ids"]');
+        if (inp && inp.checked) ordered.push(inp.value);
+      });
+    }
 
     const payload = {
       name: fd.get('name').trim(),
@@ -1526,6 +2039,12 @@ function showEndpointModal(ep) {
     try {
       if (isEdit) {
         await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, payload);
+        if (portsSortEl) {
+          const nextEpOrder = Array.from(portsSortEl.querySelectorAll('.sortable-item')).map(el => el.dataset.sortId);
+          if (nextEpOrder.length === origEpOrder.length && nextEpOrder.some((id, i) => id !== origEpOrder[i])) {
+            await api('POST', '/api/endpoints/reorder', { endpoint_ids: nextEpOrder });
+          }
+        }
       } else {
         await api('POST', '/api/endpoints', payload);
       }
@@ -1699,17 +2218,10 @@ document.getElementById('popCoreSwitch').addEventListener('change', async e => {
   }
 });
 
-document.getElementById('popRouteBtn').addEventListener('click', async () => {
-  if (!status) return;
-  const order = ['bypass_cn', 'whitelist', 'blacklist'];
-  const next = order[(order.indexOf(status.routing.mode) + 1) % order.length];
-  try {
-    await api('PUT', '/api/routing', { ...status.routing, mode: next });
-    toast(`已切换至「${t('routing.' + next)}」模式`);
-    await refresh();
-  } catch (err) {
-    toast(err.message);
-  }
+document.getElementById('popRouteSeg').addEventListener('click', e => {
+  const btn = e.target.closest('.route-seg-btn[data-mode]');
+  if (!btn) return;
+  selectRoutingMode(btn.dataset.mode);
 });
 
 document.getElementById('popPortsWrap').addEventListener('click', async e => {
@@ -1717,6 +2229,21 @@ document.getElementById('popPortsWrap').addEventListener('click', async e => {
   if (copyBtn) {
     e.stopPropagation();
     copyText(copyBtn.dataset.copy);
+    return;
+  }
+  const toggleHead = e.target.closest('[data-pop-toggle-ep]');
+  if (toggleHead) {
+    const epId = toggleHead.dataset.popToggleEp;
+    const card = toggleHead.closest('.pop-port-card');
+    if (expandedPopPorts.has(epId)) {
+      expandedPopPorts.delete(epId);
+      if (card) card.classList.remove('is-expanded');
+      toggleHead.setAttribute('aria-expanded', 'false');
+    } else {
+      expandedPopPorts.add(epId);
+      if (card) card.classList.add('is-expanded');
+      toggleHead.setAttribute('aria-expanded', 'true');
+    }
     return;
   }
   const row = e.target.closest('[data-pop-select-ep]');
@@ -1730,6 +2257,14 @@ document.getElementById('popPortsWrap').addEventListener('click', async e => {
       toast(err.message);
     }
   }
+});
+
+document.getElementById('popPortsWrap').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const toggleHead = e.target.closest('[data-pop-toggle-ep]');
+  if (!toggleHead) return;
+  e.preventDefault();
+  toggleHead.click();
 });
 
 // ============================================================
@@ -1777,15 +2312,54 @@ document.getElementById('deskHideStatusBarChk').addEventListener('change', e => 
   saveDesktopConfig({ hide_status_bar: e.target.checked });
 });
 
-document.getElementById('routeQuickBtn').addEventListener('click', async () => {
-  if (!status) return;
-  const order = ['bypass_cn', 'whitelist', 'blacklist'];
-  const next = order[(order.indexOf(status.routing.mode) + 1) % order.length];
-  await api('PUT', '/api/routing', { ...status.routing, mode: next });
-  routingDirty = false;
-  toast(`已切换至「${t('routing.' + next)}」模式`);
-  await refresh();
+document.getElementById('routeQuickSeg').addEventListener('click', e => {
+  const btn = e.target.closest('.route-seg-btn[data-mode]');
+  if (!btn) return;
+  selectRoutingMode(btn.dataset.mode);
 });
+
+const authGateForm = document.getElementById('authGateForm');
+if (authGateForm) {
+  authGateForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    const inp = document.getElementById('authTokenInput');
+    const errEl = document.getElementById('authGateErr');
+    const candidate = (inp && inp.value || '').trim();
+    if (!candidate) return;
+    apiToken = candidate;
+    try {
+      status = await api('GET', '/api/status');
+      try { localStorage.setItem('hs-prx-api-token', candidate); } catch {}
+      hideAuthGate();
+      renderAll();
+      if (!IS_POPOVER) {
+        refreshDaemonStatus();
+        refreshNotifyPermission();
+      }
+      connectSSE();
+      toast('访问令牌验证通过');
+    } catch (err) {
+      apiToken = '';
+      if (errEl) {
+        errEl.textContent = err.status === 401 ? '访问令牌不正确，请核对后重试' : err.message;
+        errEl.classList.remove('hidden');
+      }
+    }
+  });
+}
+
+const webLogoutBtn = document.getElementById('webLogoutBtn');
+if (webLogoutBtn) {
+  webLogoutBtn.addEventListener('click', () => {
+    apiToken = '';
+    try { localStorage.removeItem('hs-prx-api-token'); } catch {}
+    if (sseSource) {
+      sseSource.close();
+      sseSource = null;
+    }
+    showAuthGate('已退出当前浏览器会话，请重新输入访问令牌');
+  });
+}
 
 document.getElementById('corePowerSwitch').addEventListener('change', async e => {
   if (!status) return;
@@ -2504,8 +3078,14 @@ document.getElementById('testCriticalBtn').addEventListener('click', async () =>
 });
 
 function connectSSE() {
-  const q = API_TOKEN ? `stream=1&token=${encodeURIComponent(API_TOKEN)}` : 'stream=1';
+  if (authGateOpen) return;
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+  const q = apiToken ? `stream=1&token=${encodeURIComponent(apiToken)}` : 'stream=1';
   const es = new EventSource(`/api/events?${q}`);
+  sseSource = es;
   es.addEventListener('status', ev => {
     try {
       status = JSON.parse(ev.data);
@@ -2520,7 +3100,10 @@ function connectSSE() {
   });
   es.onerror = () => {
     es.close();
-    setTimeout(connectSSE, 3000);
+    if (sseSource === es) sseSource = null;
+    if (!authGateOpen) {
+      setTimeout(connectSSE, 3000);
+    }
   };
 }
 
@@ -2534,7 +3117,9 @@ refresh().then(() => {
   setTimeout(() => document.body.classList.add('ui-ready'), 120);
   connectSSE();
 }).catch(err => {
-  toast(err.message);
+  if (err && err.status !== 401) {
+    toast(err.message);
+    setTimeout(connectSSE, 2000);
+  }
   setTimeout(() => document.body.classList.add('ui-ready'), 120);
-  setTimeout(connectSSE, 2000);
 });

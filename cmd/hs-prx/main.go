@@ -3,16 +3,19 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -83,14 +86,22 @@ func run(rawArgs []string) int {
 	// Load existing config without creating a new file just to resolve default API address.
 	if cfg, exists, err := ctx.store.LoadIfExists(); err == nil && exists {
 		if ctx.apiURL == "" {
-			ctx.apiURL = clientAPIURL(cfg.API.Listen)
+			if rtListen := readRuntimeAPIListen(ctx.paths); rtListen != "" {
+				ctx.apiURL = clientAPIURL(rtListen)
+			} else {
+				ctx.apiURL = clientAPIURL(cfg.API.Listen)
+			}
 		}
 		if ctx.token == "" {
 			ctx.token = cfg.API.Token
 		}
 	}
 	if ctx.apiURL == "" {
-		ctx.apiURL = "http://127.0.0.1:23330"
+		if rtListen := readRuntimeAPIListen(ctx.paths); rtListen != "" {
+			ctx.apiURL = clientAPIURL(rtListen)
+		} else {
+			ctx.apiURL = "http://127.0.0.1:23330"
+		}
 	}
 
 	if len(args) == 0 {
@@ -119,6 +130,8 @@ func run(rawArgs []string) int {
 		return cmdDNS(ctx, sub)
 	case "stats", "stat":
 		return cmdStats(ctx, sub)
+	case "web":
+		return cmdWeb(ctx, sub)
 	case "update":
 		return cmdUpdate(ctx, sub)
 	case "alerts", "alert":
@@ -267,9 +280,17 @@ func cmdApp(ctx *cliContext, args []string) int {
 func cmdServe(ctx *cliContext, args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", "", "覆盖管理 API 与界面监听地址")
+	webRandom := fs.Bool("web-random", false, "无头模式：若尚未开启远程 Web 管理，则自动分配随机端口（0.0.0.0:<随机端口>）并生成访问令牌")
 	daemonMode := fs.Bool("daemon", false, "以守护服务模式运行（若桌面端正在运行则静默待机接管）")
-	if err := parseFlagsFlexible(fs, args, map[string]bool{"daemon": true}); err != nil {
+	if err := parseFlagsFlexible(fs, args, map[string]bool{"daemon": true, "web-random": true}); err != nil {
 		return 2
+	}
+
+	if *webRandom && strings.TrimSpace(*listen) == "" {
+		if err := ensureRandomWebConfig(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "初始化无头 Web 管理配置失败：%v\n", err)
+			return 1
+		}
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -310,8 +331,16 @@ func cmdServe(ctx *cliContext, args []string) int {
 		}
 	})
 
-	// Never log API tokens to stdout/stderr or launchd logs.
+	// Never log API tokens to stdout/stderr or launchd/systemd logs.
 	fmt.Printf("HS-PRX v%s 已启动，管理界面与 API 地址：%s\n", app.Version, srv.URL())
+	if urls := buildAccessibleWebURLs(srv.Addr()); len(urls) > 0 {
+		for _, u := range urls {
+			fmt.Printf("  Web 管理入口：%s\n", u)
+		}
+		if strings.TrimSpace(eng.Config().API.Token) != "" {
+			fmt.Println("  已启用访问令牌保护，查看令牌请运行：hs-prx web info")
+		}
+	}
 
 	select {
 	case <-sigCh:
@@ -460,8 +489,12 @@ func cmdNode(ctx *cliContext, args []string) int {
 				} else if nr.Health.SpeedError != "" {
 					spdStr = "失败"
 				}
-				fmt.Printf("%-14s %-18s %s:%d  %-8s 真实:%-7s TCP:%-7s 速度:%s\n",
-					nr.Node.ID, nr.Node.Name, nr.Node.Server, nr.Node.Port, nr.Health.Status, realLat, tcpLat, spdStr)
+				nameCol := nr.Node.Name
+				if nr.Health.CountryFlag != "" {
+					nameCol = nr.Health.CountryFlag + " " + nameCol
+				}
+				fmt.Printf("%-14s %-22s %s:%d  %-8s 真实:%-7s TCP:%-7s 速度:%s\n",
+					nr.Node.ID, nameCol, nr.Node.Server, nr.Node.Port, nr.Health.Status, realLat, tcpLat, spdStr)
 			}
 			return 0
 		}
@@ -958,6 +991,53 @@ func cmdPort(ctx *cliContext, args []string) int {
 			return fail(err)
 		}
 		return printResult(ctx, resp, fmt.Sprintf("endpoint %s -> %s", args[1], args[2]))
+
+	case "reorder":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: hs-prx port reorder <ep-id1,ep-id2,...>")
+			return 2
+		}
+		var ids []string
+		for _, s := range strings.Split(args[1], ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				ids = append(ids, t)
+			}
+		}
+		var resp map[string]any
+		err := ctx.apiDo(http.MethodPost, "/api/endpoints/reorder", map[string]any{"endpoint_ids": ids}, &resp)
+		if err == nil {
+			return printResult(ctx, resp, fmt.Sprintf("reordered %d port(s)", len(ids)))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			if len(ids) != len(c.Endpoints) {
+				return fmt.Errorf("端口排序列表长度不匹配（收到 %d，当前共 %d 个端口）", len(ids), len(c.Endpoints))
+			}
+			byID := make(map[string]config.Endpoint, len(c.Endpoints))
+			for _, ep := range c.Endpoints {
+				byID[ep.ID] = ep
+			}
+			seen := make(map[string]struct{}, len(ids))
+			next := make([]config.Endpoint, 0, len(ids))
+			for _, id := range ids {
+				if _, dup := seen[id]; dup {
+					return fmt.Errorf("重复的端口 ID：%q", id)
+				}
+				ep, ok := byID[id]
+				if !ok {
+					return fmt.Errorf("未找到端口 %q", id)
+				}
+				seen[id] = struct{}{}
+				next = append(next, ep)
+			}
+			c.Endpoints = next
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, map[string]any{"endpoint_ids": ids}, fmt.Sprintf("reordered %d port(s) (offline)", len(ids)))
 
 	case "rm", "delete":
 		if len(args) < 2 {
@@ -1879,6 +1959,275 @@ func printProbeStatusLine(st map[string]any) {
 	fmt.Printf("%-14s 状态:%-8s 真实延迟:%-16s TCP Ping:%-14s 真实速度:%s\n", id, status, realStr, tcpStr, spdStr)
 }
 
+func readRuntimeAPIListen(paths config.Paths) string {
+	data, err := os.ReadFile(filepath.Join(paths.RuntimeDir, "api-listen.json"))
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		Listen string `json:"listen"`
+		PID    int    `json:"pid"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil || strings.TrimSpace(payload.Listen) == "" {
+		return ""
+	}
+	if payload.PID > 0 {
+		if err := syscall.Kill(payload.PID, 0); err != nil {
+			return ""
+		}
+	}
+	return strings.TrimSpace(payload.Listen)
+}
+
+func pickRandomAvailablePort(bindHost string, usedPorts map[int]bool) (int, error) {
+	if bindHost == "" {
+		bindHost = "0.0.0.0"
+	}
+	const minPort, maxPort = 20000, 59999
+	span := big.NewInt(maxPort - minPort + 1)
+	for i := 0; i < 64; i++ {
+		n, err := rand.Int(rand.Reader, span)
+		if err != nil {
+			break
+		}
+		p := minPort + int(n.Int64())
+		if usedPorts[p] {
+			continue
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(bindHost, strconv.Itoa(p)))
+		if err == nil {
+			_ = ln.Close()
+			return p, nil
+		}
+	}
+	// Fallback to OS-assigned ephemeral TCP port.
+	ln, err := net.Listen("tcp", net.JoinHostPort(bindHost, "0"))
+	if err != nil {
+		return 0, fmt.Errorf("无法分配可用随机端口：%w", err)
+	}
+	defer ln.Close()
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(portStr)
+}
+
+func ensureRandomWebConfig(ctx *cliContext) error {
+	cfg, err := ctx.store.Load()
+	if err != nil {
+		return err
+	}
+	host, portStr, splitErr := net.SplitHostPort(strings.TrimSpace(cfg.API.Listen))
+	if splitErr == nil && host != "127.0.0.1" && host != "localhost" && host != "::1" && portStr != "0" && strings.TrimSpace(cfg.API.Token) != "" {
+		return nil
+	}
+	used := map[int]bool{}
+	for _, ep := range cfg.Endpoints {
+		used[ep.Port] = true
+	}
+	port, err := pickRandomAvailablePort("0.0.0.0", used)
+	if err != nil {
+		return err
+	}
+	cfg.API.Listen = net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
+	if strings.TrimSpace(cfg.API.Token) == "" {
+		cfg.API.Token = config.RandomSecret(16)
+	}
+	return ctx.store.Save(cfg)
+}
+
+func buildAccessibleWebURLs(listenAddr string) []string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || port == "" || port == "0" {
+		return nil
+	}
+	host = strings.Trim(host, "[]")
+	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		return []string{"http://" + net.JoinHostPort(host, port)}
+	}
+	if host != "" && host != "0.0.0.0" && host != "::" {
+		return []string{"http://" + net.JoinHostPort(host, port)}
+	}
+	var urls []string
+	seen := map[string]bool{}
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+					continue
+				}
+				if v4 := ip.To4(); v4 != nil {
+					s := v4.String()
+					if !seen[s] {
+						seen[s] = true
+						urls = append(urls, "http://"+net.JoinHostPort(s, port))
+					}
+				}
+			}
+		}
+	}
+	if len(urls) == 0 {
+		urls = append(urls, "http://"+net.JoinHostPort("127.0.0.1", port))
+	}
+	return urls
+}
+
+func cmdWeb(ctx *cliContext, args []string) int {
+	sub := "info"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+
+	switch sub {
+	case "info", "status":
+		cfg, err := ctx.store.Load()
+		if err != nil {
+			return fail(err)
+		}
+		listen := cfg.API.Listen
+		if rt := readRuntimeAPIListen(ctx.paths); rt != "" {
+			listen = rt
+		}
+		_, portStr, _ := net.SplitHostPort(listen)
+		portNum, _ := strconv.Atoi(portStr)
+		urls := buildAccessibleWebURLs(listen)
+		tok := strings.TrimSpace(cfg.API.Token)
+		remoteEnabled := true
+		if h, _, err := net.SplitHostPort(listen); err == nil {
+			h = strings.Trim(h, "[]")
+			if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+				remoteEnabled = false
+			}
+		}
+		info := map[string]any{
+			"listen":          listen,
+			"port":            portNum,
+			"remote_enabled":  remoteEnabled,
+			"token_protected": tok != "",
+			"token":           tok,
+			"urls":            urls,
+		}
+		if ctx.jsonOut {
+			return printJSON(info)
+		}
+		fmt.Printf("Web 管理监听：%s（远程访问：%v · 令牌保护：%v）\n", listen, remoteEnabled, tok != "")
+		for _, u := range urls {
+			fmt.Printf("  访问地址：%s\n", u)
+		}
+		if tok != "" {
+			fmt.Printf("  访问令牌：%s\n", tok)
+		}
+		return 0
+
+	case "enable":
+		fs := flag.NewFlagSet("web enable", flag.ContinueOnError)
+		listenHost := fs.String("listen", "0.0.0.0", "绑定地址（默认 0.0.0.0 支持远程浏览器访问）")
+		port := fs.Int("port", 0, "监听端口（0 表示自动分配 20000-59999 随机空闲端口）")
+		rotateToken := fs.Bool("rotate-token", false, "强制重新生成随机访问令牌")
+		if err := parseFlagsFlexible(fs, rest, map[string]bool{"rotate-token": true}); err != nil {
+			return 2
+		}
+		cfg, err := ctx.store.Load()
+		if err != nil {
+			return fail(err)
+		}
+		used := map[int]bool{}
+		for _, ep := range cfg.Endpoints {
+			used[ep.Port] = true
+		}
+		chosenPort := *port
+		if chosenPort == 0 {
+			// Reuse an already-configured non-default remote port if present and free.
+			if curH, curP, splitErr := net.SplitHostPort(cfg.API.Listen); splitErr == nil {
+				curH = strings.Trim(curH, "[]")
+				if pNum, convErr := strconv.Atoi(curP); convErr == nil && pNum > 0 && curH != "127.0.0.1" && curH != "localhost" && curH != "::1" && !used[pNum] {
+					chosenPort = pNum
+				}
+			}
+		}
+		if chosenPort == 0 {
+			chosenPort, err = pickRandomAvailablePort(*listenHost, used)
+			if err != nil {
+				return fail(err)
+			}
+		}
+		if chosenPort < 1 || chosenPort > 65535 {
+			return fail(fmt.Errorf("无效端口号：%d", chosenPort))
+		}
+		cfg.API.Listen = net.JoinHostPort(*listenHost, strconv.Itoa(chosenPort))
+		if strings.TrimSpace(cfg.API.Token) == "" || *rotateToken {
+			cfg.API.Token = config.RandomSecret(16)
+		}
+		if err := ctx.store.Save(cfg); err != nil {
+			return fail(err)
+		}
+		urls := buildAccessibleWebURLs(cfg.API.Listen)
+		out := map[string]any{
+			"listen":          cfg.API.Listen,
+			"port":            chosenPort,
+			"remote_enabled":  true,
+			"token_protected": true,
+			"token":           cfg.API.Token,
+			"urls":            urls,
+		}
+		if ctx.jsonOut {
+			return printJSON(out)
+		}
+		fmt.Printf("已开启远程 Web 管理界面：%s\n", cfg.API.Listen)
+		for _, u := range urls {
+			fmt.Printf("  管理地址：%s\n", u)
+		}
+		fmt.Printf("  访问令牌：%s\n", cfg.API.Token)
+		fmt.Printf("  防火墙提示：请确保系统防火墙与云服务器安全组已放行 TCP 端口 %d\n", chosenPort)
+		return 0
+
+	case "disable":
+		var saved string
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			c.API.Listen = "127.0.0.1:23330"
+			saved = c.API.Listen
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, map[string]any{"listen": saved, "remote_enabled": false},
+			"已切回仅本机访问（127.0.0.1:23330），重启服务后生效")
+
+	case "rotate-token":
+		var newTok string
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			newTok = config.RandomSecret(16)
+			c.API.Token = newTok
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, map[string]any{"token": newTok}, fmt.Sprintf("已轮换访问令牌：%s（重启服务后生效）", newTok))
+
+	default:
+		fmt.Fprintln(os.Stderr, "用法：hs-prx web <info|enable|disable|rotate-token> [--listen 0.0.0.0] [--port 0] [--rotate-token]")
+		return 2
+	}
+}
+
 func fail(err error) int {
 	fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 	return 1
@@ -1892,13 +2241,16 @@ func printHelp() {
 
 常用命令：
   app [--minimized]           启动 Magpie 风格菜单栏桌面应用（如后台服务已运行则自动附着）
-  serve [--listen 地址]        运行代理引擎、本地 API 与内嵌管理界面
+  serve [--listen 地址] [--web-random]
+                              运行代理引擎、本地/远程 Web 管理界面与 API
+  web <info|enable|disable|rotate-token> [--port 0]
+                              配置纯终端无头模式远程 Web 管理（默认随机端口 + 访问令牌保护）
   status                      查看内核、端口、节点、分流与 DNS 状态
   stats [reset]               查看流量统计、实时速率与用量热力图（或清空统计）
   node <ls|add|import|rm|probe>
                               管理 AnyTLS 节点与分别/逐一测试真实延迟、TCP Ping、真实速度
-  port <ls|add|set|bind|use|rm>
-                              管理多端口代理监听、认证与故障转移队列
+  port <ls|add|set|bind|use|reorder|rm>
+                              管理多端口代理监听、排序、认证与故障转移队列
   routing <get|mode|add|rm>   管理绕过中国大陆 / 白名单 / 黑名单分流规则
   dns <get|set|probe|fastest> 配置多厂商加密 DNS、经代理测速优选与 RFC 8767 乐观缓存
   update <status|app|core|rules>

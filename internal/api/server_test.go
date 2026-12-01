@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -265,5 +267,142 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 	}
 	if elapsed := time.Since(shutStart); elapsed > time.Second {
 		t.Fatalf("expected instant SSE shutdown (<1s), took %s", elapsed)
+	}
+}
+
+func TestEndpointReorderAndHeadlessRemoteWebAccess(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+		LogFile:    filepath.Join(dir, "hs-prx.log"),
+		StateFile:  filepath.Join(dir, "updater-state.json"),
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.API.Listen = "0.0.0.0:0"
+	cfg.API.Token = "headless-token-xyz"
+	cfg.Endpoints = append(cfg.Endpoints, config.Endpoint{
+		ID:       "ep-lan",
+		Name:     "局域网端口",
+		Protocol: config.ProtocolMixed,
+		Listen:   "127.0.0.1",
+		Port:     23334,
+		Enabled:  true,
+	})
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" || port == "0" {
+		t.Fatalf("expected random non-zero bound port, got %q", addr)
+	}
+
+	// Verify runtime api-listen.json was written.
+	listenFile := filepath.Join(paths.RuntimeDir, "api-listen.json")
+	if _, err := os.Stat(listenFile); err != nil {
+		t.Fatalf("expected api-listen.json to exist while running: %v", err)
+	}
+
+	base := "http://127.0.0.1:" + port
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Remote LAN Host + matching same-origin + valid Bearer token must succeed.
+	remoteHost := "192.168.10.50:" + port
+	req, _ := http.NewRequest(http.MethodPost, base+"/api/endpoints/reorder", strings.NewReader(`{"endpoint_ids":["ep-lan","ep-default"]}`))
+	req.Host = remoteHost
+	req.Header.Set("Origin", "http://"+remoteHost)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer headless-token-xyz")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for remote same-origin reorder, got %d: %s", resp.StatusCode, string(bodyBytes))
+	}
+	gotEps := eng.Config().Endpoints
+	if len(gotEps) != 2 || gotEps[0].ID != "ep-lan" || gotEps[1].ID != "ep-default" {
+		t.Fatalf("unexpected reordered endpoints: %+v", gotEps)
+	}
+
+	// 2. Incomplete endpoint list must fail with 400.
+	badReq, _ := http.NewRequest(http.MethodPost, base+"/api/endpoints/reorder", strings.NewReader(`{"endpoint_ids":["ep-lan"]}`))
+	badReq.Host = remoteHost
+	badReq.Header.Set("Content-Type", "application/json")
+	badReq.Header.Set("Authorization", "Bearer headless-token-xyz")
+	badResp, err := client.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for incomplete reorder list, got %d", badResp.StatusCode)
+	}
+
+	// 3. Cross-origin request against 0.0.0.0 server must still be blocked with 403.
+	csrfReq, _ := http.NewRequest(http.MethodPost, base+"/api/endpoints/reorder", strings.NewReader(`{"endpoint_ids":["ep-default","ep-lan"]}`))
+	csrfReq.Host = remoteHost
+	csrfReq.Header.Set("Origin", "http://evil.example.com")
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Authorization", "Bearer headless-token-xyz")
+	csrfResp, err := client.Do(csrfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin on 0.0.0.0 bind, got %d", csrfResp.StatusCode)
+	}
+
+	// 4. StatusSnapshot exposes live bound api_listen & token_protected=true without leaking token.
+	stReq, _ := http.NewRequest(http.MethodGet, base+"/api/status", nil)
+	stReq.Host = remoteHost
+	stReq.Header.Set("Authorization", "Bearer headless-token-xyz")
+	stResp, err := client.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSt, _ := io.ReadAll(stResp.Body)
+	stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on remote status, got %d", stResp.StatusCode)
+	}
+	if strings.Contains(string(rawSt), "headless-token-xyz") {
+		t.Fatalf("status payload leaked raw api token!")
+	}
+	var snap app.StatusSnapshot
+	if err := json.Unmarshal(rawSt, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if !snap.TokenProtected || !strings.HasSuffix(snap.APIListen, ":"+port) {
+		t.Fatalf("unexpected status web metadata: listen=%q token_protected=%v", snap.APIListen, snap.TokenProtected)
+	}
+
+	// 5. Shutdown removes api-listen.json cleanly.
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(listenFile); !os.IsNotExist(err) {
+		t.Fatalf("expected api-listen.json to be removed on shutdown")
 	}
 }

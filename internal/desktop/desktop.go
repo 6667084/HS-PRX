@@ -59,10 +59,11 @@ func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
 	type latInfo struct {
 		realMS int64
 		tcpMS  int64
+		flag   string
 	}
 	latByNode := map[string]latInfo{}
 	for _, nr := range snap.Nodes {
-		latByNode[nr.Node.ID] = latInfo{realMS: nr.Health.LatencyMS, tcpMS: nr.Health.TCPPingMS}
+		latByNode[nr.Node.ID] = latInfo{realMS: nr.Health.LatencyMS, tcpMS: nr.Health.TCPPingMS, flag: nr.Health.CountryFlag}
 	}
 
 	for _, er := range snap.Endpoints {
@@ -74,11 +75,15 @@ func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
 			detail = "全部故障"
 		} else if er.ActiveNodeName != "" {
 			li := latByNode[er.ActiveNodeID]
+			nodeLabel := er.ActiveNodeName
+			if li.flag != "" {
+				nodeLabel = li.flag + " " + nodeLabel
+			}
 			switch {
 			case li.realMS > 0:
-				detail = fmt.Sprintf("%s · %dms", er.ActiveNodeName, li.realMS)
+				detail = fmt.Sprintf("%s · %dms", nodeLabel, li.realMS)
 			default:
-				detail = er.ActiveNodeName
+				detail = nodeLabel
 			}
 		} else {
 			detail = "未绑定节点"

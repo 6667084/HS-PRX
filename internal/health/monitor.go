@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/geoip"
 	"github.com/6667084/HS-PRX/internal/notify"
 	"github.com/6667084/HS-PRX/internal/singbox"
 )
@@ -57,6 +58,11 @@ type NodeStatus struct {
 	SpeedDurationMS  int64     `json:"speed_duration_ms,omitempty"`
 	SpeedError       string    `json:"speed_error,omitempty"`
 	LastSpeedAt      time.Time `json:"last_speed_at,omitempty"`
+	CountryCode      string    `json:"country_code,omitempty"`
+	CountryName      string    `json:"country_name,omitempty"`
+	CountryFlag      string    `json:"country_flag,omitempty"`
+	ExitIP           string    `json:"exit_ip,omitempty"`
+	GeoSource        string    `json:"geo_source,omitempty"`
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	ConsecutiveOK    int       `json:"consecutive_ok"`
 	LastError        string    `json:"last_error,omitempty"`
@@ -105,6 +111,11 @@ type TCPPinger interface {
 // through an AnyTLS node.
 type SpeedTester interface {
 	SpeedTest(ctx context.Context, nodeID string, timeout time.Duration) (SpeedResult, error)
+}
+
+// GeoLocator is optionally implemented by a Prober to resolve a node's country flag & exit IP.
+type GeoLocator interface {
+	LookupNodeGeo(ctx context.Context, nodeID string, server string, proxyHealthy bool, timeout time.Duration) (geoip.Info, error)
 }
 
 type Switcher interface {
@@ -347,6 +358,37 @@ func (p *SingboxProber) speedTestOneURL(ctx context.Context, proxyURL *url.URL, 
 	}, nil
 }
 
+// LookupNodeGeo discovers the node's geographic country & flag emoji.
+// When proxyHealthy is true and sing-box is running, it queries lightweight GeoIP endpoints
+// through the node's own AnyTLS outbound to identify the real egress IP's country;
+// otherwise (or on failure) it falls back to resolving the upstream server's IP address.
+func (p *SingboxProber) LookupNodeGeo(ctx context.Context, nodeID string, server string, proxyHealthy bool, timeout time.Duration) (geoip.Info, error) {
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	counter := func(up, down int64) {
+		if up > 0 {
+			p.probeBytesUp.Add(up)
+		}
+		if down > 0 {
+			p.probeBytesDown.Add(down)
+		}
+	}
+	if proxyHealthy && p.Manager != nil {
+		if addr, secret, _, ok := p.Manager.ProbeEndpoint(); ok {
+			proxyURL := &url.URL{
+				Scheme: "http",
+				User:   url.UserPassword(singbox.NodeTag(nodeID), secret),
+				Host:   addr,
+			}
+			if info, err := geoip.LookupViaProxy(ctx, proxyURL, timeout, counter); err == nil && info.CountryCode != "" {
+				return info, nil
+			}
+		}
+	}
+	return geoip.LookupServerHost(ctx, server, timeout)
+}
+
 type Monitor struct {
 	mu           sync.RWMutex
 	cfg          config.Config
@@ -366,18 +408,149 @@ type Monitor struct {
 	batchMu     sync.Mutex
 	batchSeq    uint64
 	batchCancel context.CancelFunc
+
+	geoMu       sync.Mutex
+	geoCache    *geoip.Cache
+	geoSem      chan struct{}
+	geoInFlight map[string]bool
+	geoCtx      context.Context
+	geoCancel   context.CancelFunc
 }
 
 func NewMonitor(cfg config.Config, prober Prober, switcher Switcher, notifier *notify.Dispatcher) *Monitor {
 	m := &Monitor{
-		prober:    prober,
-		switcher:  switcher,
-		notifier:  notifier,
-		nodes:     map[string]*NodeStatus{},
-		endpoints: map[string]*EndpointStatus{},
+		prober:      prober,
+		switcher:    switcher,
+		notifier:    notifier,
+		nodes:       map[string]*NodeStatus{},
+		endpoints:   map[string]*EndpointStatus{},
+		geoSem:      make(chan struct{}, 4),
+		geoInFlight: map[string]bool{},
 	}
 	m.UpdateConfig(cfg)
 	return m
+}
+
+// SetGeoCache attaches a persistent GeoIP cache and pre-populates known node country flags immediately.
+func (m *Monitor) SetGeoCache(cache *geoip.Cache) {
+	m.geoMu.Lock()
+	m.geoCache = cache
+	m.geoMu.Unlock()
+
+	if cache == nil {
+		return
+	}
+	m.mu.Lock()
+	for _, n := range m.cfg.Nodes {
+		st, ok := m.nodes[n.ID]
+		if !ok || st == nil {
+			continue
+		}
+		if info, hit := cache.Get(n.ID, nodeServerKey(n)); hit {
+			applyGeoToStatus(st, info)
+		}
+	}
+	m.mu.Unlock()
+}
+
+func nodeServerKey(n config.Node) string {
+	return fmt.Sprintf("%s:%d", strings.TrimSpace(n.Server), n.Port)
+}
+
+func applyGeoToStatus(st *NodeStatus, info geoip.Info) {
+	if st == nil || info.CountryCode == "" {
+		return
+	}
+	st.CountryCode = info.CountryCode
+	st.CountryName = info.CountryName
+	st.CountryFlag = info.Flag
+	st.ExitIP = info.IP
+	st.GeoSource = info.Source
+}
+
+func (m *Monitor) scheduleGeoLookup(n config.Node, proxyHealthy bool) {
+	locator, ok := m.prober.(GeoLocator)
+	if !ok || strings.TrimSpace(n.Server) == "" {
+		return
+	}
+	sKey := nodeServerKey(n)
+
+	m.geoMu.Lock()
+	cache := m.geoCache
+	if cache != nil {
+		if info, hit := cache.Get(n.ID, sKey); hit && geoip.IsFresh(info, proxyHealthy) {
+			m.geoMu.Unlock()
+			return
+		}
+	}
+	if m.geoInFlight[n.ID] {
+		m.geoMu.Unlock()
+		return
+	}
+	runCtx := m.geoCtx
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	if runCtx.Err() != nil {
+		m.geoMu.Unlock()
+		return
+	}
+	m.geoInFlight[n.ID] = true
+	m.geoMu.Unlock()
+
+	go func() {
+		defer func() {
+			m.geoMu.Lock()
+			delete(m.geoInFlight, n.ID)
+			m.geoMu.Unlock()
+		}()
+		select {
+		case m.geoSem <- struct{}{}:
+			defer func() { <-m.geoSem }()
+		case <-runCtx.Done():
+			return
+		}
+
+		reqCtx, cancel := context.WithTimeout(runCtx, 8*time.Second)
+		info, err := locator.LookupNodeGeo(reqCtx, n.ID, n.Server, proxyHealthy, 6*time.Second)
+		cancel()
+		if err != nil || info.CountryCode == "" || runCtx.Err() != nil {
+			return
+		}
+		info.ServerKey = sKey
+		if cache != nil {
+			cache.Put(n.ID, info)
+		}
+
+		changed := false
+		m.mu.Lock()
+		if st, exists := m.nodes[n.ID]; exists && st != nil {
+			if st.CountryCode != info.CountryCode || st.ExitIP != info.IP || st.GeoSource != info.Source {
+				applyGeoToStatus(st, info)
+				changed = true
+			}
+		}
+		m.mu.Unlock()
+		if changed {
+			m.fireDelta()
+		}
+	}()
+}
+
+// RefreshGeoForAll asynchronously resolves country flags for nodes missing fresh GeoIP records.
+func (m *Monitor) RefreshGeoForAll() {
+	m.mu.RLock()
+	nodes := append([]config.Node(nil), m.cfg.Nodes...)
+	healthyMap := make(map[string]bool, len(m.nodes))
+	for id, st := range m.nodes {
+		if st != nil && st.Status == StatusHealthy {
+			healthyMap[id] = true
+		}
+	}
+	m.mu.RUnlock()
+	for _, n := range nodes {
+		m.scheduleGeoLookup(n, healthyMap[n.ID])
+	}
 }
 
 func (m *Monitor) SetOnStateChange(fn func()) {
@@ -397,18 +570,37 @@ func (m *Monitor) SetPaused(p bool) {
 }
 
 func (m *Monitor) UpdateConfig(cfg config.Config) {
+	m.geoMu.Lock()
+	cache := m.geoCache
+	m.geoMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.cfg = cfg.Clone()
 	m.cfgGen++
 
 	validNodes := make(map[string]config.Node, len(cfg.Nodes))
+	validNodeIDs := make(map[string]struct{}, len(cfg.Nodes))
 	for _, n := range cfg.Nodes {
 		validNodes[n.ID] = n
-		if _, exists := m.nodes[n.ID]; !exists {
-			m.nodes[n.ID] = &NodeStatus{
+		validNodeIDs[n.ID] = struct{}{}
+		st, exists := m.nodes[n.ID]
+		if !exists {
+			st = &NodeStatus{
 				NodeID: n.ID,
 				Status: StatusUnknown,
+			}
+			m.nodes[n.ID] = st
+		}
+		if cache != nil {
+			if info, hit := cache.Get(n.ID, nodeServerKey(n)); hit {
+				applyGeoToStatus(st, info)
+			} else if st.CountryCode != "" {
+				// Server changed -> clear stale flag until re-resolved.
+				st.CountryCode = ""
+				st.CountryName = ""
+				st.CountryFlag = ""
+				st.ExitIP = ""
+				st.GeoSource = ""
 			}
 		}
 	}
@@ -449,6 +641,11 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 		if _, ok := validEps[id]; !ok {
 			delete(m.endpoints, id)
 		}
+	}
+	m.mu.Unlock()
+
+	if cache != nil {
+		cache.Prune(validNodeIDs)
 	}
 }
 
@@ -552,6 +749,13 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.loopCancel = cancel
 	m.loopMu.Unlock()
 
+	m.geoMu.Lock()
+	if m.geoCancel != nil {
+		m.geoCancel()
+	}
+	m.geoCtx, m.geoCancel = context.WithCancel(runCtx)
+	m.geoMu.Unlock()
+
 	go func() {
 		select {
 		case <-runCtx.Done():
@@ -559,6 +763,7 @@ func (m *Monitor) Start(ctx context.Context) {
 		case <-time.After(400 * time.Millisecond):
 		}
 		m.ProbeAll(runCtx)
+		m.RefreshGeoForAll()
 
 		lastTick := time.Now()
 		for {
@@ -591,6 +796,12 @@ func (m *Monitor) Start(ctx context.Context) {
 
 func (m *Monitor) Stop() {
 	m.CancelActiveProbe()
+	m.geoMu.Lock()
+	if m.geoCancel != nil {
+		m.geoCancel()
+		m.geoCancel = nil
+	}
+	m.geoMu.Unlock()
 	m.loopMu.Lock()
 	defer m.loopMu.Unlock()
 	if m.loopCancel != nil {
@@ -1295,6 +1506,9 @@ func (m *Monitor) recordProbeResult(sample probeSample, hcfg config.HealthConfig
 		if st.Status == StatusUnknown || st.Status == StatusDegraded || st.ConsecutiveOK >= hcfg.RecoverThreshold {
 			st.Status = StatusHealthy
 		}
+		if nodeCfg, found := m.cfg.FindNode(sample.nodeID); found {
+			go m.scheduleGeoLookup(nodeCfg, st.Status == StatusHealthy)
+		}
 		return
 	}
 
@@ -1308,6 +1522,11 @@ func (m *Monitor) recordProbeResult(sample probeSample, hcfg config.HealthConfig
 		st.Status = StatusDown
 	} else {
 		st.Status = StatusDegraded
+	}
+	if st.CountryCode == "" {
+		if nodeCfg, found := m.cfg.FindNode(sample.nodeID); found {
+			go m.scheduleGeoLookup(nodeCfg, false)
+		}
 	}
 }
 

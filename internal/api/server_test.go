@@ -406,3 +406,181 @@ func TestEndpointReorderAndHeadlessRemoteWebAccess(t *testing.T) {
 		t.Fatalf("expected api-listen.json to be removed on shutdown")
 	}
 }
+
+func TestWebPasswordLoginChangeLogoutAndOptionalUI(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+		LogFile:    filepath.Join(dir, "hs-prx.log"),
+		StateFile:  filepath.Join(dir, "updater-state.json"),
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.API.Listen = "0.0.0.0:0"
+	cfg.API.WebUsername = "admin"
+	cfg.API.WebPassword = "InitialPass#1"
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	_, port, _ := net.SplitHostPort(addr)
+	base := "http://127.0.0.1:" + port
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. /api/auth/info is public and reports password auth required.
+	infoResp, err := client.Get(base + "/api/auth/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info map[string]any
+	_ = json.NewDecoder(infoResp.Body).Decode(&info)
+	infoResp.Body.Close()
+	if infoResp.StatusCode != http.StatusOK || info["web_auth_enabled"] != true || info["authenticated"] != false {
+		t.Fatalf("unexpected auth info: %d %+v", infoResp.StatusCode, info)
+	}
+
+	// 2. Wrong password returns 401.
+	badLogin, err := client.Post(base+"/api/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"wrong"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badLogin.Body.Close()
+	if badLogin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong password, got %d", badLogin.StatusCode)
+	}
+
+	// 3. Valid login sets HttpOnly session cookie.
+	okLogin, err := client.Post(base+"/api/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"InitialPass#1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	okLogin.Body.Close()
+	if okLogin.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for valid login, got %d", okLogin.StatusCode)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range okLogin.Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly || sessCookie.Value == "" {
+		t.Fatalf("expected HttpOnly session cookie, got %+v", sessCookie)
+	}
+
+	// 4. Authenticated GET /api/status succeeds and never leaks WebPassword.
+	stReq, _ := http.NewRequest(http.MethodGet, base+"/api/status", nil)
+	stReq.AddCookie(sessCookie)
+	stResp, err := client.Do(stReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stRaw, _ := io.ReadAll(stResp.Body)
+	stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with session cookie, got %d", stResp.StatusCode)
+	}
+	if strings.Contains(string(stRaw), "InitialPass#1") {
+		t.Fatalf("status response leaked raw web password!")
+	}
+
+	// 5. Update username & password via PUT /api/auth/credentials (revokes old cookie, issues fresh cookie).
+	updReq, _ := http.NewRequest(http.MethodPut, base+"/api/auth/credentials", strings.NewReader(`{"username":"ops","current_password":"InitialPass#1","new_password":"NewSecurePass#2"}`))
+	updReq.Header.Set("Content-Type", "application/json")
+	updReq.AddCookie(sessCookie)
+	updResp, err := client.Do(updReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updResp.Body.Close()
+	if updResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 updating credentials, got %d", updResp.StatusCode)
+	}
+	var newCookie *http.Cookie
+	for _, c := range updResp.Cookies() {
+		if c.Name == sessionCookieName {
+			newCookie = c
+		}
+	}
+	if newCookie == nil || newCookie.Value == sessCookie.Value {
+		t.Fatalf("expected rotated session cookie after credential update")
+	}
+
+	// Old cookie must be rejected immediately.
+	oldReq, _ := http.NewRequest(http.MethodGet, base+"/api/status", nil)
+	oldReq.AddCookie(sessCookie)
+	oldResp, err := client.Do(oldReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldResp.Body.Close()
+	if oldResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected old cookie to be revoked (401), got %d", oldResp.StatusCode)
+	}
+
+	// New cookie works cleanly.
+	newReq, _ := http.NewRequest(http.MethodGet, base+"/api/status", nil)
+	newReq.AddCookie(newCookie)
+	newResp, err := client.Do(newReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newResp.Body.Close()
+	if newResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected new cookie to succeed (200), got %d", newResp.StatusCode)
+	}
+
+	// 6. Logout revokes new cookie.
+	outReq, _ := http.NewRequest(http.MethodPost, base+"/api/auth/logout", nil)
+	outReq.AddCookie(newCookie)
+	outResp, err := client.Do(outReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outResp.Body.Close()
+	afterOutReq, _ := http.NewRequest(http.MethodGet, base+"/api/status", nil)
+	afterOutReq.AddCookie(newCookie)
+	afterOutResp, err := client.Do(afterOutReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterOutResp.Body.Close()
+	if afterOutResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", afterOutResp.StatusCode)
+	}
+
+	// 7. Optional Web UI disabled returns 404 for static index.
+	if _, err := eng.UpdateConfig(context.Background(), func(c *config.Config) error {
+		c.API.WebUIDisabled = true
+		return nil
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	uiResp, err := client.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when WebUIDisabled=true, got %d", uiResp.StatusCode)
+	}
+}

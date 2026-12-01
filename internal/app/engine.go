@@ -22,7 +22,7 @@ import (
 )
 
 var (
-	Version   = "1.7.0"
+	Version   = "1.7.1"
 	BuildMode = "cli"
 )
 
@@ -40,6 +40,9 @@ type StatusSnapshot struct {
 	Language               string                `json:"language"`
 	APIListen              string                `json:"api_listen,omitempty"`
 	TokenProtected         bool                  `json:"token_protected,omitempty"`
+	WebAuthEnabled         bool                  `json:"web_auth_enabled,omitempty"`
+	WebUsername            string                `json:"web_username,omitempty"`
+	WebUIDisabled          bool                  `json:"web_ui_disabled,omitempty"`
 	Desktop                config.DesktopConfig  `json:"desktop"`
 	Core                   singbox.Status        `json:"core"`
 	Routing                config.RoutingConfig  `json:"routing"`
@@ -826,6 +829,9 @@ func (e *Engine) Status() StatusSnapshot {
 		Language:               cfg.Language,
 		APIListen:              cfg.API.Listen,
 		TokenProtected:         strings.TrimSpace(cfg.API.Token) != "",
+		WebAuthEnabled:         cfg.API.HasWebCredentials(),
+		WebUsername:            cfg.API.WebUsername,
+		WebUIDisabled:          cfg.API.WebUIDisabled,
 		Desktop:                cfg.Desktop,
 		Core:         e.core.Status(),
 		Routing:      cfg.Routing,

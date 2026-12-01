@@ -68,8 +68,19 @@ type DesktopConfig struct {
 }
 
 type APIConfig struct {
-	Listen string `json:"listen"`
-	Token  string `json:"token,omitempty"`
+	Listen        string `json:"listen"`
+	Token         string `json:"token,omitempty"`
+	WebUIDisabled bool   `json:"web_ui_disabled,omitempty"`
+	WebUsername   string `json:"web_username,omitempty"`
+	WebPassword   string `json:"web_password,omitempty"`
+}
+
+func (a APIConfig) HasWebCredentials() bool {
+	return strings.TrimSpace(a.WebUsername) != "" && a.WebPassword != ""
+}
+
+func (a APIConfig) HasAuth() bool {
+	return strings.TrimSpace(a.Token) != "" || a.HasWebCredentials()
 }
 
 type Node struct {
@@ -289,6 +300,24 @@ func RandomSecret(bytesLen int) string {
 	return hex.EncodeToString(b)
 }
 
+// RandomPassword generates a cryptographically random, visually unambiguous password
+// (excluding 0/O/1/l/I) suitable for terminal display and manual browser login.
+func RandomPassword(length int) string {
+	if length <= 0 {
+		length = 16
+	}
+	const alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	out := make([]byte, length)
+	buf := make([]byte, length)
+	if _, err := rand.Read(buf); err != nil {
+		return RandomSecret(length / 2)
+	}
+	for i := 0; i < length; i++ {
+		out[i] = alphabet[int(buf[i])%len(alphabet)]
+	}
+	return string(out)
+}
+
 func (c *Config) Normalize() {
 	if c.Version <= 0 {
 		c.Version = CurrentVersion
@@ -298,6 +327,10 @@ func (c *Config) Normalize() {
 	}
 	if strings.TrimSpace(c.API.Listen) == "" {
 		c.API.Listen = "127.0.0.1:23330"
+	}
+	c.API.WebUsername = strings.TrimSpace(c.API.WebUsername)
+	if c.API.WebPassword != "" && c.API.WebUsername == "" {
+		c.API.WebUsername = "admin"
 	}
 	// Safety invariant: never hide both the top menu bar icon and Dock icon simultaneously.
 	if c.Desktop.HideMenuBarIcon {
@@ -415,16 +448,19 @@ func (c Config) Validate() error {
 	if err != nil || apiPort < 0 || apiPort > 65535 {
 		return fmt.Errorf("无效的管理 API 端口 %q", apiPortStr)
 	}
+	if c.API.WebUsername != "" && c.API.WebPassword == "" {
+		return errors.New("开启 Web 账号密码认证时必须设置密码")
+	}
 	if apiHost != "" && apiHost != "localhost" {
 		addr, err := netip.ParseAddr(apiHost)
 		if err != nil {
 			return fmt.Errorf("无效的管理 API 监听主机 %q", apiHost)
 		}
-		if !addr.Unmap().IsLoopback() && strings.TrimSpace(c.API.Token) == "" {
-			return fmt.Errorf("管理 API 监听非本机地址（%s）时必须配置 api.token", c.API.Listen)
+		if !addr.Unmap().IsLoopback() && !c.API.HasAuth() {
+			return fmt.Errorf("管理 API 监听非本机地址（%s）时必须配置 Web 账号密码或 api.token", c.API.Listen)
 		}
-	} else if apiHost == "" && strings.TrimSpace(c.API.Token) == "" {
-		return fmt.Errorf("管理 API 监听全部网卡（%s）时必须配置 api.token", c.API.Listen)
+	} else if apiHost == "" && !c.API.HasAuth() {
+		return fmt.Errorf("管理 API 监听全部网卡（%s）时必须配置 Web 账号密码或 api.token", c.API.Listen)
 	}
 
 	nodeSet := make(map[string]struct{}, len(c.Nodes))
@@ -660,6 +696,7 @@ func (c Config) Clone() Config {
 func (c Config) Redacted() Config {
 	cp := c.Clone()
 	cp.API.Token = ""
+	cp.API.WebPassword = ""
 	for i := range cp.Nodes {
 		cp.Nodes[i].Password = ""
 	}

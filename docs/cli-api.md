@@ -11,8 +11,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | 命令 | 说明 |
 |---|---|
 | `hs-prx` / `hs-prx app [--minimized]` | 启动原生桌面菜单栏应用（若后台守护服务已在运行则自动附着；无图形环境自动降级为 `serve`） |
-| `hs-prx serve [--listen 127.0.0.1:23330] [--web-random] [--daemon]` | 运行代理核心、本地/远程 Web 管理界面与 API（`--web-random` 为无头环境自动分配随机端口与访问令牌） |
-| `hs-prx web <info\|enable\|disable\|rotate-token> [--listen 0.0.0.0] [--port 0]` | 管理无头 Linux 远程 Web 界面（`--port 0` 自动随机端口并生成访问令牌保护，`info` 查看所有可访问 URL 与令牌） |
+| `hs-prx serve [--listen 127.0.0.1:23330] [--web-random] [--no-web] [--daemon]` | 运行代理核心、本地/远程 Web 管理界面与 API（`--web-random` 启用随机端口与登录认证，`--no-web` 仅运行纯 API/CLI 控制面并禁用静态 Web UI） |
+| `hs-prx web <info\|enable\|passwd\|disable\|rotate-token> [--listen 0.0.0.0] [--port 0] [--user admin] [--pass <密码>] [--disable-ui]` | 管理可选的远程 Web 界面与账号密码认证：`enable` 开启随机端口并创建账号密码（留空自动生成），`passwd` 在线/离线修改管理账号或密码，`disable --disable-ui` 关闭远程并停用 Web 界面，`info` 查看地址与凭据 |
 | `hs-prx status [--json]` | 查看内核状态、端口激活节点、国旗与真实延迟、今日流量汇总、分流模式、窗口配置与更新状态 |
 | `hs-prx stats [reset] [--json]` | 查看流量统计、实时速率、近一年 52 周用量热力图与节点/端口排行（`reset` 清空统计） |
 | `hs-prx node ls [--json]` | 列出所有 AnyTLS 节点、健康状态、真实延迟、TCP Ping 与真实下载速度 |
@@ -46,10 +46,13 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 
 ## 二、本地 REST 与 SSE 接口
 
-默认监听 `http://127.0.0.1:23330`。如配置了 `api.token`，请求头需携带 `Authorization: Bearer <令牌>`。所有写接口均强制校验 Host、同源策略及 `Content-Type: application/json`。
+默认监听 `http://127.0.0.1:23330`。支持 **账号密码登录会话 Cookie（`hs_prx_session`，`HttpOnly; SameSite=Strict`）** 与 **Bearer 令牌（`Authorization: Bearer <令牌>`）** 两种身份验证方式；若配置中启用了 `api.web_ui_disabled`，所有静态 Web 页面返回 `404` 仅保留 API。所有写接口均强制校验 Host、同源策略及 `Content-Type: application/json`。
 
 | 方法与路径 | 说明 |
 |---|---|
+| `GET /api/auth/info` | 查询当前登录验证模式（是否需登录、是否启用账号密码/令牌验证、当前会话是否已通过认证及用户名） |
+| `POST /api/auth/login` / `POST /api/auth/logout` | 使用账号密码（或令牌）登录签发 `HttpOnly` 会话 Cookie（含单 IP 防暴力破解限流），或退出并吊销当前会话 |
+| `PUT /api/auth/credentials` | 校验当前密码（或 CLI 令牌）后在线修改 Web 管理账号与密码，并自动使其他浏览器旧会话失效 |
 | `GET /api/status` | 聚合运行快照（内核、端口、节点真实延迟与 TCP Ping、分流、窗口配置、更新状态与告警事件） |
 | `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效） |
 | `GET /api/desktop` / `PUT /api/desktop` | 读写窗口与状态栏设置（`popover_mode`、`hide_dock_icon`、`hide_menu_bar_icon`、`hide_status_bar`） |

@@ -6,8 +6,10 @@ OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
 
 FORCE_HEADLESS=0
-ENABLE_WEB=1
+WEB_CHOICE="auto"   # auto | yes | no
 WEB_PORT="0"
+WEB_USER=""
+WEB_PASS=""
 AUTO_FIREWALL=1
 AUTO_SERVICE=1
 GITHUB_MIRROR="${HS_PRX_GITHUB_MIRROR:-}"
@@ -18,20 +20,54 @@ while [ "$#" -gt 0 ]; do
       FORCE_HEADLESS=1
       shift
       ;;
+    --with-web|--web)
+      WEB_CHOICE="yes"
+      shift
+      ;;
+    --no-web)
+      WEB_CHOICE="no"
+      shift
+      ;;
     --web-port)
       if [ "$#" -lt 2 ]; then
         echo "错误：--web-port 需要指定端口号（0 表示随机）" >&2
         exit 2
       fi
       WEB_PORT="$2"
+      WEB_CHOICE="yes"
       shift 2
       ;;
     --web-port=*)
       WEB_PORT="${1#*=}"
+      WEB_CHOICE="yes"
       shift
       ;;
-    --no-web)
-      ENABLE_WEB=0
+    --web-user)
+      if [ "$#" -lt 2 ]; then
+        echo "错误：--web-user 需要提供登录用户名" >&2
+        exit 2
+      fi
+      WEB_USER="$2"
+      WEB_CHOICE="yes"
+      shift 2
+      ;;
+    --web-user=*)
+      WEB_USER="${1#*=}"
+      WEB_CHOICE="yes"
+      shift
+      ;;
+    --web-pass)
+      if [ "$#" -lt 2 ]; then
+        echo "错误：--web-pass 需要提供登录密码（至少 4 位）" >&2
+        exit 2
+      fi
+      WEB_PASS="$2"
+      WEB_CHOICE="yes"
+      shift 2
+      ;;
+    --web-pass=*)
+      WEB_PASS="${1#*=}"
+      WEB_CHOICE="yes"
       shift
       ;;
     --no-firewall)
@@ -63,9 +99,12 @@ HS-PRX 一键安装与升级脚本（支持 macOS 与 Linux 桌面/纯终端无�
   curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.sh | sh -s -- [选项]
 
 选项（Linux 专项支持）：
-  --headless          强制按纯终端无头服务模式安装并开启远程 Web 管理界面
-  --web-port <PORT>   指定 Web 管理端口（默认 0，表示自动分配 20000-59999 随机空闲端口）
-  --no-web            无头模式下不开启远程 Web 管理（保持仅 127.0.0.1:23330 本机访问）
+  --headless          强制按纯终端无头服务模式安装
+  --with-web / --web  开启可选的远程 Web 管理界面（默认随机端口 + 账号密码身份验证）
+  --no-web            不开启 Web 管理界面（仅纯命令行 / 本机 API 模式）
+  --web-port <PORT>   指定 Web 管理端口（默认 0，自动分配 20000-59999 随机空闲端口）
+  --web-user <USER>   指定 Web 管理登录账号（默认 admin，可随时修改）
+  --web-pass <PASS>   指定 Web 管理登录密码（留空则自动生成高强度随机密码，可随时修改）
   --no-firewall       跳过自动放行系统防火墙端口，仅输出手动放行命令提示
   --no-service        仅安装程序文件，不自动安装或启动 systemd 后台服务
   --mirror <URL>      指定 GitHub 下载镜像前缀（如 https://gh-proxy.com/）
@@ -493,20 +532,60 @@ if [ "$WANT_DESKTOP" -eq 1 ]; then
 fi
 
 # ============================================================
-# Headless Linux: Random Web UI Port + Firewall + Systemd
+# Headless Linux: Optional Web UI (Random Port + User/Pass Auth) + Firewall + Systemd
 # ============================================================
+ENABLE_WEB=1
+if [ "$WEB_CHOICE" = "no" ]; then
+  ENABLE_WEB=0
+elif [ "$WEB_CHOICE" = "auto" ]; then
+  if [ -t 0 ] && [ -r /dev/tty ]; then
+    printf "是否开启可选的远程 Web 管理界面？（默认随机端口 + 账号密码身份验证）[Y/n]: " > /dev/tty
+    IFS= read -r ans < /dev/tty || ans=""
+    case "$ans" in
+      n|N|no|NO)
+        ENABLE_WEB=0
+        ;;
+      *)
+        ENABLE_WEB=1
+        if [ -z "$WEB_USER" ]; then
+          printf "请设置 Web 管理登录账号（直接回车使用默认 admin）: " > /dev/tty
+          IFS= read -r in_user < /dev/tty || in_user=""
+          [ -n "$in_user" ] && WEB_USER="$in_user"
+        fi
+        if [ -z "$WEB_PASS" ]; then
+          printf "请设置 Web 管理登录密码（至少 4 位，直接回车自动生成高强度随机密码）: " > /dev/tty
+          IFS= read -r in_pass < /dev/tty || in_pass=""
+          [ -n "$in_pass" ] && WEB_PASS="$in_pass"
+        fi
+        ;;
+    esac
+  fi
+fi
+
 WEB_PORT_ACTUAL=""
-WEB_TOKEN=""
+WEB_USER_ACTUAL=""
+WEB_PASS_ACTUAL=""
 WEB_URLS=""
 if [ "$ENABLE_WEB" -eq 1 ]; then
-  echo "正在为纯终端无头模式配置 Web 管理界面（随机端口 + 访问令牌保护）..."
-  WEB_JSON="$("$BIN_DIR/hs-prx" web enable --listen 0.0.0.0 --port "$WEB_PORT" --json)"
+  echo "正在为纯终端无头模式配置 Web 管理界面（随机端口 + 账号密码认证）..."
+  set -- web enable --listen 0.0.0.0 --port "$WEB_PORT" --json
+  if [ -n "$WEB_USER" ]; then
+    set -- "$@" --user "$WEB_USER"
+  fi
+  if [ -n "$WEB_PASS" ]; then
+    set -- "$@" --pass "$WEB_PASS"
+  fi
+  WEB_JSON="$("$BIN_DIR/hs-prx" "$@")"
   WEB_PORT_ACTUAL="$(printf '%s\n' "$WEB_JSON" | sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)"
-  WEB_TOKEN="$(printf '%s\n' "$WEB_JSON" | sed -n 's/.*"token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  WEB_USER_ACTUAL="$(printf '%s\n' "$WEB_JSON" | sed -n 's/.*"username"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  WEB_PASS_ACTUAL="$(printf '%s\n' "$WEB_JSON" | sed -n 's/.*"password"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   WEB_URLS="$(printf '%s\n' "$WEB_JSON" | sed -n 's/^[[:space:]]*"\(http:\/\/[^"]*\)".*/\1/p')"
   if [ -n "$WEB_PORT_ACTUAL" ]; then
     configure_linux_firewall "$WEB_PORT_ACTUAL"
   fi
+else
+  echo "已按您的选择关闭 Web 管理界面（仅启用命令行与本机回环控制面）。"
+  "$BIN_DIR/hs-prx" web disable --disable-ui >/dev/null 2>&1 || true
 fi
 
 SERVICE_NOTE="未自动安装后台服务（使用 --no-service 跳过）"
@@ -556,16 +635,22 @@ if [ "$ENABLE_WEB" -eq 1 ] && [ -n "$WEB_PORT_ACTUAL" ]; then
   else
     echo "  Web 地址  ：http://<服务器IP>:${WEB_PORT_ACTUAL}"
   fi
-  if [ -n "$WEB_TOKEN" ]; then
-    echo "  访问令牌  ：${WEB_TOKEN}"
+  if [ -n "$WEB_USER_ACTUAL" ]; then
+    echo "  登录账号  ：${WEB_USER_ACTUAL}"
+  fi
+  if [ -n "$WEB_PASS_ACTUAL" ]; then
+    echo "  登录密码  ：${WEB_PASS_ACTUAL}"
   fi
   echo "  防火墙    ：${FW_SUMMARY}"
   echo "  云安全组  ：若部署在云服务器（阿里云/腾讯云/AWS/GCP/甲骨文等），"
   echo "              请务必在云控制台安全组中放行 TCP 端口 ${WEB_PORT_ACTUAL}！"
+else
+  echo "  Web 界面  ：未启用（纯终端模式；后续如需开启可执行：hs-prx web enable）"
 fi
 echo "------------------------------------------------------------"
 echo "  常用终端命令："
-echo "    hs-prx web info                                 # 随时查看 Web 地址与访问令牌"
+echo "    hs-prx web info                                 # 随时查看 Web 地址与登录账号密码"
+echo "    hs-prx web passwd --user 新账号 --pass 新密码   # 随时修改 Web 登录账号与密码"
 echo "    hs-prx status                                   # 查看内核与端口状态"
 echo "    hs-prx node import \"anytls://...\" --bind ep-default  # 导入节点"
 echo "    hs-prx daemon logs                              # 查看运行日志"

@@ -280,13 +280,19 @@ func cmdApp(ctx *cliContext, args []string) int {
 func cmdServe(ctx *cliContext, args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := fs.String("listen", "", "覆盖管理 API 与界面监听地址")
-	webRandom := fs.Bool("web-random", false, "无头模式：若尚未开启远程 Web 管理，则自动分配随机端口（0.0.0.0:<随机端口>）并生成访问令牌")
+	webRandom := fs.Bool("web-random", false, "无头模式：若尚未开启远程 Web 管理，则自动分配随机端口（0.0.0.0:<随机端口>）并生成账号密码")
+	noWeb := fs.Bool("no-web", false, "仅运行代理与本地 CLI API，禁用静态 Web 管理页面")
 	daemonMode := fs.Bool("daemon", false, "以守护服务模式运行（若桌面端正在运行则静默待机接管）")
-	if err := parseFlagsFlexible(fs, args, map[string]bool{"daemon": true, "web-random": true}); err != nil {
+	if err := parseFlagsFlexible(fs, args, map[string]bool{"daemon": true, "web-random": true, "no-web": true}); err != nil {
 		return 2
 	}
 
-	if *webRandom && strings.TrimSpace(*listen) == "" {
+	if *noWeb {
+		_ = ctx.mutateOffline(func(c *config.Config) error {
+			c.API.WebUIDisabled = true
+			return nil
+		})
+	} else if *webRandom && strings.TrimSpace(*listen) == "" {
 		if err := ensureRandomWebConfig(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "初始化无头 Web 管理配置失败：%v\n", err)
 			return 1
@@ -331,15 +337,20 @@ func cmdServe(ctx *cliContext, args []string) int {
 		}
 	})
 
-	// Never log API tokens to stdout/stderr or launchd/systemd logs.
+	// Never log passwords or API tokens to stdout/stderr or launchd/systemd logs.
 	fmt.Printf("HS-PRX v%s 已启动，管理界面与 API 地址：%s\n", app.Version, srv.URL())
-	if urls := buildAccessibleWebURLs(srv.Addr()); len(urls) > 0 {
-		for _, u := range urls {
-			fmt.Printf("  Web 管理入口：%s\n", u)
+	liveCfg := eng.Config()
+	if !liveCfg.API.WebUIDisabled {
+		if urls := buildAccessibleWebURLs(srv.Addr()); len(urls) > 0 {
+			for _, u := range urls {
+				fmt.Printf("  Web 管理入口：%s\n", u)
+			}
+			if liveCfg.API.HasAuth() {
+				fmt.Println("  已启用身份验证保护，查看账号密码请运行：hs-prx web info")
+			}
 		}
-		if strings.TrimSpace(eng.Config().API.Token) != "" {
-			fmt.Println("  已启用访问令牌保护，查看令牌请运行：hs-prx web info")
-		}
+	} else {
+		fmt.Println("  Web 管理界面已关闭（仅本地 API / CLI 模式；如需开启请执行：hs-prx web enable）")
 	}
 
 	select {
@@ -2019,7 +2030,7 @@ func ensureRandomWebConfig(ctx *cliContext) error {
 		return err
 	}
 	host, portStr, splitErr := net.SplitHostPort(strings.TrimSpace(cfg.API.Listen))
-	if splitErr == nil && host != "127.0.0.1" && host != "localhost" && host != "::1" && portStr != "0" && strings.TrimSpace(cfg.API.Token) != "" {
+	if splitErr == nil && host != "127.0.0.1" && host != "localhost" && host != "::1" && portStr != "0" && cfg.API.HasWebCredentials() && !cfg.API.WebUIDisabled {
 		return nil
 	}
 	used := map[int]bool{}
@@ -2031,6 +2042,13 @@ func ensureRandomWebConfig(ctx *cliContext) error {
 		return err
 	}
 	cfg.API.Listen = net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
+	cfg.API.WebUIDisabled = false
+	if strings.TrimSpace(cfg.API.WebUsername) == "" {
+		cfg.API.WebUsername = "admin"
+	}
+	if cfg.API.WebPassword == "" {
+		cfg.API.WebPassword = config.RandomPassword(14)
+	}
 	if strings.TrimSpace(cfg.API.Token) == "" {
 		cfg.API.Token = config.RandomSecret(16)
 	}
@@ -2118,22 +2136,37 @@ func cmdWeb(ctx *cliContext, args []string) int {
 			}
 		}
 		info := map[string]any{
-			"listen":          listen,
-			"port":            portNum,
-			"remote_enabled":  remoteEnabled,
-			"token_protected": tok != "",
-			"token":           tok,
-			"urls":            urls,
+			"web_ui_enabled":   !cfg.API.WebUIDisabled,
+			"listen":           listen,
+			"port":             portNum,
+			"remote_enabled":   remoteEnabled,
+			"web_auth_enabled": cfg.API.HasWebCredentials(),
+			"username":         cfg.API.WebUsername,
+			"password":         cfg.API.WebPassword,
+			"token_protected":  tok != "",
+			"token":            tok,
+			"urls":             urls,
 		}
 		if ctx.jsonOut {
 			return printJSON(info)
 		}
-		fmt.Printf("Web 管理监听：%s（远程访问：%v · 令牌保护：%v）\n", listen, remoteEnabled, tok != "")
-		for _, u := range urls {
-			fmt.Printf("  访问地址：%s\n", u)
+		uiState := "已开启"
+		if cfg.API.WebUIDisabled {
+			uiState = "已关闭"
+		}
+		fmt.Printf("Web 管理界面：%s · 监听：%s（远程访问：%v · 账号密码认证：%v）\n",
+			uiState, listen, remoteEnabled, cfg.API.HasWebCredentials())
+		if !cfg.API.WebUIDisabled {
+			for _, u := range urls {
+				fmt.Printf("  访问地址：%s\n", u)
+			}
+		}
+		if cfg.API.HasWebCredentials() {
+			fmt.Printf("  登录账号：%s\n", cfg.API.WebUsername)
+			fmt.Printf("  登录密码：%s\n", cfg.API.WebPassword)
 		}
 		if tok != "" {
-			fmt.Printf("  访问令牌：%s\n", tok)
+			fmt.Printf("  CLI 令牌：%s\n", tok)
 		}
 		return 0
 
@@ -2141,7 +2174,9 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		fs := flag.NewFlagSet("web enable", flag.ContinueOnError)
 		listenHost := fs.String("listen", "0.0.0.0", "绑定地址（默认 0.0.0.0 支持远程浏览器访问）")
 		port := fs.Int("port", 0, "监听端口（0 表示自动分配 20000-59999 随机空闲端口）")
-		rotateToken := fs.Bool("rotate-token", false, "强制重新生成随机访问令牌")
+		userFlag := fs.String("user", "", "Web 管理登录用户名（默认 admin）")
+		passFlag := fs.String("pass", "", "Web 管理登录密码（留空则自动生成高强度随机密码）")
+		rotateToken := fs.Bool("rotate-token", false, "强制重新生成 API 访问令牌")
 		if err := parseFlagsFlexible(fs, rest, map[string]bool{"rotate-token": true}); err != nil {
 			return 2
 		}
@@ -2173,6 +2208,21 @@ func cmdWeb(ctx *cliContext, args []string) int {
 			return fail(fmt.Errorf("无效端口号：%d", chosenPort))
 		}
 		cfg.API.Listen = net.JoinHostPort(*listenHost, strconv.Itoa(chosenPort))
+		cfg.API.WebUIDisabled = false
+
+		if strings.TrimSpace(*userFlag) != "" {
+			cfg.API.WebUsername = strings.TrimSpace(*userFlag)
+		} else if strings.TrimSpace(cfg.API.WebUsername) == "" {
+			cfg.API.WebUsername = "admin"
+		}
+		if *passFlag != "" {
+			if len(*passFlag) < 4 {
+				return fail(errors.New("登录密码长度至少为 4 位"))
+			}
+			cfg.API.WebPassword = *passFlag
+		} else if cfg.API.WebPassword == "" {
+			cfg.API.WebPassword = config.RandomPassword(14)
+		}
 		if strings.TrimSpace(cfg.API.Token) == "" || *rotateToken {
 			cfg.API.Token = config.RandomSecret(16)
 		}
@@ -2181,12 +2231,16 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		}
 		urls := buildAccessibleWebURLs(cfg.API.Listen)
 		out := map[string]any{
-			"listen":          cfg.API.Listen,
-			"port":            chosenPort,
-			"remote_enabled":  true,
-			"token_protected": true,
-			"token":           cfg.API.Token,
-			"urls":            urls,
+			"web_ui_enabled":   true,
+			"listen":           cfg.API.Listen,
+			"port":             chosenPort,
+			"remote_enabled":   true,
+			"web_auth_enabled": true,
+			"username":         cfg.API.WebUsername,
+			"password":         cfg.API.WebPassword,
+			"token_protected":  true,
+			"token":            cfg.API.Token,
+			"urls":             urls,
 		}
 		if ctx.jsonOut {
 			return printJSON(out)
@@ -2195,21 +2249,85 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		for _, u := range urls {
 			fmt.Printf("  管理地址：%s\n", u)
 		}
-		fmt.Printf("  访问令牌：%s\n", cfg.API.Token)
+		fmt.Printf("  登录账号：%s\n", cfg.API.WebUsername)
+		fmt.Printf("  登录密码：%s\n", cfg.API.WebPassword)
+		fmt.Printf("  修改账号密码：hs-prx web passwd --user <新账号> --pass <新密码>（也可在 Web「设置」页修改）\n")
 		fmt.Printf("  防火墙提示：请确保系统防火墙与云服务器安全组已放行 TCP 端口 %d\n", chosenPort)
 		return 0
 
+	case "passwd", "set-auth":
+		fs := flag.NewFlagSet("web passwd", flag.ContinueOnError)
+		userFlag := fs.String("user", "", "新的 Web 登录用户名（留空保持当前用户名）")
+		passFlag := fs.String("pass", "", "新的 Web 登录密码（至少 4 位；留空则自动生成随机密码）")
+		if err := parseFlagsFlexible(fs, rest, nil); err != nil {
+			return 2
+		}
+		cfg, err := ctx.store.Load()
+		if err != nil {
+			return fail(err)
+		}
+		nextUser := strings.TrimSpace(*userFlag)
+		if nextUser == "" {
+			nextUser = strings.TrimSpace(cfg.API.WebUsername)
+		}
+		if nextUser == "" {
+			nextUser = "admin"
+		}
+		nextPass := *passFlag
+		if nextPass == "" {
+			nextPass = config.RandomPassword(14)
+		}
+		if len(nextPass) < 4 {
+			return fail(errors.New("登录密码长度至少为 4 位"))
+		}
+
+		// Try hot-updating the running daemon via API first so active browser sessions invalidate immediately.
+		var apiRes map[string]any
+		apiErr := ctx.apiDo(http.MethodPut, "/api/auth/credentials", map[string]string{
+			"username":     nextUser,
+			"new_password": nextPass,
+		}, &apiRes)
+		if apiErr == nil {
+			out := map[string]any{"username": nextUser, "password": nextPass, "live_reloaded": true}
+			return printResult(ctx, out, fmt.Sprintf("Web 登录账号密码已更新并立即生效\n  登录账号：%s\n  登录密码：%s", nextUser, nextPass))
+		}
+		if !isDaemonUnreachable(apiErr) {
+			return fail(apiErr)
+		}
+
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			c.API.WebUsername = nextUser
+			c.API.WebPassword = nextPass
+			c.API.WebUIDisabled = false
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		out := map[string]any{"username": nextUser, "password": nextPass, "live_reloaded": false}
+		return printResult(ctx, out, fmt.Sprintf("Web 登录账号密码已更新（离线写入，启动服务后生效）\n  登录账号：%s\n  登录密码：%s", nextUser, nextPass))
+
 	case "disable":
+		fs := flag.NewFlagSet("web disable", flag.ContinueOnError)
+		disableUI := fs.Bool("disable-ui", false, "同时彻底关闭静态 Web 管理页面（仅保留命令行 / API）")
+		if err := parseFlagsFlexible(fs, rest, map[string]bool{"disable-ui": true}); err != nil {
+			return 2
+		}
 		var saved string
 		if err := ctx.mutateOffline(func(c *config.Config) error {
 			c.API.Listen = "127.0.0.1:23330"
+			if *disableUI {
+				c.API.WebUIDisabled = true
+			}
 			saved = c.API.Listen
 			return nil
 		}); err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, map[string]any{"listen": saved, "remote_enabled": false},
-			"已切回仅本机访问（127.0.0.1:23330），重启服务后生效")
+		msg := "已关闭远程 Web 访问并切回仅本机监听（127.0.0.1:23330），重启服务后生效"
+		if *disableUI {
+			msg = "已彻底关闭 Web 管理页面（仅保留本机 CLI / API），重启服务后生效"
+		}
+		return printResult(ctx, map[string]any{"listen": saved, "remote_enabled": false, "web_ui_disabled": *disableUI}, msg)
 
 	case "rotate-token":
 		var newTok string
@@ -2220,10 +2338,10 @@ func cmdWeb(ctx *cliContext, args []string) int {
 		}); err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, map[string]any{"token": newTok}, fmt.Sprintf("已轮换访问令牌：%s（重启服务后生效）", newTok))
+		return printResult(ctx, map[string]any{"token": newTok}, fmt.Sprintf("已轮换 CLI API 令牌：%s（重启服务后生效）", newTok))
 
 	default:
-		fmt.Fprintln(os.Stderr, "用法：hs-prx web <info|enable|disable|rotate-token> [--listen 0.0.0.0] [--port 0] [--rotate-token]")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx web <info|enable|passwd|disable|rotate-token> [--listen 0.0.0.0] [--port 0] [--user admin] [--pass 密码] [--disable-ui]")
 		return 2
 	}
 }
@@ -2241,10 +2359,10 @@ func printHelp() {
 
 常用命令：
   app [--minimized]           启动 Magpie 风格菜单栏桌面应用（如后台服务已运行则自动附着）
-  serve [--listen 地址] [--web-random]
+  serve [--listen 地址] [--web-random] [--no-web]
                               运行代理引擎、本地/远程 Web 管理界面与 API
-  web <info|enable|disable|rotate-token> [--port 0]
-                              配置纯终端无头模式远程 Web 管理（默认随机端口 + 访问令牌保护）
+  web <info|enable|passwd|disable|rotate-token> [--port 0] [--user admin] [--pass 密码]
+                              可选配置无头远程 Web 管理（随机端口 + 可修改的账号密码身份验证）
   status                      查看内核、端口、节点、分流与 DNS 状态
   stats [reset]               查看流量统计、实时速率与用量热力图（或清空统计）
   node <ls|add|import|rm|probe>

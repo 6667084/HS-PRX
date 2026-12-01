@@ -225,10 +225,63 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
 }
 
-function showAuthGate(errMsg = '') {
+let authInfoState = { web_auth_enabled: true, token_protected: false, username: '' };
+let authLoginMode = 'password'; // 'password' | 'token'
+
+function renderAuthGateMode() {
+  const userPassBox = document.getElementById('authUserPassFields');
+  const tokBox = document.getElementById('authTokenField');
+  const subEl = document.getElementById('authGateSub');
+  const swBtn = document.getElementById('authModeSwitchBtn');
+  if (!userPassBox || !tokBox) return;
+
+  const hasPass = !!authInfoState.web_auth_enabled;
+  const hasTok = !!authInfoState.token_protected;
+  if (!hasPass && hasTok) {
+    authLoginMode = 'token';
+  } else if (hasPass && !hasTok) {
+    authLoginMode = 'password';
+  }
+
+  const useToken = authLoginMode === 'token';
+  userPassBox.classList.toggle('hidden', useToken);
+  tokBox.classList.toggle('hidden', !useToken);
+  if (subEl) {
+    subEl.textContent = useToken ? '请输入管理访问令牌完成身份验证' : '请输入管理账号与密码完成身份验证';
+  }
+  if (swBtn) {
+    const canSwitch = hasPass && hasTok;
+    swBtn.classList.toggle('hidden', !canSwitch);
+    swBtn.textContent = useToken ? '改用账号密码登录' : '改用令牌登录';
+  }
+  const uInp = document.getElementById('authUserInput');
+  if (uInp && !uInp.value && authInfoState.username) {
+    uInp.value = authInfoState.username;
+  }
+}
+
+async function fetchAuthInfo() {
+  try {
+    const resp = await fetch('/api/auth/info', { credentials: 'same-origin' });
+    if (resp.ok) {
+      authInfoState = await resp.json();
+    }
+  } catch {}
+  return authInfoState;
+}
+
+async function showAuthGate(errMsg = '') {
   const gate = document.getElementById('authGate');
   if (!gate) return;
   authGateOpen = true;
+  document.body.classList.add('auth-locked');
+  await fetchAuthInfo();
+  if (authInfoState.web_auth_enabled) {
+    authLoginMode = 'password';
+  } else if (authInfoState.token_protected) {
+    authLoginMode = 'token';
+  }
+  renderAuthGateMode();
   gate.classList.remove('hidden');
   const errEl = document.getElementById('authGateErr');
   if (errEl) {
@@ -239,9 +292,11 @@ function showAuthGate(errMsg = '') {
       errEl.classList.add('hidden');
     }
   }
-  const inp = document.getElementById('authTokenInput');
-  if (inp) {
-    setTimeout(() => inp.focus(), 60);
+  const focusTarget = authLoginMode === 'token'
+    ? document.getElementById('authTokenInput')
+    : (document.getElementById('authUserInput')?.value ? document.getElementById('authPassInput') : document.getElementById('authUserInput'));
+  if (focusTarget) {
+    setTimeout(() => focusTarget.focus(), 60);
   }
 }
 
@@ -249,13 +304,16 @@ function hideAuthGate() {
   const gate = document.getElementById('authGate');
   if (!gate) return;
   authGateOpen = false;
+  document.body.classList.remove('auth-locked');
   gate.classList.add('hidden');
   const errEl = document.getElementById('authGateErr');
   if (errEl) errEl.classList.add('hidden');
+  const passInp = document.getElementById('authPassInput');
+  if (passInp) passInp.value = '';
 }
 
 async function api(method, path, body) {
-  const opts = { method, headers: {} };
+  const opts = { method, headers: {}, credentials: 'same-origin' };
   if (apiToken) {
     opts.headers['Authorization'] = `Bearer ${apiToken}`;
   }
@@ -268,8 +326,8 @@ async function api(method, path, body) {
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (resp.status === 401) {
-    showAuthGate(apiToken ? '访问令牌无效或已更新，请重新输入' : '');
-    const err = new Error('需要输入管理访问令牌');
+    showAuthGate('');
+    const err = new Error('需要登录身份验证');
     err.status = 401;
     throw err;
   }
@@ -762,16 +820,29 @@ function renderAll() {
   syncRouteSelectors(status.routing.mode);
 
   const webBadge = document.getElementById('webListenBadge');
-  const webTokBadge = document.getElementById('webTokenBadge');
+  const webAuthBadge = document.getElementById('webAuthBadge');
+  const webAuthEditBtn = document.getElementById('webAuthEditBtn');
   const webLogoutBtn = document.getElementById('webLogoutBtn');
   if (webBadge) {
     webBadge.textContent = status.api_listen || window.location.host || '127.0.0.1:23330';
   }
-  if (webTokBadge) {
-    webTokBadge.classList.toggle('hidden', !status.token_protected);
+  const hasAnyAuth = !!(status.web_auth_enabled || status.token_protected);
+  if (webAuthBadge) {
+    if (status.web_auth_enabled) {
+      webAuthBadge.textContent = `账号保护 · ${status.web_username || 'admin'}`;
+      webAuthBadge.classList.remove('hidden');
+    } else if (status.token_protected) {
+      webAuthBadge.textContent = '令牌保护';
+      webAuthBadge.classList.remove('hidden');
+    } else {
+      webAuthBadge.classList.add('hidden');
+    }
+  }
+  if (webAuthEditBtn) {
+    webAuthEditBtn.textContent = status.web_auth_enabled ? '修改账号密码' : '设置账号密码';
   }
   if (webLogoutBtn) {
-    webLogoutBtn.classList.toggle('hidden', !(status.token_protected && apiToken && !URL_PARAMS.get('desktop')));
+    webLogoutBtn.classList.toggle('hidden', !(hasAnyAuth && !URL_PARAMS.get('desktop')));
   }
 
   const flowLiveDot = document.getElementById('flowLiveDot');
@@ -2318,46 +2389,173 @@ document.getElementById('routeQuickSeg').addEventListener('click', e => {
   selectRoutingMode(btn.dataset.mode);
 });
 
+function showWebAuthModal() {
+  const hasExisting = !!(status && status.web_auth_enabled);
+  const curUser = (status && status.web_username) || 'admin';
+  openModal(hasExisting ? '修改 Web 管理账号与密码' : '设置 Web 管理账号与密码', `
+    <form id="webAuthForm" class="stack-sm">
+      <div class="small muted">开启账号密码验证后，通过浏览器访问 Web 管理界面需登录验证；修改密码后其他已登录浏览器将自动失效。</div>
+      <label class="field">
+        <span>管理账号</span>
+        <input type="text" name="username" value="${esc(curUser)}" autocomplete="username" required />
+      </label>
+      ${hasExisting ? `
+      <label class="field">
+        <span>当前密码</span>
+        <input type="password" name="current_password" autocomplete="current-password" placeholder="验证当前密码" required />
+      </label>` : ''}
+      <label class="field">
+        <span>${hasExisting ? '新密码（留空则仅修改账号）' : '设置登录密码（至少 4 位）'}</span>
+        <input type="password" name="new_password" autocomplete="new-password" placeholder="至少 4 位字符" ${hasExisting ? '' : 'required'} />
+      </label>
+      <label class="field">
+        <span>确认密码</span>
+        <input type="password" name="confirm_password" autocomplete="new-password" placeholder="再次输入新密码" ${hasExisting ? '' : 'required'} />
+      </label>
+      <div class="modal-foot">
+        <button type="button" class="btn sm" onclick="closeModal()">取消</button>
+        <button type="submit" class="btn sm primary">保存并生效</button>
+      </div>
+    </form>`);
+
+  document.getElementById('webAuthForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const username = (fd.get('username') || '').trim();
+    const currentPassword = fd.get('current_password') || '';
+    const newPassword = fd.get('new_password') || '';
+    const confirmPassword = fd.get('confirm_password') || '';
+    if (!username) {
+      toast('管理账号不能为空');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast('两次输入的新密码不一致');
+      return;
+    }
+    if (newPassword && newPassword.length < 4) {
+      toast('登录密码长度至少为 4 位');
+      return;
+    }
+    try {
+      await api('PUT', '/api/auth/credentials', {
+        username,
+        current_password: currentPassword,
+        new_password: newPassword
+      });
+      closeModal();
+      toast('Web 管理账号密码已更新并立即生效');
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+}
+
+const authModeSwitchBtn = document.getElementById('authModeSwitchBtn');
+if (authModeSwitchBtn) {
+  authModeSwitchBtn.addEventListener('click', () => {
+    authLoginMode = authLoginMode === 'token' ? 'password' : 'token';
+    renderAuthGateMode();
+    const errEl = document.getElementById('authGateErr');
+    if (errEl) errEl.classList.add('hidden');
+  });
+}
+
+const authPassToggle = document.getElementById('authPassToggle');
+if (authPassToggle) {
+  authPassToggle.addEventListener('click', () => {
+    const inp = document.getElementById('authPassInput');
+    if (!inp) return;
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+    inp.focus();
+  });
+}
+
 const authGateForm = document.getElementById('authGateForm');
 if (authGateForm) {
   authGateForm.addEventListener('submit', async e => {
     e.preventDefault();
-    const inp = document.getElementById('authTokenInput');
     const errEl = document.getElementById('authGateErr');
-    const candidate = (inp && inp.value || '').trim();
-    if (!candidate) return;
-    apiToken = candidate;
+    const submitBtn = document.getElementById('authGateSubmitBtn');
+    const payload = authLoginMode === 'token'
+      ? { token: (document.getElementById('authTokenInput')?.value || '').trim() }
+      : {
+          username: (document.getElementById('authUserInput')?.value || '').trim(),
+          password: document.getElementById('authPassInput')?.value || ''
+        };
+    if (authLoginMode === 'token' && !payload.token) return;
+    if (authLoginMode !== 'token' && (!payload.username || !payload.password)) {
+      if (errEl) {
+        errEl.textContent = '请输入管理账号与登录密码';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = '正在验证…';
+    }
     try {
-      status = await api('GET', '/api/status');
-      try { localStorage.setItem('hs-prx-api-token', candidate); } catch {}
+      const resp = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const text = await resp.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch {}
+      if (!resp.ok) {
+        throw new Error(data.error || '账号或密码不正确');
+      }
+      if (authLoginMode === 'token' && payload.token) {
+        apiToken = payload.token;
+        try { localStorage.setItem('hs-prx-api-token', payload.token); } catch {}
+      }
       hideAuthGate();
+      status = await api('GET', '/api/status');
       renderAll();
       if (!IS_POPOVER) {
+        if (initTab) switchTab(initTab);
         refreshDaemonStatus();
         refreshNotifyPermission();
       }
       connectSSE();
-      toast('访问令牌验证通过');
+      toast('身份验证通过，欢迎回来');
     } catch (err) {
-      apiToken = '';
       if (errEl) {
-        errEl.textContent = err.status === 401 ? '访问令牌不正确，请核对后重试' : err.message;
+        errEl.textContent = err.message || '验证失败，请重试';
         errEl.classList.remove('hidden');
+      }
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '登录管理界面';
       }
     }
   });
 }
 
+const webAuthEditBtn = document.getElementById('webAuthEditBtn');
+if (webAuthEditBtn) {
+  webAuthEditBtn.addEventListener('click', showWebAuthModal);
+}
+
 const webLogoutBtn = document.getElementById('webLogoutBtn');
 if (webLogoutBtn) {
-  webLogoutBtn.addEventListener('click', () => {
+  webLogoutBtn.addEventListener('click', async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch {}
     apiToken = '';
     try { localStorage.removeItem('hs-prx-api-token'); } catch {}
     if (sseSource) {
       sseSource.close();
       sseSource = null;
     }
-    showAuthGate('已退出当前浏览器会话，请重新输入访问令牌');
+    await showAuthGate('');
+    toast('已退出当前登录会话');
   });
 }
 

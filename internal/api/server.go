@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/app"
@@ -25,6 +26,24 @@ import (
 	"github.com/6667084/HS-PRX/internal/notify"
 )
 
+const (
+	sessionCookieName  = "hs_prx_session"
+	sessionTTL         = 7 * 24 * time.Hour
+	maxLoginFailures   = 6
+	loginWindowSeconds = 60
+)
+
+type sessionEntry struct {
+	username  string
+	expiresAt time.Time
+	credGen   uint64
+}
+
+type loginAttempt struct {
+	count   int
+	resetAt time.Time
+}
+
 type Server struct {
 	engine      *app.Engine
 	uiFS        fs.FS
@@ -33,15 +52,22 @@ type Server struct {
 	addr        string
 	shutdownCtx context.Context
 	shutdownFn  context.CancelFunc
+
+	authMu        sync.Mutex
+	credGen       uint64
+	sessions      map[string]sessionEntry
+	loginAttempts map[string]*loginAttempt
 }
 
 func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
 	sCtx, sCancel := context.WithCancel(context.Background())
 	s := &Server{
-		engine:      engine,
-		uiFS:        uiFS,
-		shutdownCtx: sCtx,
-		shutdownFn:  sCancel,
+		engine:        engine,
+		uiFS:          uiFS,
+		shutdownCtx:   sCtx,
+		shutdownFn:    sCancel,
+		sessions:      map[string]sessionEntry{},
+		loginAttempts: map[string]*loginAttempt{},
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -66,8 +92,8 @@ func (s *Server) Start(listenAddr string) (string, error) {
 				isLoop = addr.Unmap().IsLoopback()
 			}
 		}
-		if !isLoop && strings.TrimSpace(cfg.API.Token) == "" {
-			return "", fmt.Errorf("refusing non-loopback API listen %q without api.token", listenAddr)
+		if !isLoop && !cfg.API.HasAuth() {
+			return "", fmt.Errorf("refusing non-loopback API listen %q without web credentials or api.token", listenAddr)
 		}
 	}
 	ln, err := net.Listen("tcp", listenAddr)
@@ -153,6 +179,10 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		}
 
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			if s.engine.Config().API.WebUIDisabled {
+				http.Error(w, "Web 管理界面未启用（如需开启请执行：hs-prx web enable）", http.StatusNotFound)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -181,20 +211,156 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		token := strings.TrimSpace(s.engine.Config().API.Token)
-		if token != "" {
-			auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if auth == "" && r.Method == http.MethodGet && r.URL.Path == "/api/events" {
-				// EventSource in browsers cannot set Authorization headers; allow token only on GET SSE.
-				auth = r.URL.Query().Get("token")
-			}
-			if subtle.ConstantTimeCompare([]byte(auth), []byte(token)) != 1 {
+		// Public auth endpoints (still protected by Host, Origin, Sec-Fetch-Site, and JSON Content-Type).
+		if (r.Method == http.MethodGet && r.URL.Path == "/api/auth/info") ||
+			(r.Method == http.MethodPost && (r.URL.Path == "/api/auth/login" || r.URL.Path == "/api/auth/logout")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		apiCfg := s.engine.Config().API
+		if apiCfg.HasAuth() {
+			if !s.isRequestAuthenticated(r, apiCfg) {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) isBearerTokenValid(r *http.Request, apiCfg config.APIConfig) bool {
+	token := strings.TrimSpace(apiCfg.Token)
+	if token == "" {
+		return false
+	}
+	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if auth == "" && r.Method == http.MethodGet && r.URL.Path == "/api/events" {
+		auth = r.URL.Query().Get("token")
+	}
+	return auth != "" && subtle.ConstantTimeCompare([]byte(auth), []byte(token)) == 1
+}
+
+func (s *Server) isSessionCookieValid(r *http.Request) (string, bool) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+		return "", false
+	}
+	now := time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	ent, ok := s.sessions[cookie.Value]
+	if !ok {
+		return "", false
+	}
+	if ent.credGen != s.credGen || now.After(ent.expiresAt) {
+		delete(s.sessions, cookie.Value)
+		return "", false
+	}
+	return ent.username, true
+}
+
+func (s *Server) isRequestAuthenticated(r *http.Request, apiCfg config.APIConfig) bool {
+	if s.isBearerTokenValid(r, apiCfg) {
+		return true
+	}
+	if _, ok := s.isSessionCookieValid(r); ok {
+		return true
+	}
+	return false
+}
+
+func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, username string) {
+	sid := config.RandomSecret(32)
+	s.authMu.Lock()
+	// Opportunistically prune expired sessions to keep memory bounded.
+	now := time.Now()
+	if len(s.sessions) > 64 {
+		for k, v := range s.sessions {
+			if now.After(v.expiresAt) || v.credGen != s.credGen {
+				delete(s.sessions, k)
+			}
+		}
+	}
+	s.sessions[sid] = sessionEntry{
+		username:  username,
+		expiresAt: now.Add(sessionTTL),
+		credGen:   s.credGen,
+	}
+	s.authMu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sid,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Secure:   r.TLS != nil,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+}
+
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+		s.authMu.Lock()
+		delete(s.sessions, cookie.Value)
+		s.authMu.Unlock()
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+}
+
+func clientRemoteKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		return strings.TrimSpace(r.RemoteAddr)
+	}
+	return host
+}
+
+func (s *Server) checkLoginRateLimit(remoteKey string) (bool, int) {
+	now := time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	b, ok := s.loginAttempts[remoteKey]
+	if !ok || now.After(b.resetAt) {
+		return true, 0
+	}
+	if b.count >= maxLoginFailures {
+		rem := int(time.Until(b.resetAt).Seconds()) + 1
+		if rem < 1 {
+			rem = 1
+		}
+		return false, rem
+	}
+	return true, 0
+}
+
+func (s *Server) recordLoginFailure(remoteKey string) {
+	now := time.Now()
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	b, ok := s.loginAttempts[remoteKey]
+	if !ok || now.After(b.resetAt) {
+		s.loginAttempts[remoteKey] = &loginAttempt{
+			count:   1,
+			resetAt: now.Add(loginWindowSeconds * time.Second),
+		}
+		return
+	}
+	b.count++
+}
+
+func (s *Server) resetLoginFailure(remoteKey string) {
+	s.authMu.Lock()
+	delete(s.loginAttempts, remoteKey)
+	s.authMu.Unlock()
 }
 
 func isLoopbackAddr(addrPort string) bool {
@@ -248,10 +414,10 @@ func (s *Server) isAllowedHost(rawHost string) bool {
 			if lh != "" && host == lh {
 				return true
 			}
-			// When bound to 0.0.0.0 / :: for headless remote Web UI (token auth is mandatory),
+			// When bound to 0.0.0.0 / :: for headless remote Web UI (auth is mandatory),
 			// allow requests addressed to any LAN/public IP or hostname matching the bound port
 			// (or standard reverse-proxy 80/443 when port is omitted).
-			if s.isUnspecifiedBind() && strings.TrimSpace(s.engine.Config().API.Token) != "" {
+			if s.isUnspecifiedBind() && s.engine.Config().API.HasAuth() {
 				if reqPort == "" || reqPort == lp {
 					return true
 				}
@@ -274,6 +440,11 @@ func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
 }
 
 func (s *Server) registerRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/auth/info", s.handleAuthInfo)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
+	mux.HandleFunc("PUT /api/auth/credentials", s.handleUpdateAuthCredentials)
+
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
@@ -349,6 +520,148 @@ func (s *Server) statusWithListen() app.StatusSnapshot {
 	return snap
 }
 
+func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
+	apiCfg := s.engine.Config().API
+	authed := !apiCfg.HasAuth() || s.isRequestAuthenticated(r, apiCfg)
+	user := apiCfg.WebUsername
+	if u, ok := s.isSessionCookieValid(r); ok && u != "" {
+		user = u
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_required":    apiCfg.HasAuth(),
+		"web_auth_enabled": apiCfg.HasWebCredentials(),
+		"token_protected":  strings.TrimSpace(apiCfg.Token) != "",
+		"authenticated":    authed,
+		"username":         user,
+	})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	apiCfg := s.engine.Config().API
+	if !apiCfg.HasAuth() {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
+		return
+	}
+
+	remoteKey := clientRemoteKey(r)
+	if allowed, retrySec := s.checkLoginRateLimit(remoteKey); !allowed {
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("登录失败次数过多，请在 %d 秒后重试", retrySec))
+		return
+	}
+
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Token    string `json:"token"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	matched := false
+	loggedUser := apiCfg.WebUsername
+	if apiCfg.HasWebCredentials() && req.Password != "" {
+		uOK := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Username)), []byte(strings.TrimSpace(apiCfg.WebUsername))) == 1
+		pOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(apiCfg.WebPassword)) == 1
+		if uOK && pOK {
+			matched = true
+			loggedUser = apiCfg.WebUsername
+		}
+	}
+	if !matched && strings.TrimSpace(apiCfg.Token) != "" && strings.TrimSpace(req.Token) != "" {
+		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(strings.TrimSpace(apiCfg.Token))) == 1 {
+			matched = true
+			if loggedUser == "" {
+				loggedUser = "token"
+			}
+		}
+	}
+
+	if !matched {
+		s.recordLoginFailure(remoteKey)
+		writeError(w, http.StatusUnauthorized, "账号或密码不正确")
+		return
+	}
+
+	s.resetLoginFailure(remoteKey)
+	s.issueSessionCookie(w, r, loggedUser)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"username":      loggedUser,
+	})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	s.clearSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
+}
+
+func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username        string `json:"username"`
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	nextUser := strings.TrimSpace(req.Username)
+	if nextUser == "" || len(nextUser) > 64 || strings.ContainsAny(nextUser, "\r\n\t") {
+		writeError(w, http.StatusBadRequest, "用户名不能为空且长度不能超过 64 个字符")
+		return
+	}
+
+	curCfg := s.engine.Config().API
+	usedMasterToken := s.isBearerTokenValid(r, curCfg)
+	if curCfg.HasWebCredentials() && !usedMasterToken {
+		if subtle.ConstantTimeCompare([]byte(req.CurrentPassword), []byte(curCfg.WebPassword)) != 1 {
+			writeError(w, http.StatusBadRequest, "当前密码不正确")
+			return
+		}
+	}
+
+	nextPass := req.NewPassword
+	if nextPass == "" {
+		if curCfg.HasWebCredentials() {
+			nextPass = curCfg.WebPassword
+		} else {
+			writeError(w, http.StatusBadRequest, "请设置新的登录密码（至少 4 位）")
+			return
+		}
+	}
+	if len(nextPass) < 4 {
+		writeError(w, http.StatusBadRequest, "登录密码长度至少为 4 位")
+		return
+	}
+
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		c.API.WebUsername = nextUser
+		c.API.WebPassword = nextPass
+		c.API.WebUIDisabled = false
+		return nil
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Revoke all previously issued browser sessions and seamlessly re-issue one for the current client.
+	s.authMu.Lock()
+	s.credGen++
+	s.sessions = map[string]sessionEntry{}
+	s.authMu.Unlock()
+	if !usedMasterToken {
+		s.issueSessionCookie(w, r, saved.API.WebUsername)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"username":         saved.API.WebUsername,
+		"web_auth_enabled": saved.API.HasWebCredentials(),
+	})
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.statusWithListen())
 }
@@ -368,12 +681,18 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		if next.API.Token == "" {
 			next.API.Token = c.API.Token
 		}
+		if next.API.WebPassword == "" {
+			next.API.WebPassword = c.API.WebPassword
+		}
+		if next.API.WebUsername == "" && c.API.WebUsername != "" {
+			next.API.WebUsername = c.API.WebUsername
+		}
 		if next.API.Listen == "" {
 			next.API.Listen = c.API.Listen
 		}
-		// Never allow clearing API token while the live server socket is bound non-loopback.
-		if s.addr != "" && !isLoopbackAddr(s.addr) && strings.TrimSpace(next.API.Token) == "" {
-			return errors.New("cannot clear api.token while live API server listens on non-loopback address")
+		// Never allow clearing all auth credentials while the live server socket is bound non-loopback.
+		if s.addr != "" && !isLoopbackAddr(s.addr) && !next.API.HasAuth() {
+			return errors.New("cannot clear all API auth credentials while live API server listens on non-loopback address")
 		}
 		next.Updates.CoreBinaryPath = c.Updates.CoreBinaryPath
 

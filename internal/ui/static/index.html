@@ -135,64 +135,67 @@
     </footer>
   </div>
 
-  <!-- 完整主窗口界面 -->
+  <!-- 完整主窗口界面（全视口背景铺满 + 通栏顶栏 + 内容严格居中） -->
   <div class="shell" id="appShell">
     <header class="topbar">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
-            <rect width="24" height="24" rx="6" fill="currentColor"/>
-            <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
-            <circle cx="16.4" cy="12" r="2.2" fill="#22c55e"/>
-          </svg>
-        </span>
-        <span class="brand-name">HS-PRX</span>
-        <span class="status-meta-wrap">
-          <span class="dot" id="coreDot"></span>
-          <span class="mono muted small" id="coreVer">—</span>
-        </span>
-      </div>
+      <div class="topbar-inner">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+              <rect width="24" height="24" rx="6" fill="currentColor"/>
+              <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
+              <circle cx="16.4" cy="12" r="2.2" fill="#22c55e"/>
+            </svg>
+          </span>
+          <span class="brand-name">HS-PRX</span>
+          <span class="status-meta-wrap">
+            <span class="dot" id="coreDot"></span>
+            <span class="mono muted small" id="coreVer">—</span>
+          </span>
+        </div>
 
-      <nav class="tabs" id="navTabs" role="tablist">
-        <button class="tab active" data-tab="ports" role="tab">状态</button>
-        <button class="tab" data-tab="nodes" role="tab">节点</button>
-        <button class="tab" data-tab="stats" role="tab">统计</button>
-        <button class="tab" data-tab="routing" role="tab">分流</button>
-        <button class="tab" data-tab="system" role="tab">设置<span class="tab-dot hidden" id="tabSystemDot" aria-hidden="true"></span></button>
-      </nav>
+        <nav class="tabs" id="navTabs" role="tablist">
+          <button class="tab active" data-tab="ports" role="tab">状态</button>
+          <button class="tab" data-tab="nodes" role="tab">节点</button>
+          <button class="tab" data-tab="stats" role="tab">统计</button>
+          <button class="tab" data-tab="routing" role="tab">分流</button>
+          <button class="tab" data-tab="system" role="tab">设置<span class="tab-dot hidden" id="tabSystemDot" aria-hidden="true"></span></button>
+        </nav>
 
-      <div class="top-actions">
-        <button class="ghost-icon" id="topProbeBtn" title="刷新状态并检测全部节点真实延迟" aria-label="刷新并检测真实延迟">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.15"/>
-            <path d="M16.5 3.8v2.8h-2.8"/>
-          </svg>
-        </button>
-        <button class="ghost-icon" id="themeBtn" title="切换浅色 / 深色主题" aria-label="切换主题">
-          <svg class="icon-sun" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-            <circle cx="10" cy="10" r="3.4"/>
-            <path d="M10 2.5v1.7M10 15.8v1.7M2.5 10h1.7M15.8 10h1.7M4.7 4.7l1.2 1.2M14.1 14.1l1.2 1.2M15.3 4.7l-1.2 1.2M5.9 14.1l-1.2 1.2"/>
-          </svg>
-          <svg class="icon-moon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M15.9 12.6A6.5 6.5 0 0 1 7.4 4.1a6.5 6.5 0 1 0 8.5 8.5Z"/>
-          </svg>
-        </button>
-        <label class="switch core-switch" id="corePowerSwitchWrap" title="启动 / 停止代理内核">
-          <input type="checkbox" id="corePowerSwitch" />
-          <span class="switch-track"></span>
-        </label>
+        <div class="top-actions">
+          <button class="ghost-icon" id="topProbeBtn" title="刷新状态并检测全部节点真实延迟" aria-label="刷新并检测真实延迟">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.15"/>
+              <path d="M16.5 3.8v2.8h-2.8"/>
+            </svg>
+          </button>
+          <button class="ghost-icon" id="themeBtn" title="切换浅色 / 深色主题" aria-label="切换主题">
+            <svg class="icon-sun" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+              <circle cx="10" cy="10" r="3.4"/>
+              <path d="M10 2.5v1.7M10 15.8v1.7M2.5 10h1.7M15.8 10h1.7M4.7 4.7l1.2 1.2M14.1 14.1l1.2 1.2M15.3 4.7l-1.2 1.2M5.9 14.1l-1.2 1.2"/>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15.9 12.6A6.5 6.5 0 0 1 7.4 4.1a6.5 6.5 0 1 0 8.5 8.5Z"/>
+            </svg>
+          </button>
+          <label class="switch core-switch" id="corePowerSwitchWrap" title="启动 / 停止代理内核">
+            <input type="checkbox" id="corePowerSwitch" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
       </div>
     </header>
 
-    <div class="critical-bar hidden" id="criticalBar">
-      <div class="critical-left">
-        <span class="dot down pulse"></span>
-        <span id="criticalText"></span>
+    <div class="shell-body">
+      <div class="critical-bar hidden" id="criticalBar">
+        <div class="critical-left">
+          <span class="dot down pulse"></span>
+          <span id="criticalText"></span>
+        </div>
+        <button class="btn sm danger-outline" id="criticalProbeBtn">立即检测</button>
       </div>
-      <button class="btn sm danger-outline" id="criticalProbeBtn">立即检测</button>
-    </div>
 
-    <main class="content">
+      <main class="content">
       <!-- 状态：端口与实时故障转移（默认仅显示真实延迟） -->
       <section class="view active" id="view-ports">
         <div class="section-bar">
@@ -615,14 +618,15 @@
           <div class="group-row compact" id="webAccessRow">
             <div class="row-main">
               <div class="row-title">
-                <span>Web 管理界面</span>
+                <span>Web 管理界面与身份验证</span>
                 <span class="pill-badge mono" id="webListenBadge">—</span>
-                <span class="pill-badge ok hidden" id="webTokenBadge">令牌保护</span>
+                <span class="pill-badge ok hidden" id="webAuthBadge">账号密码保护</span>
               </div>
-              <div class="row-sub" id="webAccessSub">无头 Linux 终端可通过 hs-prx web enable 自动开启随机端口远程管理</div>
+              <div class="row-sub" id="webAccessSub">支持账号密码身份验证并随时修改；无头 Linux 可通过 hs-prx web enable 按需开启随机端口</div>
             </div>
             <div class="row-actions">
-              <button class="btn sm hidden" id="webLogoutBtn">退出令牌</button>
+              <button class="btn sm" id="webAuthEditBtn">修改账号密码</button>
+              <button class="btn sm danger-outline hidden" id="webLogoutBtn">退出登录</button>
             </div>
           </div>
         </div>
@@ -844,39 +848,63 @@
         <div class="surface group-list events" id="eventsList"></div>
       </section>
     </main>
+    </div>
   </div>
 
   <!-- 悬浮热力图提示层 -->
   <div class="heat-tooltip hidden" id="heatTooltip"></div>
 
-  <!-- 远程 Web 管理访问令牌解锁弹窗（无头 Linux 开启远程 Web 管理时自动触发） -->
-  <div class="modal-backdrop auth-gate hidden" id="authGate">
-    <div class="modal auth-modal">
-      <div class="modal-head">
-        <div class="brand" style="gap:8px;">
-          <span class="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
-              <rect width="24" height="24" rx="6" fill="currentColor"/>
-              <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
-              <circle cx="16.4" cy="12" r="2.2" fill="#22c55e"/>
-            </svg>
-          </span>
-          <span>HS-PRX 远程 Web 管理验证</span>
-        </div>
+  <!-- 全屏居中身份验证界面（Web 账号密码登录 / 兼容 API 令牌登录） -->
+  <div class="auth-screen hidden" id="authGate">
+    <div class="surface auth-card">
+      <div class="auth-card-head">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none">
+            <rect width="24" height="24" rx="7" fill="currentColor"/>
+            <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
+            <circle cx="16.4" cy="12" r="2.2" fill="#22c55e"/>
+          </svg>
+        </span>
+        <div class="auth-card-title">HS-PRX Web 管理登录</div>
+        <div class="auth-card-sub" id="authGateSub">请输入管理账号与密码完成身份验证</div>
       </div>
-      <div class="modal-body">
-        <form id="authGateForm" class="stack-sm">
-          <div class="small muted">当前服务已开启访问令牌保护。请输入管理令牌以解锁控制面板（在服务器终端执行 <code class="mono">hs-prx web info</code> 可随时查看）。</div>
+
+      <form id="authGateForm" class="stack-sm">
+        <div id="authUserPassFields" class="stack-sm">
           <label class="field">
-            <span>管理访问令牌</span>
-            <input type="password" id="authTokenInput" class="mono" autocomplete="current-password" placeholder="粘贴访问令牌…" required />
+            <span>管理账号</span>
+            <input type="text" id="authUserInput" autocomplete="username" placeholder="例如：admin" />
           </label>
-          <div class="small danger hidden" id="authGateErr"></div>
-          <div class="modal-foot">
-            <button type="submit" class="btn sm primary" id="authGateSubmitBtn">解锁进入</button>
-          </div>
-        </form>
-      </div>
+          <label class="field">
+            <span>登录密码</span>
+            <div class="pass-input-wrap">
+              <input type="password" id="authPassInput" autocomplete="current-password" placeholder="请输入登录密码" />
+              <button type="button" class="ghost-icon pass-eye-btn" id="authPassToggle" aria-label="显示或隐藏密码" title="显示或隐藏密码">
+                <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M2.2 10s2.8-5 7.8-5 7.8 5 7.8 5-2.8 5-7.8 5-7.8-5-7.8-5Z"/>
+                  <circle cx="10" cy="10" r="2.2"/>
+                </svg>
+              </button>
+            </div>
+          </label>
+        </div>
+
+        <div id="authTokenField" class="hidden">
+          <label class="field">
+            <span>API 访问令牌</span>
+            <input type="password" id="authTokenInput" class="mono" autocomplete="off" placeholder="粘贴访问令牌…" />
+          </label>
+        </div>
+
+        <div class="auth-err hidden" id="authGateErr"></div>
+
+        <button type="submit" class="btn primary auth-submit-btn" id="authGateSubmitBtn">登录管理界面</button>
+
+        <div class="auth-card-foot">
+          <span class="small muted">忘记账号密码可在服务器终端执行 <code class="mono">hs-prx web info</code></span>
+          <button type="button" class="ghost-text small hidden" id="authModeSwitchBtn">改用令牌登录</button>
+        </div>
+      </form>
     </div>
   </div>
 

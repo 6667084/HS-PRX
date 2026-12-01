@@ -320,3 +320,103 @@ func TestDualRealLatencyAndTCPPing(t *testing.T) {
 		t.Fatalf("expected TCP ping while paused + ErrCoreNotRunning, got st=%+v err=%v", stPaused, probeErr)
 	}
 }
+
+type fullTestProber struct {
+	*fakeProber
+	mu     sync.Mutex
+	speeds map[string]SpeedResult
+	order  []string
+}
+
+func (p *fullTestProber) TCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error) {
+	p.mu.Lock()
+	p.order = append(p.order, "tcp:"+server)
+	p.mu.Unlock()
+	return MeasureTCPPing(ctx, server, port, timeout)
+}
+
+func (p *fullTestProber) SpeedTest(_ context.Context, nodeID string, _ time.Duration) (SpeedResult, error) {
+	p.mu.Lock()
+	p.order = append(p.order, "speed:"+nodeID)
+	res, ok := p.speeds[nodeID]
+	p.mu.Unlock()
+	if !ok {
+		return SpeedResult{}, errors.New("speed endpoint unreachable")
+	}
+	return res, nil
+}
+
+func TestSelectiveAndSequentialProbeModes(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	openPort := ln.Addr().(*net.TCPAddr).Port
+
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "节点A", Server: "127.0.0.1", Port: openPort, Password: "p", Enabled: true},
+		{ID: "n2", Name: "节点B", Server: "127.0.0.1", Port: openPort, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].NodeIDs = []string{"n1", "n2"}
+
+	fp := &fullTestProber{
+		fakeProber: &fakeProber{
+			up:  map[string]bool{"n1": true, "n2": true},
+			lat: map[string]int64{"n1": 42, "n2": 85},
+		},
+		speeds: map[string]SpeedResult{
+			"n1": {BytesPerSec: 12_500_000, Mbps: 100.0, Bytes: 10 << 20, DurationMS: 800},
+			"n2": {BytesPerSec: 5_000_000, Mbps: 40.0, Bytes: 5 << 20, DurationMS: 1000},
+		},
+	}
+	mon := NewMonitor(cfg, fp, &fakeSwitcher{selected: map[string]string{}}, nil)
+	ctx := context.Background()
+
+	// 1. Real-only mode on n1 should ONLY populate LatencyMS (TCPPingMS & SpeedMbps remain 0).
+	st, err := mon.ProbeNodeWithMode(ctx, "n1", ProbeModeReal)
+	if err != nil || st.LatencyMS != 42 || st.TCPPingMS != 0 || st.SpeedMbps != 0 {
+		t.Fatalf("real-only probe unexpected: st=%+v err=%v", st, err)
+	}
+
+	// 2. TCP-only mode on n1 should populate TCPPingMS without touching SpeedMbps.
+	st, err = mon.ProbeNodeWithMode(ctx, "n1", ProbeModeTCP)
+	if err != nil || st.TCPPingMS < 1 || st.SpeedMbps != 0 {
+		t.Fatalf("tcp-only probe unexpected: st=%+v err=%v", st, err)
+	}
+
+	// 3. Speed-only mode on n1 should populate SpeedMbps=100.
+	st, err = mon.ProbeNodeWithMode(ctx, "n1", ProbeModeSpeed)
+	if err != nil || st.SpeedMbps != 100.0 || st.SpeedBPS != 12_500_000 {
+		t.Fatalf("speed-only probe unexpected: st=%+v err=%v", st, err)
+	}
+
+	// 4. Sequential "all" mode across all nodes populates all 3 metrics for n1 and n2 in order.
+	fp.mu.Lock()
+	fp.order = nil
+	fp.mu.Unlock()
+	all := mon.ProbeAllWithMode(ctx, ProbeModeAll)
+	if all["n2"].LatencyMS != 85 || all["n2"].TCPPingMS < 1 || all["n2"].SpeedMbps != 40.0 {
+		t.Fatalf("sequential all probe missed metrics on n2: %+v", all["n2"])
+	}
+	fp.mu.Lock()
+	gotOrder := append([]string(nil), fp.order...)
+	fp.mu.Unlock()
+	// n1's tcp & speed must occur strictly before n2's speed.
+	if len(gotOrder) < 4 || gotOrder[0] != "tcp:127.0.0.1" || gotOrder[1] != "speed:n1" || gotOrder[3] != "speed:n2" {
+		t.Fatalf("expected sequential order n1 then n2, got %v", gotOrder)
+	}
+	if p := mon.ProbeProgress(); p.Active {
+		t.Fatalf("expected progress cleared after batch completion, got %+v", p)
+	}
+}

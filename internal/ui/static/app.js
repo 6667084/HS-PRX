@@ -1,7 +1,7 @@
 const TEXT = {
   'action.probe': '立即检测',
-  'action.probeAll': '全部测速',
-  'action.probing': '测速中…',
+  'action.probeAll': '测真实延迟',
+  'action.probing': '测试中…',
   'action.save': '保存',
   'action.cancel': '取消',
   'action.edit': '编辑',
@@ -22,10 +22,11 @@ const TEXT = {
   'ports.live': '按优先级热切',
   'ports.metricPorts': '代理端口',
   'ports.metricHealthy': '在线节点',
+  'ports.metricToday': '今日流量',
   'ports.metricDown': '故障端口',
   'nodes.empty': '暂无节点，点击右上角导入链接或添加节点',
   'nodes.copyUri': '链接',
-  'nodes.probe': '测速',
+  'nodes.probeAll': '全测',
   'routing.bypass_cn': '绕过中国大陆',
   'routing.whitelist': '白名单',
   'routing.blacklist': '黑名单',
@@ -66,22 +67,78 @@ const TEXT = {
   'form.importBtn': '立即导入',
 };
 
+const URL_PARAMS = new URLSearchParams(window.location.search);
+const IS_POPOVER = URL_PARAMS.get('view') === 'popover';
+const API_TOKEN = URL_PARAMS.get('token') || '';
+
 let status = null;
+let statsReport = null;
 let activeTab = 'ports';
 let focusedEndpointId = '';
 let routingDirty = false;
 let sysDirty = false;
 let toastTimer = null;
+let lastStatsFetchAt = 0;
+let statsFetchPending = false;
+const activeNodeTests = new Set(); // `${nodeId}:${mode}`
+
+function postNative(payload) {
+  try {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hsprx) {
+      window.webkit.messageHandlers.hsprx.postMessage(payload);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function openStandaloneWindow(tab = '') {
+  if (postNative({ action: 'openWindow', tab })) {
+    return;
+  }
+  const u = new URL(window.location.href);
+  u.searchParams.delete('view');
+  if (tab) {
+    u.searchParams.set('tab', tab);
+  } else {
+    u.searchParams.delete('tab');
+  }
+  window.open(u.toString(), '_blank');
+}
+
+function applyThemeLocal(mode, syncNative = true, persist = true) {
+  document.documentElement.classList.add('theme-switching');
+  if (mode === 'dark' || mode === 'light') {
+    document.documentElement.setAttribute('data-theme', mode);
+    if (persist) {
+      try { localStorage.setItem('hs-prx-theme', mode); } catch {}
+    }
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+    if (persist) {
+      try { localStorage.removeItem('hs-prx-theme'); } catch {}
+    }
+  }
+  void document.documentElement.offsetHeight;
+  document.documentElement.classList.remove('theme-switching');
+  if (syncNative) {
+    postNative({ action: 'setTheme', theme: mode || 'auto' });
+  }
+  if (!IS_POPOVER) {
+    drawFlowLines();
+    requestAnimationFrame(drawFlowLines);
+  }
+}
 
 function initTheme() {
-  const qp = new URLSearchParams(window.location.search).get('theme');
+  const qp = URL_PARAMS.get('theme');
   if (qp === 'dark' || qp === 'light') {
-    document.documentElement.setAttribute('data-theme', qp);
+    applyThemeLocal(qp, false, false);
     return;
   }
   const saved = localStorage.getItem('hs-prx-theme');
   if (saved === 'dark' || saved === 'light') {
-    document.documentElement.setAttribute('data-theme', saved);
+    applyThemeLocal(saved, true, false);
   }
 }
 
@@ -93,13 +150,42 @@ function isDarkMode() {
 }
 
 function toggleTheme() {
-  const next = isDarkMode() ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
-  try { localStorage.setItem('hs-prx-theme', next); } catch {}
-  requestAnimationFrame(drawFlowLines);
+  applyThemeLocal(isDarkMode() ? 'light' : 'dark', true);
 }
 
 initTheme();
+
+// Configure shell visibility immediately before first paint.
+if (IS_POPOVER) {
+  document.body.classList.add('is-popover');
+  document.getElementById('popoverShell').classList.remove('hidden');
+  document.getElementById('appShell').classList.add('hidden');
+} else {
+  document.getElementById('popoverShell').classList.add('hidden');
+  document.getElementById('appShell').classList.remove('hidden');
+}
+
+// WebKit-safe switch helper: keeps both `.checked` and parent `.switch.is-on` in sync.
+function setSwitch(el, checked) {
+  if (!el) return;
+  const val = !!checked;
+  el.checked = val;
+  if (val) {
+    el.setAttribute('checked', '');
+  } else {
+    el.removeAttribute('checked');
+  }
+  const wrap = el.closest('.switch');
+  if (wrap) wrap.classList.toggle('is-on', val);
+}
+
+document.addEventListener('change', e => {
+  const inp = e.target;
+  if (inp && inp.type === 'checkbox') {
+    const wrap = inp.closest('.switch');
+    if (wrap) wrap.classList.toggle('is-on', !!inp.checked);
+  }
+});
 
 function t(key) {
   return TEXT[key] || key;
@@ -113,13 +199,12 @@ function esc(str) {
 
 function toast(msg) {
   const el = document.getElementById('toast');
+  if (!el) return;
   el.textContent = msg;
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
 }
-
-const API_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
 
 async function api(method, path, body) {
   const opts = { method, headers: {} };
@@ -155,17 +240,63 @@ function latencyTierClass(ms, failed) {
   return 'down';
 }
 
-function formatDualLatencyInline(h) {
+function speedTierClass(mbps, failed) {
+  if (failed) return 'down';
+  if (!mbps || mbps <= 0) return '';
+  if (mbps >= 30) return 'ok';
+  if (mbps >= 8) return 'warn';
+  return 'down';
+}
+
+function fmtSpeed(mbps) {
+  if (!mbps || mbps <= 0) return '待测';
+  if (mbps >= 100) return `${mbps.toFixed(0)} Mbps`;
+  return `${mbps.toFixed(1)} Mbps`;
+}
+
+function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let val = n;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  if (idx === 0) return `${Math.round(val)} B`;
+  if (val >= 100) return `${val.toFixed(0)} ${units[idx]}`;
+  if (val >= 10) return `${val.toFixed(1)} ${units[idx]}`;
+  return `${val.toFixed(2)} ${units[idx]}`;
+}
+
+function fmtBytesCompact(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '0B';
+  const units = ['B', 'K', 'M', 'G', 'T'];
+  let idx = 0;
+  let val = n;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  if (idx === 0 || val >= 10) return `${Math.round(val)}${units[idx]}`;
+  return `${val.toFixed(1)}${units[idx]}`;
+}
+
+function fmtRate(bps) {
+  return `${fmtBytes(bps)}/s`;
+}
+
+function fmtNodeTooltip(h) {
   const parts = [];
-  if (h.latency_ms > 0) {
-    parts.push(`真实 ${h.latency_ms}ms`);
-  }
-  if (h.tcp_ping_ms > 0) {
-    parts.push(`TCP ${h.tcp_ping_ms}ms`);
-  } else if (h.tcp_ping_error) {
-    parts.push('TCP 不通');
-  }
-  return parts.join(' / ');
+  if (h.latency_ms > 0) parts.push(`真实延迟：${h.latency_ms} ms`);
+  else if (h.last_error) parts.push(`真实延迟：失败（${h.last_error}）`);
+  if (h.tcp_ping_ms > 0) parts.push(`TCP Ping：${h.tcp_ping_ms} ms`);
+  else if (h.tcp_ping_error) parts.push(`TCP Ping：失败（${h.tcp_ping_error}）`);
+  if (h.speed_mbps > 0) parts.push(`真实速度：${fmtSpeed(h.speed_mbps)}`);
+  else if (h.speed_error) parts.push(`真实速度：失败（${h.speed_error}）`);
+  return parts.join(' · ') || '点击切换为当前出口节点';
 }
 
 function fmtTime(iso) {
@@ -195,31 +326,183 @@ function buildModeLabel(mode) {
   return '命令行版';
 }
 
+function stepLabel(step) {
+  if (step === 'real') return '真实延迟';
+  if (step === 'tcp') return 'TCP Ping';
+  if (step === 'speed') return '真实速度';
+  return '检测中';
+}
+
+function switchTab(tab) {
+  if (IS_POPOVER) {
+    openStandaloneWindow(tab);
+    return;
+  }
+  const btn = document.querySelector(`#navTabs .tab[data-tab="${tab}"]`);
+  if (!btn) return;
+  activeTab = tab;
+  document.querySelectorAll('#navTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + activeTab));
+  if (activeTab === 'ports') {
+    drawFlowLines();
+    requestAnimationFrame(drawFlowLines);
+  }
+  if (activeTab === 'stats') {
+    refreshStats(true);
+  }
+  if (activeTab === 'system') {
+    refreshDaemonStatus();
+    refreshNotifyPermission();
+  }
+}
+
+window.hsprxNavigateTab = switchTab;
+window.hsprxApplyTheme = mode => applyThemeLocal(mode, false);
+window.hsprxOnPopoverShow = () => {
+  refresh().catch(() => {});
+};
+window.hsprxOnWindowShow = () => {
+  refresh().then(() => {
+    if (activeTab === 'ports') drawFlowLines();
+    if (activeTab === 'stats') refreshStats(true);
+  }).catch(() => {});
+};
+
+// ============================================================
+// Menu Bar Popover Renderer (Magpie-inspired compact view)
+// ============================================================
+function renderPopover() {
+  if (!status || !IS_POPOVER) return;
+
+  const hasCrit = !!(status.critical_down && status.critical_down.length > 0);
+  const running = !!status.core.running;
+  const nodes = status.nodes || [];
+  const eps = status.endpoints || [];
+  const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
+  const st = status.stats || {};
+
+  document.getElementById('popCoreDot').className = 'dot ' + (running ? (hasCrit ? 'down' : 'ok') : '');
+  document.getElementById('popCoreState').textContent = running ? (hasCrit ? '节点故障' : '运行中') : '已停止';
+
+  const critBar = document.getElementById('popCriticalBar');
+  if (hasCrit) {
+    critBar.classList.remove('hidden');
+    document.getElementById('popCriticalText').textContent = t('msg.criticalPrefix') + status.critical_down.join('、');
+  } else {
+    critBar.classList.add('hidden');
+  }
+
+  setSwitch(document.getElementById('popCoreSwitch'), running);
+  const coreVer = status.core.version ? `sing-box ${status.core.version}` : (running ? '内核运行中' : '内核已停止');
+  document.getElementById('popServiceSub').textContent = `${coreVer} · ${healthyNodes}/${nodes.length} 节点在线`;
+
+  document.getElementById('popTodayTotal').textContent = fmtBytes(st.today_total || 0);
+  document.getElementById('popTodaySplit').textContent = `↑${fmtBytesCompact(st.today_upload || 0)} ↓${fmtBytesCompact(st.today_download || 0)}`;
+  document.getElementById('popLiveRate').textContent = `↓ ${fmtRate(st.down_bps || 0)}`;
+  document.getElementById('popActiveConns').textContent = `↑${fmtBytesCompact(st.up_bps || 0)}/s · ${st.active_connections || 0}连接`;
+  document.getElementById('popRouteMode').textContent = t('routing.' + status.routing.mode);
+
+  // Mini 14-day heatmap
+  const mini = Array.isArray(st.recent_heatmap) ? st.recent_heatmap : [];
+  const days = st.active_days || 0;
+  const streak = st.current_streak_days || 0;
+  document.getElementById('popHeatMeta').textContent = days > 0 ? `活跃 ${days} 天 · 连续 ${streak} 天 ›` : '查看统计 ›';
+  const heatEl = document.getElementById('popMiniHeat');
+  if (mini.length) {
+    heatEl.innerHTML = mini.map(c => {
+      const tip = `${c.date}：${fmtBytes(c.total_bytes)}（↑ ${fmtBytes(c.upload_bytes)} / ↓ ${fmtBytes(c.download_bytes)}）`;
+      return `<div class="pop-mini-cell lvl-${c.level || 0}" title="${esc(tip)}"></div>`;
+    }).join('');
+  } else {
+    heatEl.innerHTML = Array.from({ length: 14 }, () => `<div class="pop-mini-cell lvl-0"></div>`).join('');
+  }
+
+  // Ports & bound nodes (ONLY real proxy latency shown by default!)
+  const nodeById = {};
+  nodes.forEach(n => { nodeById[n.node.id] = n; });
+
+  const portsWrap = document.getElementById('popPortsWrap');
+  const enabledEps = eps.filter(e => e.endpoint.enabled);
+  const showEps = enabledEps.length ? enabledEps : eps;
+  if (!showEps.length) {
+    portsWrap.innerHTML = `<div class="surface empty">暂无代理端口</div>`;
+  } else {
+    portsWrap.innerHTML = showEps.map(item => {
+      const ep = item.endpoint;
+      const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
+      const rawHost = isLan ? '127.0.0.1' : ep.listen;
+      const hostForCopy = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
+      const authPrefix = ep.auth?.enabled ? `${encodeURIComponent(ep.auth.username)}:<密码>@` : '';
+      const httpUrl = `http://${authPrefix}${hostForCopy}:${ep.port}`;
+      const socksUrl = `socks5h://${authPrefix}${hostForCopy}:${ep.port}`;
+      const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
+      const boundIds = ep.node_ids || [];
+
+      const rows = boundIds.map((nid, idx) => {
+        const nr = nodeById[nid];
+        if (!nr) return '';
+        const isActive = item.active_node_id === nid && !item.all_down;
+        const isDown = nr.health.status === 'down';
+        const realMS = nr.health.latency_ms || 0;
+        const latText = realMS > 0 ? `${realMS} ms` : (isDown ? '故障' : '—');
+        const latCls = latencyTierClass(realMS, isDown);
+        const leadDot = isActive ? 'dot ok' : (isDown ? 'dot down' : 'dot ring');
+        return `
+          <div class="pop-node-row ${isActive ? 'is-active' : ''}" data-pop-select-ep="${esc(ep.id)}" data-pop-select-node="${esc(nid)}" title="${esc(fmtNodeTooltip(nr.health))}">
+            <div class="pop-node-left">
+              <span class="${leadDot}"></span>
+              <span class="mono muted small">#${idx + 1}</span>
+              <span class="pop-node-name">${esc(nr.node.name)}</span>
+            </div>
+            <div class="pop-node-right">
+              ${isActive ? '<span class="pop-active-tag">当前</span>' : ''}
+              <span class="pop-lat mono ${latCls}">${esc(latText)}</span>
+            </div>
+          </div>`;
+      }).join('');
+
+      return `
+        <div class="surface pop-port-card">
+          <div class="pop-port-head">
+            <div class="pop-port-title">
+              <span class="dot ${dCls}"></span>
+              <span>${esc(ep.name)}</span>
+              <span class="pop-port-addr mono">${esc(ep.listen)}:${ep.port}</span>
+            </div>
+            <div class="pop-port-copy">
+              ${ep.protocol !== 'socks5' ? `<button type="button" class="copy-pill" data-copy="${esc(httpUrl)}" title="复制 HTTP 代理地址">HTTP</button>` : ''}
+              ${ep.protocol !== 'http' ? `<button type="button" class="copy-pill" data-copy="${esc(socksUrl)}" title="复制 SOCKS5 代理地址">S5</button>` : ''}
+            </div>
+          </div>
+          ${rows || `<div class="empty" style="padding:14px;">${esc(t('ports.noNodes'))}</div>`}
+        </div>`;
+    }).join('');
+  }
+
+  document.getElementById('popVersionText').textContent = `v${status.version || '—'}`;
+  const us = status.update_state || {};
+  const updPill = document.getElementById('popUpdatePill');
+  if (us.app_has_update && us.app_latest) {
+    updPill.textContent = `新版 v${us.app_latest}`;
+    updPill.classList.remove('hidden');
+  } else {
+    updPill.classList.add('hidden');
+  }
+}
+
+// ============================================================
+// Main Window Renderers
+// ============================================================
 function renderDesktopChrome() {
   const desk = status.desktop || { popover_mode: true, hide_dock_icon: true, hide_menu_bar_icon: false, hide_status_bar: false };
   const shell = document.getElementById('appShell');
   shell.classList.toggle('hide-status-bar', !!desk.hide_status_bar);
 
-  const winBtn = document.getElementById('windowModeBtn');
-  if (status.build_mode === 'desktop' && status.os === 'darwin') {
-    winBtn.classList.remove('hidden');
-    if (desk.popover_mode && !desk.hide_menu_bar_icon) {
-      winBtn.dataset.mode = 'popover';
-      winBtn.title = '弹出为独立窗口';
-    } else {
-      winBtn.dataset.mode = 'window';
-      winBtn.title = '吸附到顶部菜单栏';
-    }
-  } else {
-    winBtn.classList.add('hidden');
-  }
+  setSwitch(document.getElementById('deskPopoverChk'), !!desk.popover_mode);
+  setSwitch(document.getElementById('deskHideDockChk'), !!desk.hide_dock_icon);
+  setSwitch(document.getElementById('deskHideMenuBarChk'), !!desk.hide_menu_bar_icon);
+  setSwitch(document.getElementById('deskHideStatusBarChk'), !!desk.hide_status_bar);
 
-  document.getElementById('deskPopoverChk').checked = !!desk.popover_mode;
-  document.getElementById('deskHideDockChk').checked = !!desk.hide_dock_icon;
-  document.getElementById('deskHideMenuBarChk').checked = !!desk.hide_menu_bar_icon;
-  document.getElementById('deskHideStatusBarChk').checked = !!desk.hide_status_bar;
-
-  // 隐藏顶部菜单栏图标时，自动禁用“吸附顶部菜单栏”和“隐藏程序坞”，防止找不到入口
   document.getElementById('deskPopoverChk').disabled = !!desk.hide_menu_bar_icon;
   document.getElementById('deskHideDockChk').disabled = !!desk.hide_menu_bar_icon;
 }
@@ -227,6 +510,11 @@ function renderDesktopChrome() {
 function renderAll() {
   if (!status) return;
   document.documentElement.lang = 'zh-CN';
+
+  if (IS_POPOVER) {
+    renderPopover();
+    return;
+  }
 
   renderDesktopChrome();
 
@@ -236,7 +524,7 @@ function renderAll() {
   document.getElementById('coreVer').textContent = status.core.running
     ? (status.core.version ? `sing-box ${status.core.version}` : t('core.running'))
     : t('core.stopped');
-  document.getElementById('corePowerSwitch').checked = !!status.core.running;
+  setSwitch(document.getElementById('corePowerSwitch'), !!status.core.running);
   document.getElementById('routeQuickBtn').textContent = t('routing.' + status.routing.mode);
 
   const flowLiveDot = document.getElementById('flowLiveDot');
@@ -263,6 +551,10 @@ function renderAll() {
   renderDNSProviders();
   if (status.notification_permission) renderNotifyPermission(status.notification_permission);
   renderEvents();
+
+  if (activeTab === 'stats') {
+    refreshStats(false);
+  }
 }
 
 function renderPorts() {
@@ -322,25 +614,25 @@ function renderPorts() {
       <span class="flow-hub-pill">${esc(t('ports.inOrder'))}</span>
     </div>`;
 
+  // 第一状态页默认仅显示真实延迟（清晰不截断；完整三项指标见悬停提示或「节点」页）
   const nodeRowsHtml = boundIds.map((nid, idx) => {
     const nr = nodeById[nid];
     if (!nr) return '';
     const isActive = focused.active_node_id === nid && !focused.all_down;
     const isDown = nr.health.status === 'down';
-    const dual = formatDualLatencyInline(nr.health);
+    const realMS = nr.health.latency_ms || 0;
+    const realStr = realMS > 0 ? `${realMS} ms` : '';
     let stateText = t('ports.standby');
     if (isActive) {
-      stateText = dual ? `${t('ports.serving')} · ${dual}` : t('ports.serving');
+      stateText = realStr ? `${t('ports.serving')} · ${realStr}` : t('ports.serving');
     } else if (isDown) {
-      const tcpInfo = nr.health.tcp_ping_ms > 0 ? `TCP ${nr.health.tcp_ping_ms} ms` : (nr.health.tcp_ping_error ? 'TCP 不通' : '');
-      const reason = nr.health.last_error || tcpInfo;
-      stateText = reason ? `${t('ports.down')} · ${reason}` : t('ports.down');
-    } else if (dual) {
-      stateText = `${t('ports.standby')} · ${dual}`;
+      stateText = nr.health.last_error ? `${t('ports.down')} · ${nr.health.last_error}` : t('ports.down');
+    } else if (realStr) {
+      stateText = `${t('ports.standby')} · ${realStr}`;
     }
     const leadDot = isActive ? 'dot ink' : (isDown ? 'dot down' : 'dot ring');
     return `
-      <div class="flow-node-row ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}" data-select-ep="${esc(fep.id)}" data-select-node="${esc(nid)}" data-flow-node="${esc(nid)}" data-flow-state="${isActive ? 'active' : (isDown ? 'down' : 'idle')}">
+      <div class="flow-node-row ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}" data-select-ep="${esc(fep.id)}" data-select-node="${esc(nid)}" data-flow-node="${esc(nid)}" data-flow-state="${isActive ? 'active' : (isDown ? 'down' : 'idle')}" title="${esc(fmtNodeTooltip(nr.health))}">
         <div class="flow-node-left">
           <span class="${leadDot}"></span>
           <span class="flow-node-rank mono">#${idx + 1}</span>
@@ -372,13 +664,13 @@ function renderPorts() {
   if (focused.all_down) {
     leadLine = `${fep.name} (:${fep.port}) · ${t('ports.allDown')}`;
   } else if (activeNr) {
-    const dual = formatDualLatencyInline(activeNr.health);
-    const l = dual ? `（${dual}）` : '';
+    const l = activeNr.health.latency_ms > 0 ? `（${activeNr.health.latency_ms} ms）` : '';
     leadLine = `${fep.name} (:${fep.port}) 当前由 ${activeNr.node.name}${l} 承载流量`;
   }
   const evs = (status.recent_events || []).slice(0, 3);
   const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
   const downPorts = eps.filter(e => e.all_down).length;
+  const stSummary = status.stats || {};
 
   document.getElementById('flowFoot').innerHTML = `
     <div class="flow-trace">
@@ -399,10 +691,15 @@ function renderPorts() {
         <div class="metric-val mono">${healthyNodes}/${nodes.length}</div>
         <div class="metric-lbl">${esc(t('ports.metricHealthy'))}</div>
       </div>
+      ${downPorts > 0 ? `
       <div>
-        <div class="metric-val mono ${downPorts > 0 ? 'down' : ''}">${downPorts}</div>
+        <div class="metric-val mono down">${downPorts}</div>
         <div class="metric-lbl">${esc(t('ports.metricDown'))}</div>
-      </div>
+      </div>` : `
+      <div>
+        <div class="metric-val mono">${esc(fmtBytes(stSummary.today_total || 0))}</div>
+        <div class="metric-lbl">${esc(t('ports.metricToday'))}</div>
+      </div>`}
     </div>`;
 
   document.getElementById('portsList').innerHTML = eps.map(item => {
@@ -446,7 +743,7 @@ function renderPorts() {
           ${ep.protocol !== 'http' ? `<button class="copy-pill" data-copy="${esc(socksUrl)}" title="复制 SOCKS5 代理地址（防 DNS 泄露）">SOCKS5</button>` : ''}
           <button class="ghost-text" data-edit-ep="${esc(ep.id)}">${esc(t('action.edit'))}</button>
           <button class="ghost-text danger" data-del-ep="${esc(ep.id)}">${esc(t('action.delete'))}</button>
-          <label class="switch" data-stop-prop="1" title="启用 / 停用该代理端口">
+          <label class="switch ${ep.enabled ? 'is-on' : ''}" data-stop-prop="1" title="启用 / 停用该代理端口">
             <input type="checkbox" data-toggle-ep="${esc(ep.id)}" ${ep.enabled ? 'checked' : ''} />
             <span class="switch-track"></span>
           </label>
@@ -454,10 +751,12 @@ function renderPorts() {
       </div>`;
   }).join('');
 
+  drawFlowLines();
   requestAnimationFrame(drawFlowLines);
 }
 
 function drawFlowLines() {
+  if (IS_POPOVER) return;
   const stage = document.getElementById('flowStage');
   const svg = document.getElementById('flowSvg');
   const hub = document.getElementById('flowHub');
@@ -512,11 +811,40 @@ function drawFlowLines() {
 }
 
 window.addEventListener('resize', () => requestAnimationFrame(drawFlowLines));
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !IS_POPOVER && activeTab === 'ports') {
+    drawFlowLines();
+  }
+});
+if (typeof ResizeObserver !== 'undefined') {
+  const stageEl = document.getElementById('flowStage');
+  if (stageEl) {
+    new ResizeObserver(() => drawFlowLines()).observe(stageEl);
+  }
+}
 
 function renderNodes() {
   const wrap = document.getElementById('nodesList');
   const list = status.nodes || [];
   const eps = status.endpoints || [];
+  const prog = status.probe_progress || {};
+
+  // Update batch progress bar & cancel button
+  const progBar = document.getElementById('probeProgressBar');
+  const cancelBtn = document.getElementById('nodesProbeCancelBtn');
+  if (prog.active && prog.total > 0) {
+    progBar.classList.remove('hidden');
+    cancelBtn.classList.remove('hidden');
+    const curNum = Math.min(prog.completed + 1, prog.total);
+    document.getElementById('probeProgressText').textContent =
+      `正在逐一测试：${prog.current_node || prog.current_node_id} · ${stepLabel(prog.current_step)}…`;
+    document.getElementById('probeProgressCount').textContent = `${curNum} / ${prog.total}`;
+    const pct = Math.round(((prog.completed + 0.35) / prog.total) * 100);
+    document.getElementById('probeProgressFill').style.width = `${Math.min(pct, 96)}%`;
+  } else {
+    progBar.classList.add('hidden');
+    cancelBtn.classList.add('hidden');
+  }
 
   if (!list.length) {
     wrap.innerHTML = `<div class="empty">${esc(t('nodes.empty'))}</div>`;
@@ -529,13 +857,27 @@ function renderNodes() {
     const isDown = h.status === 'down';
     const realFailed = isDown || (h.latency_ms === 0 && !!h.last_error);
     const tcpFailed = h.tcp_ping_ms === 0 && !!h.tcp_ping_error;
+    const spdFailed = h.speed_mbps === 0 && !!h.speed_error;
 
-    const realText = h.latency_ms > 0 ? `${h.latency_ms} ms` : (realFailed ? '故障' : '—');
-    const tcpText = h.tcp_ping_ms > 0 ? `${h.tcp_ping_ms} ms` : (tcpFailed ? '不通' : '—');
-    const realCls = latencyTierClass(h.latency_ms, realFailed);
-    const tcpCls = latencyTierClass(h.tcp_ping_ms, tcpFailed);
+    const testingReal = activeNodeTests.has(`${n.id}:real`) || (prog.active && prog.current_node_id === n.id && prog.current_step === 'real');
+    const testingTcp = activeNodeTests.has(`${n.id}:tcp`) || (prog.active && prog.current_node_id === n.id && prog.current_step === 'tcp');
+    const testingSpd = activeNodeTests.has(`${n.id}:speed`) || (prog.active && prog.current_node_id === n.id && prog.current_step === 'speed');
+    const testingAll = activeNodeTests.has(`${n.id}:all`);
 
-    const errNotes = [h.last_error, (!h.last_error || h.last_error !== h.tcp_ping_error) ? h.tcp_ping_error : ''].filter(Boolean).join(' · ');
+    const realText = testingReal ? '测试中…' : (h.latency_ms > 0 ? `${h.latency_ms} ms` : (realFailed ? '故障' : '待测'));
+    const tcpText = testingTcp ? '测试中…' : (h.tcp_ping_ms > 0 ? `${h.tcp_ping_ms} ms` : (tcpFailed ? '不通' : '待测'));
+    const spdText = testingSpd ? '测速中…' : (h.speed_mbps > 0 ? fmtSpeed(h.speed_mbps) : (spdFailed ? '失败' : '待测'));
+
+    const realCls = testingReal ? 'testing' : latencyTierClass(h.latency_ms, realFailed);
+    const tcpCls = testingTcp ? 'testing' : latencyTierClass(h.tcp_ping_ms, tcpFailed);
+    const spdCls = testingSpd ? 'testing' : speedTierClass(h.speed_mbps, spdFailed);
+
+    const errNotes = [
+      h.last_error,
+      (!h.last_error || h.last_error !== h.tcp_ping_error) ? h.tcp_ping_error : '',
+      h.speed_error && h.speed_error !== h.last_error ? `速度：${h.speed_error}` : ''
+    ].filter(Boolean).join(' · ');
+
     const subMeta = [
       `${n.server}:${n.port}`,
       n.sni && n.sni !== n.server ? `SNI:${n.sni}` : '',
@@ -566,21 +908,222 @@ function renderNodes() {
         </div>
         <div class="row-trailing">
           <div class="latency-group mono">
-            <span class="lat-pill ${realCls}" title="经 AnyTLS 节点转发访问探测地址的端到端真实代理延迟${h.last_error ? '：' + h.last_error : ''}">
+            <button type="button" class="lat-pill clickable ${realCls}" data-probe-node="${esc(n.id)}" data-probe-mode="real" title="点击单独测试真实代理延迟${h.last_error ? '（上次错误：' + h.last_error + '）' : ''}">
               <span class="lat-k">真实</span>${esc(realText)}
-            </span>
-            <span class="lat-pill ${tcpCls}" title="本机直连节点服务器端口的 TCP 握手延迟${h.tcp_ping_error ? '：' + h.tcp_ping_error : ''}">
+            </button>
+            <button type="button" class="lat-pill clickable ${tcpCls}" data-probe-node="${esc(n.id)}" data-probe-mode="tcp" title="点击单独测试直连 TCP Ping 延迟${h.tcp_ping_error ? '（上次错误：' + h.tcp_ping_error + '）' : ''}">
               <span class="lat-k">TCP</span>${esc(tcpText)}
-            </span>
+            </button>
+            <button type="button" class="lat-pill clickable ${spdCls}" data-probe-node="${esc(n.id)}" data-probe-mode="speed" title="点击单独测试真实下载速度${h.speed_error ? '（上次错误：' + h.speed_error + '）' : ''}">
+              <span class="lat-k">速度</span>${esc(spdText)}
+            </button>
           </div>
-          <button class="ghost-text" data-probe-node="${esc(n.id)}" title="测试真实延迟与 TCP Ping">${esc(t('nodes.probe'))}</button>
-          <button class="ghost-text" data-uri-node="${esc(n.id)}" title="复制 anytls:// 节点链接">${esc(t('nodes.copyUri'))}</button>
-          <button class="ghost-text" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
-          <button class="ghost-text danger" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
-          <span class="chev" aria-hidden="true">›</span>
+          <button type="button" class="ghost-text" data-probe-node="${esc(n.id)}" data-probe-mode="all" ${testingAll ? 'disabled' : ''} title="依次测试真实延迟、TCP Ping 与真实速度">${testingAll ? '全测中…' : esc(t('nodes.probeAll'))}</button>
+          <button type="button" class="ghost-text" data-uri-node="${esc(n.id)}" title="复制 anytls:// 节点链接">${esc(t('nodes.copyUri'))}</button>
+          <button type="button" class="ghost-text" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
+          <button type="button" class="ghost-text danger" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
         </div>
       </div>`;
   }).join('');
+}
+
+// ============================================================
+// Statistics & Usage Heatmap View
+// ============================================================
+async function refreshStats(force = false) {
+  if (IS_POPOVER) return;
+  const now = Date.now();
+  if (!force && (statsFetchPending || now - lastStatsFetchAt < 1800)) return;
+  statsFetchPending = true;
+  try {
+    statsReport = await api('GET', '/api/stats');
+    lastStatsFetchAt = Date.now();
+    renderStats();
+  } catch {}
+  finally {
+    statsFetchPending = false;
+  }
+}
+
+const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function renderStats() {
+  if (!statsReport || IS_POPOVER) return;
+  const r = statsReport;
+
+  document.getElementById('statsLiveStrip').textContent = `↑ ${fmtRate(r.up_bps)} · ↓ ${fmtRate(r.down_bps)}`;
+  document.getElementById('stTodayTotal').textContent = fmtBytes(r.today_total);
+  document.getElementById('stTodaySplit').textContent = `↑ ${fmtBytes(r.today_upload)} · ↓ ${fmtBytes(r.today_download)}`;
+  document.getElementById('st30dTotal').textContent = fmtBytes(r.last_30d_bytes);
+  document.getElementById('st7dSub').textContent = `近 7 天 ${fmtBytes(r.last_7d_bytes)}`;
+  document.getElementById('stAllTotal').textContent = fmtBytes(r.total_bytes);
+  document.getElementById('stConnsSub').textContent = `累计 ${r.total_connections || 0} 连接 · 当前 ${r.active_connections || 0} 活跃`;
+  document.getElementById('stActiveDays').textContent = `${r.active_days || 0} 天`;
+  document.getElementById('stStreakMem').textContent = `连续 ${r.current_streak_days || 0} 天 · 内核内存 ${r.memory_bytes > 0 ? fmtBytes(r.memory_bytes) : '—'}`;
+
+  // 26-week usage heatmap
+  const peakEl = document.getElementById('stHeatmapPeak');
+  peakEl.textContent = r.peak_day_bytes > 0 ? `峰值 ${r.peak_day_date} · ${fmtBytes(r.peak_day_bytes)}` : '暂无用量记录，经代理上网后自动生成热力图';
+
+  const cells = Array.isArray(r.heatmap) ? r.heatmap : [];
+  const totalCols = Math.ceil(cells.length / 7);
+  const monthLabels = new Array(totalCols).fill('');
+  let prevMonth = '';
+  for (let col = 0; col < totalCols; col++) {
+    const c = cells[col * 7];
+    if (c && c.date) {
+      const m = c.date.slice(0, 7);
+      if (m !== prevMonth) {
+        monthLabels[col] = `${Number(c.date.slice(5, 7))}月`;
+        prevMonth = m;
+      }
+    }
+  }
+  document.getElementById('heatmapMonths').innerHTML = monthLabels.map(lbl => `<span>${esc(lbl)}</span>`).join('');
+
+  const padEnd = totalCols * 7 - cells.length;
+  const tilesHtml = cells.map((c, idx) =>
+    `<div class="heatmap-tile lvl-${c.level || 0}" data-heat-idx="${idx}"></div>`
+  ).join('') + Array.from({ length: padEnd }, () => `<div class="heatmap-tile is-empty-pad"></div>`).join('');
+  document.getElementById('heatmapGrid').innerHTML = tilesHtml;
+
+  // Live 2-minute speed sparkline SVG
+  const live = Array.isArray(r.live) ? r.live : [];
+  document.getElementById('stCurDown').textContent = fmtRate(r.down_bps);
+  document.getElementById('stCurUp').textContent = fmtRate(r.up_bps);
+
+  let maxBps = 1024;
+  live.forEach(pt => {
+    if (pt.down_bps > maxBps) maxBps = pt.down_bps;
+    if (pt.up_bps > maxBps) maxBps = pt.up_bps;
+  });
+  document.getElementById('stSpeedPeak').textContent = live.some(pt => pt.down_bps > 0 || pt.up_bps > 0)
+    ? `峰值 ${fmtRate(maxBps)}`
+    : '等待流量';
+
+  const svg = document.getElementById('liveSparkSvg');
+  const W = 420, H = 118, padT = 10, padB = 8;
+  const plotH = H - padT - padB;
+  const pts = live.length >= 2 ? live : [{ down_bps: 0, up_bps: 0 }, { down_bps: r.down_bps || 0, up_bps: r.up_bps || 0 }];
+  const stepX = W / Math.max(pts.length - 1, 1);
+
+  const downCoords = pts.map((p, i) => [i * stepX, padT + plotH * (1 - (p.down_bps || 0) / maxBps)]);
+  const upCoords = pts.map((p, i) => [i * stepX, padT + plotH * (1 - (p.up_bps || 0) / maxBps)]);
+  const toLine = arr => arr.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+  const downLine = toLine(downCoords);
+  const upLine = toLine(upCoords);
+  const downArea = `${downLine} L${W},${H - padB} L0,${H - padB} Z`;
+
+  svg.innerHTML = `
+    <defs>
+      <linearGradient id="hsSparkDownGrad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="var(--spark-down)" stop-opacity="0.24"/>
+        <stop offset="100%" stop-color="var(--spark-down)" stop-opacity="0.01"/>
+      </linearGradient>
+    </defs>
+    <line x1="0" y1="${(padT + plotH * 0.5).toFixed(1)}" x2="${W}" y2="${(padT + plotH * 0.5).toFixed(1)}" stroke="var(--divider)" stroke-dasharray="3 3" stroke-width="1"/>
+    <path d="${downArea}" fill="url(#hsSparkDownGrad)"/>
+    <path d="${downLine}" fill="none" stroke="var(--spark-down)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="${upLine}" fill="none" stroke="var(--spark-up)" stroke-width="1.35" stroke-dasharray="4 3" stroke-linejoin="round" stroke-linecap="round"/>`;
+
+  // 24-hour distribution bars
+  const hourly = Array.isArray(r.hourly) ? r.hourly : [];
+  let maxHour = 0;
+  hourly.forEach(h => { if (h.total_bytes > maxHour) maxHour = h.total_bytes; });
+  document.getElementById('stHourlyPeak').textContent = maxHour > 0 ? `单小时峰值 ${fmtBytes(maxHour)}` : '近 24 小时无流量';
+  document.getElementById('hourlyBars').innerHTML = hourly.map((h, idx) => {
+    const pct = maxHour > 0 ? Math.max(h.total_bytes > 0 ? 8 : 3, Math.round((h.total_bytes / maxHour) * 100)) : 3;
+    const showLbl = idx % 6 === 0 || idx === hourly.length - 1;
+    const tip = `${h.label}：${fmtBytes(h.total_bytes)}（↑ ${fmtBytes(h.upload_bytes)} / ↓ ${fmtBytes(h.download_bytes)}）`;
+    return `
+      <div class="hour-col" title="${esc(tip)}">
+        <div class="hour-bar ${h.total_bytes > 0 ? '' : 'is-zero'}" style="height:${pct}%"></div>
+        <span class="hour-lbl mono">${showLbl ? esc(h.label.slice(0, 2)) : ''}</span>
+      </div>`;
+  }).join('');
+
+  // Proxy vs Direct split
+  const proxyB = r.proxy_bytes || 0;
+  const directB = r.direct_bytes || 0;
+  const splitTot = proxyB + directB;
+  if (splitTot > 0) {
+    const pPct = Math.round((proxyB / splitTot) * 100);
+    document.getElementById('stProxyRatioText').textContent = `代理 ${pPct}%（${fmtBytes(proxyB)}） · 直连 ${100 - pPct}%（${fmtBytes(directB)}）`;
+    document.getElementById('stProxyRatioBar').style.width = `${pPct}%`;
+  } else {
+    document.getElementById('stProxyRatioText').textContent = '暂无分流流量';
+    document.getElementById('stProxyRatioBar').style.width = '0%';
+  }
+
+  // Node usage ranking
+  const nodeList = Array.isArray(r.nodes) ? r.nodes : [];
+  const nodeMax = nodeList.length ? Math.max(nodeList[0].total_bytes, 1) : 1;
+  document.getElementById('statsNodeRank').innerHTML = nodeList.length
+    ? nodeList.slice(0, 8).map(n => {
+        const pct = Math.max(3, Math.round((n.total_bytes / nodeMax) * 100));
+        return `
+          <div class="rank-item">
+            <div class="rank-top">
+              <span class="rank-name">${esc(n.node_name || n.node_id)}</span>
+              <span class="rank-val mono">${esc(fmtBytes(n.total_bytes))} · ${n.connections} 次</span>
+            </div>
+            <div class="rank-track"><div class="rank-fill" style="width:${pct}%"></div></div>
+          </div>`;
+      }).join('')
+    : `<div class="empty" style="padding:18px;">暂无节点代理用量记录</div>`;
+
+  // Endpoint usage ranking
+  const epList = Array.isArray(r.endpoints) ? r.endpoints : [];
+  const epMax = epList.length ? Math.max(epList[0].total_bytes, 1) : 1;
+  document.getElementById('statsEpRank').innerHTML = epList.length
+    ? epList.slice(0, 8).map(e => {
+        const pct = Math.max(3, Math.round((e.total_bytes / epMax) * 100));
+        return `
+          <div class="rank-item">
+            <div class="rank-top">
+              <span class="rank-name">${esc(e.endpoint_name || e.endpoint_id)}</span>
+              <span class="rank-val mono">${esc(fmtBytes(e.total_bytes))} · ${e.connections} 次</span>
+            </div>
+            <div class="rank-track"><div class="rank-fill" style="width:${pct}%"></div></div>
+          </div>`;
+      }).join('')
+    : `<div class="empty" style="padding:18px;">暂无代理端口用量记录</div>`;
+}
+
+// Heatmap floating tooltip
+const heatTooltip = document.getElementById('heatTooltip');
+const heatmapGridEl = document.getElementById('heatmapGrid');
+if (heatmapGridEl && heatTooltip) {
+  heatmapGridEl.addEventListener('mousemove', e => {
+    const tile = e.target.closest('.heatmap-tile[data-heat-idx]');
+    if (!tile || !statsReport || !statsReport.heatmap) {
+      heatTooltip.classList.add('hidden');
+      return;
+    }
+    const c = statsReport.heatmap[Number(tile.dataset.heatIdx)];
+    if (!c) {
+      heatTooltip.classList.add('hidden');
+      return;
+    }
+    const wd = WEEKDAY_ZH[c.weekday] || '';
+    heatTooltip.innerHTML = `
+      <div class="mono" style="font-weight:600;">${esc(c.date)} · ${wd}</div>
+      <div class="mono">总用量：${esc(fmtBytes(c.total_bytes))}（${c.connections || 0} 次连接）</div>
+      <div class="mono" style="opacity:0.82;">↑ ${esc(fmtBytes(c.upload_bytes))} · ↓ ${esc(fmtBytes(c.download_bytes))}</div>`;
+    heatTooltip.classList.remove('hidden');
+    const pad = 14;
+    const tw = heatTooltip.offsetWidth || 190;
+    const th = heatTooltip.offsetHeight || 58;
+    let left = e.clientX + pad;
+    let top = e.clientY - th - 10;
+    if (left + tw > window.innerWidth - 10) left = e.clientX - tw - pad;
+    if (top < 8) top = e.clientY + pad;
+    heatTooltip.style.left = `${Math.max(8, left)}px`;
+    heatTooltip.style.top = `${Math.max(8, top)}px`;
+  });
+  heatmapGridEl.addEventListener('mouseleave', () => {
+    heatTooltip.classList.add('hidden');
+  });
 }
 
 function updateRuleCounts() {
@@ -595,7 +1138,7 @@ function renderRouting() {
     btn.classList.toggle('active', btn.dataset.mode === rt.mode);
   });
   document.getElementById('routeModeSub').textContent = t('routing.sub.' + rt.mode);
-  document.getElementById('bypassPrivateChk').checked = !!rt.bypass_private;
+  setSwitch(document.getElementById('bypassPrivateChk'), !!rt.bypass_private);
 
   const blAct = rt.blacklist_action || 'proxy';
   document.getElementById('blacklistActionSel').value = blAct;
@@ -620,7 +1163,7 @@ function renderSystem() {
   const ac = status.alert_config;
 
   document.getElementById('sysCoreVer').textContent = status.core.version || us.core_version || '—';
-  document.getElementById('coreAutoChk').checked = !!uc.core_auto_update;
+  setSwitch(document.getElementById('coreAutoChk'), !!uc.core_auto_update);
   document.getElementById('coreIntervalNum').value = uc.core_interval_hours || 24;
   const coreTimeText = fmtDateTime(us.core_updated_at || us.core_checked_at);
   const coreIsBundled = (status.core.binary_source || us.core_source) === 'bundled';
@@ -631,7 +1174,7 @@ function renderSystem() {
   );
 
   document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3 套`;
-  document.getElementById('rulesAutoChk').checked = !!uc.rules_auto_update;
+  setSwitch(document.getElementById('rulesAutoChk'), !!uc.rules_auto_update);
   document.getElementById('rulesIntervalNum').value = uc.rules_interval_hours || 24;
   const rulesTimeText = fmtDateTime(us.rules_updated_at || us.rules_checked_at);
   document.getElementById('rulesMetaLine').textContent = us.rules_error || (
@@ -645,10 +1188,10 @@ function renderSystem() {
   document.getElementById('hFailThr').value = hc.fail_threshold;
   document.getElementById('hRecThr').value = hc.recover_threshold;
   document.getElementById('hProbeUrl').value = hc.probe_url;
-  document.getElementById('hAutoRecover').checked = !!hc.auto_recover;
+  setSwitch(document.getElementById('hAutoRecover'), !!hc.auto_recover);
 
-  document.getElementById('aDesktopChk').checked = !!ac.desktop_notify;
-  document.getElementById('aCriticalChk').checked = !!ac.critical_popup;
+  setSwitch(document.getElementById('aDesktopChk'), !!ac.desktop_notify);
+  setSwitch(document.getElementById('aCriticalChk'), !!ac.critical_popup);
   document.getElementById('aWebhook').value = ac.webhook_url || '';
   document.getElementById('uMirror').value = uc.github_mirror || '';
 
@@ -656,10 +1199,10 @@ function renderSystem() {
   document.getElementById('dnsDirect').value = dns.direct_dns || 'local';
   document.getElementById('dnsStrategy').value = dns.strategy ?? 'prefer_ipv4';
   document.getElementById('dnsCacheCapNum').value = dns.cache_capacity || 8192;
-  document.getElementById('dnsAutoFailoverChk').checked = dns.auto_failover !== false;
-  document.getElementById('dnsOptimisticChk').checked = dns.optimistic_cache !== false;
-  document.getElementById('dnsHijackChk').checked = !!dns.hijack_dns;
-  document.getElementById('dnsResolveIPChk').checked = !!dns.resolve_for_ip_rules;
+  setSwitch(document.getElementById('dnsAutoFailoverChk'), dns.auto_failover !== false);
+  setSwitch(document.getElementById('dnsOptimisticChk'), dns.optimistic_cache !== false);
+  setSwitch(document.getElementById('dnsHijackChk'), !!dns.hijack_dns);
+  setSwitch(document.getElementById('dnsResolveIPChk'), !!dns.resolve_for_ip_rules);
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${buildModeLabel(status.build_mode)}`;
 }
 
@@ -746,7 +1289,7 @@ function renderDNSProviders() {
       latCls = latencyTierClass(srv.latency_ms, false);
     } else if (isDown) {
       latText = srv.last_error ? `异常 · ${srv.last_error}` : '探测失败';
-      latCls = 'bad';
+      latCls = 'down';
     }
     const canRemove = rows.length > 1;
     return `
@@ -908,14 +1451,17 @@ function showEndpointModal(ep) {
     enabled: true
   };
   const nodes = status.nodes || [];
-  const nodeBoxes = nodes.map(nr => `
+  const nodeBoxes = nodes.map(nr => {
+    const chk = (data.node_ids || []).includes(nr.node.id);
+    return `
     <div class="switch-row">
       <span>${esc(nr.node.name)} <span class="mono small muted">${esc(nr.node.server)}:${nr.node.port}</span></span>
-      <label class="switch">
-        <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${(data.node_ids || []).includes(nr.node.id) ? 'checked' : ''} />
+      <label class="switch ${chk ? 'is-on' : ''}">
+        <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${chk ? 'checked' : ''} />
         <span class="switch-track"></span>
       </label>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 
   openModal(isEdit ? t('modal.editPort') : t('modal.addPort'), `
     <form id="epForm" class="stack-sm">
@@ -936,11 +1482,11 @@ function showEndpointModal(ep) {
       </div>
       <div class="switch-row">
         <span>${esc(t('form.enabled'))}</span>
-        <label class="switch"><input type="checkbox" name="enabled" ${data.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
+        <label class="switch ${data.enabled ? 'is-on' : ''}"><input type="checkbox" name="enabled" ${data.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
       </div>
       <div class="switch-row">
         <span>${esc(t('form.authEnable'))}</span>
-        <label class="switch"><input type="checkbox" name="auth_enabled" id="epAuthChk" ${data.auth?.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
+        <label class="switch ${data.auth?.enabled ? 'is-on' : ''}"><input type="checkbox" name="auth_enabled" id="epAuthChk" ${data.auth?.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
       </div>
       <div class="form-grid ${data.auth?.enabled ? '' : 'hidden'}" id="epAuthFields">
         <label><span>${esc(t('form.username'))}</span><input type="text" name="auth_user" value="${esc(data.auth?.username || '')}" /></label>
@@ -1020,7 +1566,7 @@ function showNodeModal(node) {
       <label class="field"><span>${esc(t('form.alpn'))}</span><input type="text" name="alpn" class="mono" value="${esc((data.alpn || []).join(','))}" placeholder="h2,http/1.1" /></label>
       <div class="switch-row">
         <span>${esc(t('form.insecure'))}</span>
-        <label class="switch"><input type="checkbox" name="insecure" ${data.insecure ? 'checked' : ''} /><span class="switch-track"></span></label>
+        <label class="switch ${data.insecure ? 'is-on' : ''}"><input type="checkbox" name="insecure" ${data.insecure ? 'checked' : ''} /><span class="switch-track"></span></label>
       </div>
       ${!isEdit && eps.length ? `
         <label class="field"><span>${esc(t('form.bindTarget'))}</span>
@@ -1107,18 +1653,92 @@ function showImportModal() {
   });
 }
 
-// 导航与顶栏交互
+// ============================================================
+// Menu Bar Popover Event Wiring (Refresh / New Window / Settings)
+// ============================================================
+document.getElementById('popRefreshBtn').addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  btn.classList.add('is-spinning');
+  btn.disabled = true;
+  try {
+    await api('POST', '/api/nodes/probe', { mode: 'real' });
+    await refresh();
+    const list = (status && status.nodes) || [];
+    const okCount = list.filter(x => x.health.status === 'healthy').length;
+    toast(`已刷新：${okCount}/${list.length} 个节点在线`);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.classList.remove('is-spinning');
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('popOpenWinBtn').addEventListener('click', () => openStandaloneWindow(''));
+document.getElementById('popSettingsBtn').addEventListener('click', () => openStandaloneWindow('system'));
+document.getElementById('popHeatCard').addEventListener('click', () => openStandaloneWindow('stats'));
+document.getElementById('popOpenStatsBtn').addEventListener('click', () => openStandaloneWindow('stats'));
+document.getElementById('popOpenNodesBtn').addEventListener('click', () => openStandaloneWindow('nodes'));
+document.getElementById('popUpdatePill').addEventListener('click', () => openStandaloneWindow('system'));
+document.getElementById('popQuitBtn').addEventListener('click', () => {
+  if (!postNative({ action: 'quit' })) {
+    window.close();
+  }
+});
+
+document.getElementById('popCoreSwitch').addEventListener('change', async e => {
+  if (!status) return;
+  const wantRun = e.target.checked;
+  try {
+    await api('POST', wantRun ? '/api/core/start' : '/api/core/stop');
+    toast(wantRun ? '代理内核已启动' : '代理内核已停止');
+    await refresh();
+  } catch (err) {
+    setSwitch(e.target, !!status.core.running);
+    toast(err.message);
+  }
+});
+
+document.getElementById('popRouteBtn').addEventListener('click', async () => {
+  if (!status) return;
+  const order = ['bypass_cn', 'whitelist', 'blacklist'];
+  const next = order[(order.indexOf(status.routing.mode) + 1) % order.length];
+  try {
+    await api('PUT', '/api/routing', { ...status.routing, mode: next });
+    toast(`已切换至「${t('routing.' + next)}」模式`);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('popPortsWrap').addEventListener('click', async e => {
+  const copyBtn = e.target.closest('[data-copy]');
+  if (copyBtn) {
+    e.stopPropagation();
+    copyText(copyBtn.dataset.copy);
+    return;
+  }
+  const row = e.target.closest('[data-pop-select-ep]');
+  if (row) {
+    try {
+      await api('POST', `/api/endpoints/${encodeURIComponent(row.dataset.popSelectEp)}/select`, {
+        node_id: row.dataset.popSelectNode
+      });
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+});
+
+// ============================================================
+// Main Window Event Wiring
+// ============================================================
 document.getElementById('navTabs').addEventListener('click', e => {
   const btn = e.target.closest('.tab');
   if (!btn) return;
-  activeTab = btn.dataset.tab;
-  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
-  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + activeTab));
-  if (activeTab === 'ports') requestAnimationFrame(drawFlowLines);
-  if (activeTab === 'system') {
-    refreshDaemonStatus();
-    refreshNotifyPermission();
-  }
+  switchTab(btn.dataset.tab);
 });
 
 document.getElementById('themeBtn').addEventListener('click', toggleTheme);
@@ -1139,16 +1759,6 @@ async function saveDesktopConfig(partial) {
     await refresh();
   }
 }
-
-document.getElementById('windowModeBtn').addEventListener('click', async () => {
-  if (!status) return;
-  const cur = status.desktop || { popover_mode: true, hide_dock_icon: true, hide_menu_bar_icon: false, hide_status_bar: false };
-  const wantPopover = !(cur.popover_mode && !cur.hide_menu_bar_icon);
-  await saveDesktopConfig({
-    popover_mode: wantPopover,
-    hide_menu_bar_icon: false
-  });
-});
 
 document.getElementById('deskPopoverChk').addEventListener('change', e => {
   saveDesktopConfig({ popover_mode: e.target.checked, hide_menu_bar_icon: false });
@@ -1185,7 +1795,7 @@ document.getElementById('corePowerSwitch').addEventListener('change', async e =>
     toast(wantRun ? '代理内核已启动' : '代理内核已停止');
     await refresh();
   } catch (err) {
-    e.target.checked = !!status.core.running;
+    setSwitch(e.target, !!status.core.running);
     toast(err.message);
   }
 });
@@ -1206,22 +1816,101 @@ document.getElementById('addNodeFootBtn').addEventListener('click', () => showNo
 document.getElementById('importNodeBtn').addEventListener('click', () => showImportModal());
 document.getElementById('importNodeFootBtn').addEventListener('click', () => showImportModal());
 
-async function probeAllAction() {
-  toast('正在检测全部节点（真实延迟 + TCP Ping）…');
+async function probeRealAllAction(btnEl) {
+  if (btnEl) btnEl.classList.add('is-spinning');
+  toast('正在检测全部节点真实延迟…');
   try {
-    await api('POST', '/api/nodes/probe', {});
+    await api('POST', '/api/nodes/probe', { mode: 'real' });
     await refresh();
     const list = (status && status.nodes) || [];
     const okCount = list.filter(x => x.health.status === 'healthy').length;
-    toast(`全部测速完成：${okCount}/${list.length} 个节点在线`);
+    toast(`真实延迟检测完成：${okCount}/${list.length} 个节点在线`);
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btnEl) btnEl.classList.remove('is-spinning');
+  }
+}
+
+document.getElementById('topProbeBtn').addEventListener('click', e => probeRealAllAction(e.currentTarget));
+document.getElementById('portsProbeBtn').addEventListener('click', () => probeRealAllAction(null));
+document.getElementById('criticalProbeBtn').addEventListener('click', () => probeRealAllAction(null));
+
+// 节点页批量四模式测速（真实延迟 / TCP Ping / 真实速度 / 自动逐一全测）
+document.getElementById('nodesProbeRealBtn').addEventListener('click', () => probeRealAllAction(null));
+
+document.getElementById('nodesProbeTcpBtn').addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  toast('正在检测全部节点 TCP Ping 延迟…');
+  try {
+    await api('POST', '/api/nodes/probe', { mode: 'tcp' });
+    await refresh();
+    toast('全部节点 TCP Ping 检测完成');
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById('nodesProbeSpeedBtn').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/nodes/probe', { mode: 'speed', async: true });
+    toast('已启动顺序测速：将逐一测试每个节点的真实下载速度');
+    await refresh();
   } catch (err) {
     toast(err.message);
   }
-}
-document.getElementById('topProbeBtn').addEventListener('click', probeAllAction);
-document.getElementById('portsProbeBtn').addEventListener('click', probeAllAction);
-document.getElementById('nodesProbeBtn').addEventListener('click', probeAllAction);
-document.getElementById('criticalProbeBtn').addEventListener('click', probeAllAction);
+});
+
+document.getElementById('nodesProbeAllBtn').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/nodes/probe', { mode: 'all', async: true });
+    toast('已启动自动逐一全测：按节点顺序依次测真实延迟 → TCP Ping → 真实速度');
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+document.getElementById('nodesProbeCancelBtn').addEventListener('click', async () => {
+  try {
+    await api('POST', '/api/nodes/probe/cancel', {});
+    toast('已停止批量测速');
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
+// 统计页交互
+document.getElementById('statsRefreshBtn').addEventListener('click', async () => {
+  await refreshStats(true);
+  toast('统计数据已刷新');
+});
+
+document.getElementById('statsResetBtn').addEventListener('click', async () => {
+  openModal('清空流量统计', `
+    <div class="stack-sm">
+      <div class="small muted">确认清空全部历史流量统计、26 周用量热力图以及节点/端口累计用量记录？该操作不可撤销。</div>
+      <div class="modal-foot">
+        <button type="button" class="btn sm" onclick="closeModal()">取消</button>
+        <button type="button" class="btn sm danger-outline" id="confirmResetStatsBtn">确认清空</button>
+      </div>
+    </div>`);
+  document.getElementById('confirmResetStatsBtn').addEventListener('click', async () => {
+    try {
+      await api('POST', '/api/stats/reset', {});
+      closeModal();
+      await refreshStats(true);
+      await refresh();
+      toast('已清空统计与热力图记录');
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+});
 
 // 实时拓扑交互
 document.getElementById('flowCard').addEventListener('click', async e => {
@@ -1320,35 +2009,55 @@ document.getElementById('portsList').addEventListener('change', async e => {
     });
     await refresh();
   } catch (err) {
-    tog.checked = !!item.endpoint.enabled;
+    setSwitch(tog, !!item.endpoint.enabled);
     toast(err.message);
   }
 });
 
-// 节点列表交互（单节点真实延迟 + TCP Ping 测速）
+// 节点列表交互（支持单项点击独立测试：真实延迟 / TCP Ping / 真实速度，或单节点逐项全测）
 document.getElementById('nodesList').addEventListener('click', async e => {
   const probeBtn = e.target.closest('[data-probe-node]');
   if (probeBtn) {
+    e.stopPropagation();
     const nodeId = probeBtn.dataset.probeNode;
+    const mode = probeBtn.dataset.probeMode || 'all';
+    const key = `${nodeId}:${mode}`;
+    if (activeNodeTests.has(key)) return;
+
     const nr = (status.nodes || []).find(x => x.node.id === nodeId);
     const nodeName = nr ? nr.node.name : nodeId;
-    probeBtn.disabled = true;
-    probeBtn.textContent = t('action.probing');
+    activeNodeTests.add(key);
+    renderNodes();
     try {
-      const res = await api('POST', '/api/nodes/probe', { node_id: nodeId });
+      const res = await api('POST', '/api/nodes/probe', { node_id: nodeId, mode });
       const st = res.status || {};
-      const realPart = st.latency_ms > 0 ? `真实 ${st.latency_ms} ms` : `真实失败（${st.last_error || res.error || '不可达'}）`;
-      const tcpPart = st.tcp_ping_ms > 0 ? `TCP ${st.tcp_ping_ms} ms` : (st.tcp_ping_error ? `TCP 失败（${st.tcp_ping_error}）` : 'TCP —');
-      toast(`${nodeName}：${realPart} · ${tcpPart}`);
+      if (mode === 'real') {
+        const part = st.latency_ms > 0 ? `真实延迟 ${st.latency_ms} ms` : `真实延迟失败（${st.last_error || res.error || '不可达'}）`;
+        toast(`${nodeName}：${part}`);
+      } else if (mode === 'tcp') {
+        const part = st.tcp_ping_ms > 0 ? `TCP Ping ${st.tcp_ping_ms} ms` : `TCP Ping 失败（${st.tcp_ping_error || res.error || '不可达'}）`;
+        toast(`${nodeName}：${part}`);
+      } else if (mode === 'speed') {
+        const part = st.speed_mbps > 0 ? `真实速度 ${fmtSpeed(st.speed_mbps)}` : `测速失败（${st.speed_error || res.error || '不可达'}）`;
+        toast(`${nodeName}：${part}`);
+      } else {
+        const parts = [
+          st.latency_ms > 0 ? `真实 ${st.latency_ms} ms` : '真实失败',
+          st.tcp_ping_ms > 0 ? `TCP ${st.tcp_ping_ms} ms` : 'TCP 失败',
+          st.speed_mbps > 0 ? `速度 ${fmtSpeed(st.speed_mbps)}` : (st.speed_error ? '测速失败' : '速度 —')
+        ];
+        toast(`${nodeName}：${parts.join(' · ')}`);
+      }
       await refresh();
     } catch (err) {
       toast(err.message);
     } finally {
-      probeBtn.disabled = false;
-      probeBtn.textContent = t('nodes.probe');
+      activeNodeTests.delete(key);
+      renderNodes();
     }
     return;
   }
+
   const uriBtn = e.target.closest('[data-uri-node]');
   if (uriBtn) {
     const res = await api('GET', `/api/nodes/${encodeURIComponent(uriBtn.dataset.uriNode)}/uri`);
@@ -1681,7 +2390,6 @@ document.getElementById('upgradeAppBtn').addEventListener('click', async e => {
     toast(res.message || (res.updated ? `已升级至 v${res.version}` : `当前已是最新版 v${res.version}`));
     if (res.updated && res.restarting) {
       btn.textContent = '重启中…';
-      // Poll until the newly launched HS-PRX version comes back online, then reload the UI cleanly.
       const targetVer = res.version;
       const started = Date.now();
       const poll = async () => {
@@ -1816,11 +2524,17 @@ function connectSSE() {
   };
 }
 
+const initTab = URL_PARAMS.get('tab');
 refresh().then(() => {
-  refreshDaemonStatus();
-  refreshNotifyPermission();
+  if (!IS_POPOVER) {
+    if (initTab) switchTab(initTab);
+    refreshDaemonStatus();
+    refreshNotifyPermission();
+  }
+  setTimeout(() => document.body.classList.add('ui-ready'), 120);
   connectSSE();
 }).catch(err => {
   toast(err.message);
+  setTimeout(() => document.body.classList.add('ui-ready'), 120);
   setTimeout(connectSSE, 2000);
 });

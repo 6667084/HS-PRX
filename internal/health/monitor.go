@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
@@ -24,8 +26,22 @@ const (
 	StatusDegraded = "degraded"
 	StatusDown     = "down"
 
-	maxProbeConcurrency = 16
+	ProbeModeDefault = ""      // Real proxy latency + TCP Ping (background monitor & default compat)
+	ProbeModeReal    = "real"  // Real end-to-end proxy latency only
+	ProbeModeTCP     = "tcp"   // Direct TCP handshake RTT only
+	ProbeModeSpeed   = "speed" // Real download throughput test only
+	ProbeModeAll     = "all"   // Sequential per-node: Real Latency -> TCP Ping -> Real Speed
+
+	maxProbeConcurrency    = 16
+	defaultSpeedTestMaxB   = 10 << 20 // 10 MiB cap per node speed test
+	defaultSpeedTestWindow = 8 * time.Second
 )
+
+var DefaultSpeedTestURLs = []string{
+	"https://speed.cloudflare.com/__down?bytes=10485760",
+	"https://proof.ovh.net/files/10Mb.dat",
+	"https://ash-speed.hetzner.com/100MB.bin",
+}
 
 var ErrCoreNotRunning = errors.New("sing-box 内核未运行")
 
@@ -35,11 +51,34 @@ type NodeStatus struct {
 	LatencyMS        int64     `json:"latency_ms"`
 	TCPPingMS        int64     `json:"tcp_ping_ms"`
 	TCPPingError     string    `json:"tcp_ping_error,omitempty"`
+	SpeedBPS         int64     `json:"speed_bps"`
+	SpeedMbps        float64   `json:"speed_mbps"`
+	SpeedBytes       int64     `json:"speed_bytes,omitempty"`
+	SpeedDurationMS  int64     `json:"speed_duration_ms,omitempty"`
+	SpeedError       string    `json:"speed_error,omitempty"`
+	LastSpeedAt      time.Time `json:"last_speed_at,omitempty"`
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	ConsecutiveOK    int       `json:"consecutive_ok"`
 	LastError        string    `json:"last_error,omitempty"`
 	LastCheckedAt    time.Time `json:"last_checked_at,omitempty"`
 	LastOKAt         time.Time `json:"last_ok_at,omitempty"`
+}
+
+type ProbeProgress struct {
+	Active        bool   `json:"active"`
+	Mode          string `json:"mode,omitempty"`
+	CurrentNodeID string `json:"current_node_id,omitempty"`
+	CurrentNode   string `json:"current_node,omitempty"`
+	CurrentStep   string `json:"current_step,omitempty"` // real | tcp | speed
+	Completed     int    `json:"completed"`
+	Total         int    `json:"total"`
+}
+
+type SpeedResult struct {
+	BytesPerSec int64
+	Mbps        float64
+	Bytes       int64
+	DurationMS  int64
 }
 
 type EndpointStatus struct {
@@ -62,14 +101,30 @@ type TCPPinger interface {
 	TCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error)
 }
 
+// SpeedTester is optionally implemented by a Prober to measure real download bandwidth
+// through an AnyTLS node.
+type SpeedTester interface {
+	SpeedTest(ctx context.Context, nodeID string, timeout time.Duration) (SpeedResult, error)
+}
+
 type Switcher interface {
 	SelectOutbound(ctx context.Context, endpointID, nodeID string) error
 }
 
 // SingboxProber probes each AnyTLS node through sing-box's internal authenticated probe inbound
-// and also measures direct TCP handshake latency to the AnyTLS server.
+// and also measures direct TCP handshake latency and real download throughput.
 type SingboxProber struct {
-	Manager *singbox.Manager
+	Manager       *singbox.Manager
+	SpeedTestURLs []string
+
+	probeBytesUp   atomic.Int64
+	probeBytesDown atomic.Int64
+}
+
+// ConsumeProbeBytes returns and resets the internal probe/speedtest byte counters so traffic
+// statistics can exclude internal probes from user usage metrics.
+func (p *SingboxProber) ConsumeProbeBytes() (up, down int64) {
+	return p.probeBytesUp.Swap(0), p.probeBytesDown.Swap(0)
 }
 
 func (p *SingboxProber) TCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error) {
@@ -136,9 +191,10 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", "HS-PRX-Probe/1.0")
+	req.Header.Set("User-Agent", "HS-PRX-Probe/1.6")
 
 	start := time.Now()
+	p.probeBytesUp.Add(256)
 	resp, err := client.Do(req)
 	if err != nil {
 		// If core stopped or reloaded mid-probe, mark as ErrCoreNotRunning so it never poisons node health.
@@ -147,8 +203,9 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 		}
 		return 0, err
 	}
-	_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	nRead, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
+	p.probeBytesDown.Add(nRead + 256)
 
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		return 0, fmt.Errorf("探测读取响应失败: %w", readErr)
@@ -163,6 +220,133 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 	return ms, nil
 }
 
+// SpeedTest measures real download throughput over the specified AnyTLS node via sing-box's
+// per-node probe inbound, trying multiple reliable global CDN endpoints with bounded time and size.
+func (p *SingboxProber) SpeedTest(ctx context.Context, nodeID string, timeout time.Duration) (SpeedResult, error) {
+	addr, secret, gen, ok := p.Manager.ProbeEndpoint()
+	if !ok {
+		return SpeedResult{}, ErrCoreNotRunning
+	}
+	if timeout <= 0 {
+		timeout = defaultSpeedTestWindow
+	}
+	urls := p.SpeedTestURLs
+	if len(urls) == 0 {
+		urls = DefaultSpeedTestURLs
+	}
+
+	proxyURL := &url.URL{
+		Scheme: "http",
+		User:   url.UserPassword(singbox.NodeTag(nodeID), secret),
+		Host:   addr,
+	}
+
+	var lastErr error
+	for _, rawURL := range urls {
+		if ctx.Err() != nil {
+			return SpeedResult{}, ctx.Err()
+		}
+		res, err := p.speedTestOneURL(ctx, proxyURL, gen, rawURL, timeout)
+		if err == nil {
+			return res, nil
+		}
+		if errors.Is(err, ErrCoreNotRunning) || errors.Is(err, context.Canceled) {
+			return SpeedResult{}, err
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无可用测速源")
+	}
+	return SpeedResult{}, lastErr
+}
+
+func (p *SingboxProber) speedTestOneURL(ctx context.Context, proxyURL *url.URL, gen uint64, rawURL string, window time.Duration) (SpeedResult, error) {
+	connectTimeout := 6 * time.Second
+	if window > 0 && window < connectTimeout {
+		connectTimeout = window
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
+		TLSHandshakeTimeout:   connectTimeout,
+		ResponseHeaderTimeout: connectTimeout,
+	}
+	defer tr.CloseIdleConnections()
+
+	totalTimeout := connectTimeout + window + 2*time.Second
+	reqCtx, cancel := context.WithTimeout(ctx, totalTimeout)
+	defer cancel()
+
+	client := &http.Client{
+		Transport: tr,
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return SpeedResult{}, err
+	}
+	req.Header.Set("User-Agent", "HS-PRX-SpeedTest/1.6")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	p.probeBytesUp.Add(512)
+	resp, err := client.Do(req)
+	if err != nil {
+		if _, _, curGen, stillOK := p.Manager.ProbeEndpoint(); !stillOK || curGen != gen {
+			return SpeedResult{}, ErrCoreNotRunning
+		}
+		return SpeedResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return SpeedResult{}, fmt.Errorf("测速源返回 HTTP %d", resp.StatusCode)
+	}
+
+	// Start throughput measurement AFTER response headers arrive (excludes TTFB/handshake).
+	readDeadline := time.Now().Add(window)
+	readTimer := time.AfterFunc(window, cancel)
+	defer readTimer.Stop()
+
+	start := time.Now()
+	buf := make([]byte, 32*1024)
+	var totalBytes int64
+	for totalBytes < defaultSpeedTestMaxB {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			totalBytes += int64(n)
+			p.probeBytesDown.Add(int64(n))
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) || errors.Is(rerr, context.Canceled) || errors.Is(rerr, context.DeadlineExceeded) {
+				break
+			}
+			if totalBytes >= 64*1024 {
+				break
+			}
+			return SpeedResult{}, rerr
+		}
+		if time.Now().After(readDeadline) {
+			break
+		}
+	}
+	elapsed := time.Since(start)
+	if totalBytes == 0 {
+		return SpeedResult{}, errors.New("测速未收到有效数据")
+	}
+	if elapsed < 10*time.Millisecond {
+		elapsed = 10 * time.Millisecond
+	}
+	sec := elapsed.Seconds()
+	bps := int64(math.Round(float64(totalBytes) / sec))
+	mbps := math.Round((float64(totalBytes)*8.0/(sec*1_000_000.0))*100) / 100
+	return SpeedResult{
+		BytesPerSec: bps,
+		Mbps:        mbps,
+		Bytes:       totalBytes,
+		DurationMS:  elapsed.Milliseconds(),
+	}, nil
+}
+
 type Monitor struct {
 	mu           sync.RWMutex
 	cfg          config.Config
@@ -174,10 +358,14 @@ type Monitor struct {
 	endpoints    map[string]*EndpointStatus
 	onStateDelta func()
 	paused       bool
+	progress     ProbeProgress
 
-	loopMu     sync.Mutex
-	loopCancel context.CancelFunc
-	probeMu    sync.Mutex
+	loopMu      sync.Mutex
+	loopCancel  context.CancelFunc
+	probeMu     sync.Mutex
+	batchMu     sync.Mutex
+	batchSeq    uint64
+	batchCancel context.CancelFunc
 }
 
 func NewMonitor(cfg config.Config, prober Prober, switcher Switcher, notifier *notify.Dispatcher) *Monitor {
@@ -402,11 +590,80 @@ func (m *Monitor) Start(ctx context.Context) {
 }
 
 func (m *Monitor) Stop() {
+	m.CancelActiveProbe()
 	m.loopMu.Lock()
 	defer m.loopMu.Unlock()
 	if m.loopCancel != nil {
 		m.loopCancel()
 		m.loopCancel = nil
+	}
+}
+
+func (m *Monitor) ProbeProgress() ProbeProgress {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.progress
+}
+
+func (m *Monitor) setProgress(p ProbeProgress) {
+	m.mu.Lock()
+	m.progress = p
+	cb := m.onStateDelta
+	m.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+func (m *Monitor) CancelActiveProbe() {
+	m.batchMu.Lock()
+	cancel := m.batchCancel
+	m.batchCancel = nil
+	m.batchMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (m *Monitor) beginBatch(parent context.Context) (context.Context, func()) {
+	m.batchMu.Lock()
+	if m.batchCancel != nil {
+		m.batchCancel()
+	}
+	m.batchSeq++
+	seq := m.batchSeq
+	bCtx, cancel := context.WithCancel(parent)
+	m.batchCancel = cancel
+	m.batchMu.Unlock()
+	return bCtx, func() {
+		cancel()
+		clearProgress := false
+		m.batchMu.Lock()
+		if m.batchSeq == seq {
+			m.batchCancel = nil
+			clearProgress = true
+		}
+		m.batchMu.Unlock()
+		if clearProgress {
+			m.setProgress(ProbeProgress{})
+		}
+	}
+}
+
+func NormalizeProbeMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "both", "latency":
+		return ProbeModeDefault, nil
+	case ProbeModeReal:
+		return ProbeModeReal, nil
+	case ProbeModeTCP:
+		return ProbeModeTCP, nil
+	case ProbeModeSpeed:
+		return ProbeModeSpeed, nil
+	case ProbeModeAll:
+		return ProbeModeAll, nil
+	default:
+		return "", fmt.Errorf("不支持的测速模式 %q（可选：real、tcp、speed、all）", raw)
 	}
 }
 
@@ -443,11 +700,41 @@ func (m *Monitor) probeNodePair(ctx context.Context, n config.Node, probeURL str
 	return res
 }
 
-// ProbeNode probes a single node immediately (both real proxy latency and direct TCP ping)
+func (m *Monitor) snapshotNode(nodeID string) NodeStatus {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if cur, exists := m.nodes[nodeID]; exists && cur != nil {
+		return *cur
+	}
+	return NodeStatus{NodeID: nodeID, Status: StatusUnknown}
+}
+
+func (m *Monitor) fireDelta() {
+	m.mu.RLock()
+	cb := m.onStateDelta
+	m.mu.RUnlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+// ProbeNode probes a single node immediately (real proxy latency + direct TCP ping)
 // and re-evaluates affected endpoints.
 func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, error) {
-	m.probeMu.Lock()
-	defer m.probeMu.Unlock()
+	return m.ProbeNodeWithMode(ctx, nodeID, ProbeModeDefault)
+}
+
+// ProbeNodeWithMode runs a targeted test on a single node:
+//   - "real": real proxy latency only
+//   - "tcp": direct TCP Ping only (works even when sing-box is stopped)
+//   - "speed": real download throughput only
+//   - "all": sequential real latency -> TCP Ping -> real download speed
+//   - "": default (real + TCP Ping concurrently)
+func (m *Monitor) ProbeNodeWithMode(ctx context.Context, nodeID, rawMode string) (NodeStatus, error) {
+	mode, err := NormalizeProbeMode(rawMode)
+	if err != nil {
+		return NodeStatus{}, err
+	}
 
 	m.mu.RLock()
 	paused := m.paused
@@ -463,24 +750,139 @@ func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, err
 	}
 
 	timeout := time.Duration(cfg.Health.TimeoutMS) * time.Millisecond
-	// Even when core is stopped/paused, still allow direct TCP ping so users get immediate reachability feedback.
+
+	switch mode {
+	case ProbeModeTCP:
+		pinger, hasTCP := m.prober.(TCPPinger)
+		var tcpMS int64
+		var tcpErr error
+		if hasTCP {
+			tcpMS, tcpErr = pinger.TCPPing(ctx, n.Server, n.Port, timeout)
+		} else {
+			tcpMS, tcpErr = MeasureTCPPing(ctx, n.Server, n.Port, timeout)
+		}
+		m.recordTCPPingResult(n.ID, tcpMS, tcpErr, gen)
+		m.fireDelta()
+		return m.snapshotNode(n.ID), tcpErr
+
+	case ProbeModeReal:
+		if paused {
+			return m.snapshotNode(n.ID), ErrCoreNotRunning
+		}
+		realMS, realErr := m.prober.Probe(ctx, n.ID, cfg.Health.ProbeURL, timeout)
+		if isIgnorableProbeErr(ctx, realErr) {
+			return m.snapshotNode(n.ID), realErr
+		}
+		m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
+		m.evaluateEndpoints(ctx, gen)
+		m.fireDelta()
+		return m.snapshotNode(n.ID), realErr
+
+	case ProbeModeSpeed:
+		if paused {
+			return m.snapshotNode(n.ID), ErrCoreNotRunning
+		}
+		st, hasSpeed := m.prober.(SpeedTester)
+		if !hasSpeed {
+			return m.snapshotNode(n.ID), errors.New("当前探测引擎不支持真实测速")
+		}
+		res, spdErr := st.SpeedTest(ctx, n.ID, defaultSpeedTestWindow)
+		if !isIgnorableProbeErr(ctx, spdErr) {
+			m.recordSpeedResult(n.ID, res, spdErr, gen)
+		}
+		m.fireDelta()
+		return m.snapshotNode(n.ID), spdErr
+
+	case ProbeModeAll:
+		m.setProgress(ProbeProgress{
+			Active:        true,
+			Mode:          ProbeModeAll,
+			CurrentNodeID: n.ID,
+			CurrentNode:   n.Name,
+			CurrentStep:   ProbeModeReal,
+			Completed:     0,
+			Total:         1,
+		})
+		defer m.setProgress(ProbeProgress{})
+
+		var firstErr error
+		realOK := false
+		if !paused {
+			realMS, realErr := m.prober.Probe(ctx, n.ID, cfg.Health.ProbeURL, timeout)
+			if !isIgnorableProbeErr(ctx, realErr) {
+				m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
+				m.evaluateEndpoints(ctx, gen)
+				realOK = realErr == nil
+			}
+			if realErr != nil {
+				firstErr = realErr
+			}
+		} else {
+			firstErr = ErrCoreNotRunning
+		}
+
+		m.setProgress(ProbeProgress{
+			Active:        true,
+			Mode:          ProbeModeAll,
+			CurrentNodeID: n.ID,
+			CurrentNode:   n.Name,
+			CurrentStep:   ProbeModeTCP,
+			Completed:     0,
+			Total:         1,
+		})
+		if ctx.Err() == nil {
+			pinger, hasTCP := m.prober.(TCPPinger)
+			var tcpMS int64
+			var tcpErr error
+			if hasTCP {
+				tcpMS, tcpErr = pinger.TCPPing(ctx, n.Server, n.Port, timeout)
+			} else {
+				tcpMS, tcpErr = MeasureTCPPing(ctx, n.Server, n.Port, timeout)
+			}
+			m.recordTCPPingResult(n.ID, tcpMS, tcpErr, gen)
+			if firstErr == nil && tcpErr != nil {
+				firstErr = tcpErr
+			}
+		}
+
+		m.setProgress(ProbeProgress{
+			Active:        true,
+			Mode:          ProbeModeAll,
+			CurrentNodeID: n.ID,
+			CurrentNode:   n.Name,
+			CurrentStep:   ProbeModeSpeed,
+			Completed:     0,
+			Total:         1,
+		})
+		if ctx.Err() == nil && !paused {
+			if st, hasSpeed := m.prober.(SpeedTester); hasSpeed {
+				if realOK {
+					res, spdErr := st.SpeedTest(ctx, n.ID, defaultSpeedTestWindow)
+					if !isIgnorableProbeErr(ctx, spdErr) {
+						m.recordSpeedResult(n.ID, res, spdErr, gen)
+					}
+					if firstErr == nil && spdErr != nil {
+						firstErr = spdErr
+					}
+				} else {
+					m.recordSpeedResult(n.ID, SpeedResult{}, errors.New("真实代理不可达，已跳过测速"), gen)
+				}
+			}
+		}
+		m.fireDelta()
+		return m.snapshotNode(n.ID), firstErr
+	}
+
+	// Default mode: concurrent real latency + direct TCP ping.
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+
 	if paused {
 		if pinger, hasTCP := m.prober.(TCPPinger); hasTCP {
 			tcpMS, tcpErr := pinger.TCPPing(ctx, n.Server, n.Port, timeout)
 			m.recordTCPPingResult(n.ID, tcpMS, tcpErr, gen)
-			m.mu.RLock()
-			var st NodeStatus
-			if cur, exists := m.nodes[n.ID]; exists && cur != nil {
-				st = *cur
-			} else {
-				st = NodeStatus{NodeID: n.ID, Status: StatusUnknown}
-			}
-			cb := m.onStateDelta
-			m.mu.RUnlock()
-			if cb != nil {
-				cb()
-			}
-			return st, ErrCoreNotRunning
+			m.fireDelta()
+			return m.snapshotNode(n.ID), ErrCoreNotRunning
 		}
 		return NodeStatus{}, ErrCoreNotRunning
 	}
@@ -490,50 +892,36 @@ func (m *Monitor) ProbeNode(ctx context.Context, nodeID string) (NodeStatus, err
 		if sample.tcpTested {
 			m.recordTCPPingResult(n.ID, sample.tcpMS, sample.tcpErr, gen)
 		}
-		m.mu.RLock()
-		var st NodeStatus
-		if cur, exists := m.nodes[n.ID]; exists && cur != nil {
-			st = *cur
-		} else {
-			st = NodeStatus{NodeID: n.ID, Status: StatusUnknown}
-		}
-		cb := m.onStateDelta
-		m.mu.RUnlock()
-		if cb != nil {
-			cb()
-		}
-		return st, sample.realErr
+		m.fireDelta()
+		return m.snapshotNode(n.ID), sample.realErr
 	}
 
 	m.recordProbeResult(sample, cfg.Health, gen)
 	m.evaluateEndpoints(ctx, gen)
-
-	m.mu.RLock()
-	var st NodeStatus
-	if cur, exists := m.nodes[n.ID]; exists && cur != nil {
-		st = *cur
-	} else {
-		st = NodeStatus{NodeID: n.ID, Status: StatusUnknown}
-	}
-	cb := m.onStateDelta
-	m.mu.RUnlock()
-	if cb != nil {
-		cb()
-	}
-	return st, sample.realErr
+	m.fireDelta()
+	return m.snapshotNode(n.ID), sample.realErr
 }
 
 // ProbeAll probes every enabled node (real proxy latency + direct TCP ping) with bounded concurrency
 // and evaluates failover/recovery.
 func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
-	m.probeMu.Lock()
-	defer m.probeMu.Unlock()
+	return m.ProbeAllWithMode(ctx, ProbeModeDefault)
+}
 
-	m.mu.RLock()
-	if m.paused {
-		m.mu.RUnlock()
+// ProbeAllWithMode probes every enabled node using the specified mode:
+//   - "real": concurrent real proxy latency only
+//   - "tcp": concurrent direct TCP Ping only (works even when sing-box is stopped)
+//   - "speed": sequential one-by-one real download speed test (avoids bandwidth contention)
+//   - "all": sequential one-by-one full test per node (real -> tcp -> speed)
+//   - "": concurrent real latency + TCP Ping
+func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[string]NodeStatus {
+	mode, err := NormalizeProbeMode(rawMode)
+	if err != nil {
 		return m.NodeStatuses()
 	}
+
+	m.mu.RLock()
+	paused := m.paused
 	cfg := m.cfg.Clone()
 	gen := m.cfgGen
 	m.mu.RUnlock()
@@ -549,6 +937,224 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 	}
 
 	timeout := time.Duration(cfg.Health.TimeoutMS) * time.Millisecond
+
+	switch mode {
+	case ProbeModeTCP:
+		pinger, hasTCP := m.prober.(TCPPinger)
+		type tcpRes struct {
+			id  string
+			ms  int64
+			err error
+		}
+		results := make([]tcpRes, len(enabled))
+		sem := make(chan struct{}, maxProbeConcurrency)
+		var wg sync.WaitGroup
+		for i, n := range enabled {
+			wg.Add(1)
+			go func(idx int, node config.Node) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[idx] = tcpRes{id: node.ID, err: ctx.Err()}
+					return
+				}
+				var ms int64
+				var err error
+				if hasTCP {
+					ms, err = pinger.TCPPing(ctx, node.Server, node.Port, timeout)
+				} else {
+					ms, err = MeasureTCPPing(ctx, node.Server, node.Port, timeout)
+				}
+				results[idx] = tcpRes{id: node.ID, ms: ms, err: err}
+			}(i, n)
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return m.NodeStatuses()
+		}
+		for _, r := range results {
+			m.recordTCPPingResult(r.id, r.ms, r.err, gen)
+		}
+		m.fireDelta()
+		return m.NodeStatuses()
+
+	case ProbeModeReal:
+		if paused {
+			return m.NodeStatuses()
+		}
+		m.probeMu.Lock()
+		defer m.probeMu.Unlock()
+		results := make([]probeSample, len(enabled))
+		sem := make(chan struct{}, maxProbeConcurrency)
+		var wg sync.WaitGroup
+		for i, n := range enabled {
+			wg.Add(1)
+			go func(idx int, node config.Node) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[idx] = probeSample{nodeID: node.ID, realErr: ctx.Err()}
+					return
+				}
+				ms, err := m.prober.Probe(ctx, node.ID, cfg.Health.ProbeURL, timeout)
+				results[idx] = probeSample{nodeID: node.ID, realMS: ms, realErr: err}
+			}(i, n)
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return m.NodeStatuses()
+		}
+		applied := false
+		for _, r := range results {
+			if isIgnorableProbeErr(ctx, r.realErr) {
+				continue
+			}
+			m.recordProbeResult(r, cfg.Health, gen)
+			applied = true
+		}
+		if applied {
+			m.evaluateEndpoints(ctx, gen)
+			m.fireDelta()
+		}
+		return m.NodeStatuses()
+
+	case ProbeModeSpeed:
+		if paused {
+			return m.NodeStatuses()
+		}
+		st, hasSpeed := m.prober.(SpeedTester)
+		if !hasSpeed {
+			return m.NodeStatuses()
+		}
+		bCtx, finish := m.beginBatch(ctx)
+		defer finish()
+
+		for idx, n := range enabled {
+			if bCtx.Err() != nil {
+				break
+			}
+			m.setProgress(ProbeProgress{
+				Active:        true,
+				Mode:          ProbeModeSpeed,
+				CurrentNodeID: n.ID,
+				CurrentNode:   n.Name,
+				CurrentStep:   ProbeModeSpeed,
+				Completed:     idx,
+				Total:         len(enabled),
+			})
+			res, spdErr := st.SpeedTest(bCtx, n.ID, defaultSpeedTestWindow)
+			if bCtx.Err() != nil {
+				break
+			}
+			if !isIgnorableProbeErr(bCtx, spdErr) {
+				m.recordSpeedResult(n.ID, res, spdErr, gen)
+			}
+			m.fireDelta()
+		}
+		return m.NodeStatuses()
+
+	case ProbeModeAll:
+		bCtx, finish := m.beginBatch(ctx)
+		defer finish()
+
+		pinger, hasTCP := m.prober.(TCPPinger)
+		st, hasSpeed := m.prober.(SpeedTester)
+
+		for idx, n := range enabled {
+			if bCtx.Err() != nil {
+				break
+			}
+			// Step 1: Real proxy latency
+			m.setProgress(ProbeProgress{
+				Active:        true,
+				Mode:          ProbeModeAll,
+				CurrentNodeID: n.ID,
+				CurrentNode:   n.Name,
+				CurrentStep:   ProbeModeReal,
+				Completed:     idx,
+				Total:         len(enabled),
+			})
+			realOK := false
+			if !paused {
+				realMS, realErr := m.prober.Probe(bCtx, n.ID, cfg.Health.ProbeURL, timeout)
+				if bCtx.Err() != nil {
+					break
+				}
+				if !isIgnorableProbeErr(bCtx, realErr) {
+					m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
+					m.evaluateEndpoints(bCtx, gen)
+					realOK = realErr == nil
+				}
+			}
+
+			// Step 2: Direct TCP Ping
+			m.setProgress(ProbeProgress{
+				Active:        true,
+				Mode:          ProbeModeAll,
+				CurrentNodeID: n.ID,
+				CurrentNode:   n.Name,
+				CurrentStep:   ProbeModeTCP,
+				Completed:     idx,
+				Total:         len(enabled),
+			})
+			if bCtx.Err() != nil {
+				break
+			}
+			var tcpMS int64
+			var tcpErr error
+			if hasTCP {
+				tcpMS, tcpErr = pinger.TCPPing(bCtx, n.Server, n.Port, timeout)
+			} else {
+				tcpMS, tcpErr = MeasureTCPPing(bCtx, n.Server, n.Port, timeout)
+			}
+			if bCtx.Err() != nil {
+				break
+			}
+			m.recordTCPPingResult(n.ID, tcpMS, tcpErr, gen)
+
+			// Step 3: Real download speed
+			m.setProgress(ProbeProgress{
+				Active:        true,
+				Mode:          ProbeModeAll,
+				CurrentNodeID: n.ID,
+				CurrentNode:   n.Name,
+				CurrentStep:   ProbeModeSpeed,
+				Completed:     idx,
+				Total:         len(enabled),
+			})
+			if bCtx.Err() != nil {
+				break
+			}
+			if !paused && hasSpeed {
+				if realOK {
+					res, spdErr := st.SpeedTest(bCtx, n.ID, defaultSpeedTestWindow)
+					if bCtx.Err() != nil {
+						break
+					}
+					if !isIgnorableProbeErr(bCtx, spdErr) {
+						m.recordSpeedResult(n.ID, res, spdErr, gen)
+					}
+				} else {
+					m.recordSpeedResult(n.ID, SpeedResult{}, errors.New("真实代理不可达，已跳过测速"), gen)
+				}
+			}
+			m.fireDelta()
+		}
+		return m.NodeStatuses()
+	}
+
+	// Default mode: concurrent real proxy latency + TCP Ping.
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+
+	if paused {
+		return m.NodeStatuses()
+	}
+
 	results := make([]probeSample, len(enabled))
 	sem := make(chan struct{}, maxProbeConcurrency)
 	var wg sync.WaitGroup
@@ -594,13 +1200,35 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 		m.evaluateEndpoints(ctx, gen)
 	}
 
-	m.mu.RLock()
-	cb := m.onStateDelta
-	m.mu.RUnlock()
-	if cb != nil {
-		cb()
-	}
+	m.fireDelta()
 	return m.NodeStatuses()
+}
+
+func (m *Monitor) recordSpeedResult(nodeID string, res SpeedResult, spdErr error, expectedGen uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cfgGen != expectedGen {
+		return
+	}
+	st, ok := m.nodes[nodeID]
+	if !ok || st == nil {
+		return
+	}
+	now := time.Now()
+	st.LastSpeedAt = now
+	if spdErr == nil {
+		st.SpeedBPS = res.BytesPerSec
+		st.SpeedMbps = res.Mbps
+		st.SpeedBytes = res.Bytes
+		st.SpeedDurationMS = res.DurationMS
+		st.SpeedError = ""
+	} else {
+		st.SpeedBPS = 0
+		st.SpeedMbps = 0
+		st.SpeedBytes = 0
+		st.SpeedDurationMS = 0
+		st.SpeedError = formatProbeErrorZH(spdErr, false)
+	}
 }
 
 func isIgnorableProbeErr(ctx context.Context, err error) bool {

@@ -20,6 +20,7 @@ import (
 	"github.com/6667084/HS-PRX/internal/app"
 	"github.com/6667084/HS-PRX/internal/config"
 	"github.com/6667084/HS-PRX/internal/daemon"
+	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
 )
 
@@ -219,6 +220,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/nodes/{id}/uri", s.handleNodeURI)
 	mux.HandleFunc("POST /api/nodes/import", s.handleImportNodes)
 	mux.HandleFunc("POST /api/nodes/probe", s.handleProbeNodes)
+	mux.HandleFunc("POST /api/nodes/probe/cancel", s.handleCancelProbe)
+
+	mux.HandleFunc("GET /api/stats", s.handleGetStats)
+	mux.HandleFunc("POST /api/stats/reset", s.handleResetStats)
 
 	mux.HandleFunc("GET /api/endpoints", s.handleListEndpoints)
 	mux.HandleFunc("POST /api/endpoints", s.handleAddEndpoint)
@@ -593,6 +598,8 @@ func validateSubscriptionURL(raw string) error {
 func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NodeID string `json:"node_id"`
+		Mode   string `json:"mode"`
+		Async  bool   `json:"async"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &req); err != nil {
@@ -600,21 +607,69 @@ func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	mode, err := health.NormalizeProbeMode(req.Mode)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if req.NodeID != "" {
-		st, err := s.engine.ProbeNode(req.NodeID)
-		res := map[string]any{"status": st}
+		st, err := s.engine.ProbeNodeWithMode(req.NodeID, mode)
+		res := map[string]any{"status": st, "mode": mode}
 		if err != nil {
-			if st.LastError != "" {
-				res["error"] = st.LastError
-			} else {
-				res["error"] = err.Error()
+			switch mode {
+			case health.ProbeModeTCP:
+				if st.TCPPingError != "" {
+					res["error"] = st.TCPPingError
+				} else {
+					res["error"] = err.Error()
+				}
+			case health.ProbeModeSpeed:
+				if st.SpeedError != "" {
+					res["error"] = st.SpeedError
+				} else {
+					res["error"] = err.Error()
+				}
+			default:
+				if st.LastError != "" {
+					res["error"] = st.LastError
+				} else {
+					res["error"] = err.Error()
+				}
 			}
 		}
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
-	all := s.engine.ProbeAll()
-	writeJSON(w, http.StatusOK, map[string]any{"nodes": all})
+	if req.Async {
+		go func() {
+			s.engine.ProbeAllWithMode(mode)
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"started": true,
+			"mode":    mode,
+		})
+		return
+	}
+	all := s.engine.ProbeAllWithMode(mode)
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": all, "mode": mode})
+}
+
+func (s *Server) handleCancelProbe(w http.ResponseWriter, r *http.Request) {
+	s.engine.CancelActiveProbe()
+	writeJSON(w, http.StatusOK, map[string]any{"canceled": true})
+}
+
+func (s *Server) handleGetStats(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.engine.Stats().Report())
+}
+
+func (s *Server) handleResetStats(w http.ResponseWriter, r *http.Request) {
+	if err := s.engine.Stats().Reset(); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.engine.NotifyChange()
+	writeJSON(w, http.StatusOK, map[string]any{"reset": true})
 }
 
 func (s *Server) handleListEndpoints(w http.ResponseWriter, r *http.Request) {

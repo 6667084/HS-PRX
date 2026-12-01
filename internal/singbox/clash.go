@@ -116,3 +116,56 @@ func (c *ClashClient) GetProxy(ctx context.Context, tag string) (ProxyInfo, erro
 	}
 	return info, nil
 }
+
+type ConnectionMeta struct {
+	Network         string `json:"network"`
+	Type            string `json:"type"`
+	SourceIP        string `json:"sourceIP"`
+	DestinationIP   string `json:"destinationIP"`
+	Host            string `json:"host"`
+	SourcePort      string `json:"sourcePort"`
+	DestinationPort string `json:"destinationPort"`
+	ProcessPath     string `json:"processPath"`
+}
+
+type ConnectionEntry struct {
+	ID          string         `json:"id"`
+	Metadata    ConnectionMeta `json:"metadata"`
+	Upload      int64          `json:"upload"`
+	Download    int64          `json:"download"`
+	Start       string         `json:"start"`
+	Chains      []string       `json:"chains"`
+	Rule        string         `json:"rule"`
+	RulePayload string         `json:"rulePayload"`
+}
+
+type ConnectionsSnapshot struct {
+	DownloadTotal int64             `json:"downloadTotal"`
+	UploadTotal   int64             `json:"uploadTotal"`
+	Memory        int64             `json:"memory"`
+	Connections   []ConnectionEntry `json:"connections"`
+}
+
+func (c *ClashClient) GetConnections(ctx context.Context) (ConnectionsSnapshot, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/connections", nil)
+	if err != nil {
+		return ConnectionsSnapshot{}, err
+	}
+	if c.secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.secret)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return ConnectionsSnapshot{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return ConnectionsSnapshot{}, fmt.Errorf("get connections: HTTP %d: %s", resp.StatusCode, string(body))
+	}
+	var snap ConnectionsSnapshot
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&snap); err != nil {
+		return ConnectionsSnapshot{}, err
+	}
+	return snap, nil
+}

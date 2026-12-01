@@ -215,6 +215,35 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		t.Fatalf("unexpected update config (CoreBinaryPath must be immutable over API): %+v", eng.Config().Updates)
 	}
 
+	// Verify /api/stats and /api/stats/reset return valid heatmap report.
+	statsResp := authReq(http.MethodGet, "/api/stats", nil)
+	var statsBody struct {
+		Heatmap []any `json:"heatmap"`
+		Hourly  []any `json:"hourly"`
+	}
+	_ = json.NewDecoder(statsResp.Body).Decode(&statsBody)
+	statsResp.Body.Close()
+	if statsResp.StatusCode != http.StatusOK || len(statsBody.Heatmap) < 25*7 || len(statsBody.Hourly) != 24 {
+		t.Fatalf("unexpected /api/stats response: status=%d heatmap=%d hourly=%d", statsResp.StatusCode, len(statsBody.Heatmap), len(statsBody.Hourly))
+	}
+	resetResp := authReq(http.MethodPost, "/api/stats/reset", map[string]any{})
+	drainClose(resetResp)
+	if resetResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/stats/reset failed: %d", resetResp.StatusCode)
+	}
+
+	// Verify /api/nodes/probe rejects invalid mode and /api/nodes/probe/cancel succeeds.
+	badProbe := authReq(http.MethodPost, "/api/nodes/probe", map[string]string{"mode": "invalid"})
+	drainClose(badProbe)
+	if badProbe.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid probe mode, got %d", badProbe.StatusCode)
+	}
+	cancelProbe := authReq(http.MethodPost, "/api/nodes/probe/cancel", map[string]any{})
+	drainClose(cancelProbe)
+	if cancelProbe.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for probe cancel, got %d", cancelProbe.StatusCode)
+	}
+
 	// Verify SSE streams initial status event AND closes immediately on Server.Shutdown.
 	sseCtx, sseCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer sseCancel()

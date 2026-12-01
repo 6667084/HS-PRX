@@ -249,13 +249,13 @@ func hsPrxDarwinProbeNow() {
 	activeMu.RUnlock()
 	if opts.Engine != nil {
 		go func() {
-			opts.Engine.ProbeAll()
+			opts.Engine.ProbeAllWithMode("real")
 		}()
 		return
 	}
 	if opts.APIURL != "" {
 		go func() {
-			_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodPost, "/api/nodes/probe", map[string]string{}, nil)
+			_ = desktopAPIDo(opts.APIURL, opts.APIToken, http.MethodPost, "/api/nodes/probe", map[string]string{"mode": "real"}, nil)
 		}()
 	}
 }

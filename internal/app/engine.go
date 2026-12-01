@@ -16,11 +16,12 @@ import (
 	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
 	"github.com/6667084/HS-PRX/internal/singbox"
+	"github.com/6667084/HS-PRX/internal/stats"
 	"github.com/6667084/HS-PRX/internal/updater"
 )
 
 var (
-	Version   = "1.5.0"
+	Version   = "1.6.0"
 	BuildMode = "cli"
 )
 
@@ -31,26 +32,28 @@ const (
 )
 
 type StatusSnapshot struct {
-	Version      string               `json:"version"`
-	BuildMode    string               `json:"build_mode"`
-	OS           string               `json:"os"`
-	Arch         string               `json:"arch"`
-	Language     string               `json:"language"`
-	Desktop      config.DesktopConfig `json:"desktop"`
-	Core         singbox.Status       `json:"core"`
-	Routing      config.RoutingConfig `json:"routing"`
-	DNS          config.DNSConfig     `json:"dns"`
-	DNSStatus    []DNSServerStatus    `json:"dns_status,omitempty"`
-	Endpoints    []EndpointRuntime    `json:"endpoints"`
-	Nodes        []NodeRuntime        `json:"nodes"`
+	Version                string                `json:"version"`
+	BuildMode              string                `json:"build_mode"`
+	OS                     string                `json:"os"`
+	Arch                   string                `json:"arch"`
+	Language               string                `json:"language"`
+	Desktop                config.DesktopConfig  `json:"desktop"`
+	Core                   singbox.Status        `json:"core"`
+	Routing                config.RoutingConfig  `json:"routing"`
+	DNS                    config.DNSConfig      `json:"dns"`
+	DNSStatus              []DNSServerStatus     `json:"dns_status,omitempty"`
+	Endpoints              []EndpointRuntime     `json:"endpoints"`
+	Nodes                  []NodeRuntime         `json:"nodes"`
+	ProbeProgress          health.ProbeProgress  `json:"probe_progress"`
+	Stats                  stats.Summary         `json:"stats"`
 	HealthConfig           config.HealthConfig   `json:"health_config"`
 	AlertConfig            config.AlertConfig    `json:"alert_config"`
 	NotificationPermission notify.PermissionInfo `json:"notification_permission"`
 	UpdateConfig           config.UpdateConfig   `json:"update_config"`
-	UpdateState  updater.State        `json:"update_state"`
-	RecentEvents []notify.Event       `json:"recent_events"`
-	CriticalDown []string             `json:"critical_down,omitempty"`
-	Timestamp    time.Time            `json:"timestamp"`
+	UpdateState            updater.State         `json:"update_state"`
+	RecentEvents           []notify.Event        `json:"recent_events"`
+	CriticalDown           []string              `json:"critical_down,omitempty"`
+	Timestamp              time.Time             `json:"timestamp"`
 }
 
 type EndpointRuntime struct {
@@ -76,6 +79,8 @@ type Engine struct {
 	cfg            config.Config
 	core           *singbox.Manager
 	monitor        *health.Monitor
+	prober         *health.SingboxProber
+	stats          *stats.Collector
 	notifier       *notify.Dispatcher
 	updater        *updater.Manager
 	logFile        *os.File
@@ -133,11 +138,21 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		cfg:        cfg,
 		core:       coreMgr,
 		monitor:    monitor,
+		prober:     prober,
 		notifier:   notifier,
 		logFile:    logFile,
 		changeSubs: map[chan struct{}]struct{}{},
 		dnsStates:  map[string]DNSServerStatus{},
 	}
+
+	statsCol := stats.NewCollector(paths.DataDir, eng.Config)
+	statsCol.SetProbeBytesConsumer(prober.ConsumeProbeBytes)
+	statsCol.SetOnTick(func() {
+		if !eng.isShuttingDown() {
+			eng.notifyChange()
+		}
+	})
+	eng.stats = statsCol
 
 	upd := updater.NewManager(paths, eng.Config)
 	upd.SetAppInfo(Version, BuildMode)
@@ -390,6 +405,7 @@ func (e *Engine) Notifier() *notify.Dispatcher { return e.notifier }
 func (e *Engine) Monitor() *health.Monitor     { return e.monitor }
 func (e *Engine) Updater() *updater.Manager    { return e.updater }
 func (e *Engine) Core() *singbox.Manager       { return e.core }
+func (e *Engine) Stats() *stats.Collector      { return e.stats }
 
 func (e *Engine) Config() config.Config {
 	e.mu.RLock()
@@ -409,6 +425,7 @@ func (e *Engine) Start(ctx context.Context) error {
 
 	e.updater.StartScheduler(runCtx)
 	e.startDNSMonitor(runCtx)
+	e.stats.Start(runCtx, e.core)
 
 	if err := e.StartCore(runCtx); err != nil {
 		e.notifier.Emit(notify.Event{
@@ -438,6 +455,7 @@ func (e *Engine) Shutdown() error {
 	}
 	e.updater.StopScheduler()
 	e.stopDNSMonitor()
+	e.stats.Stop()
 	e.monitor.SetPaused(true)
 	e.monitor.Stop()
 	err := e.core.Stop()
@@ -623,15 +641,40 @@ func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) err
 // ProbeAll runs an on-demand probe using the Engine's long-lived context so a client HTTP disconnect
 // never cancels probes and poisons node health.
 func (e *Engine) ProbeAll() map[string]health.NodeStatus {
-	ctx, cancel := context.WithTimeout(e.baseContext(), 30*time.Second)
+	return e.ProbeAllWithMode(health.ProbeModeDefault)
+}
+
+func (e *Engine) ProbeAllWithMode(mode string) map[string]health.NodeStatus {
+	timeout := 30 * time.Second
+	norm, err := health.NormalizeProbeMode(mode)
+	if err == nil && (norm == health.ProbeModeSpeed || norm == health.ProbeModeAll) {
+		nodeCount := len(e.Config().Nodes)
+		if nodeCount < 1 {
+			nodeCount = 1
+		}
+		timeout = time.Duration(nodeCount)*20*time.Second + 30*time.Second
+	}
+	ctx, cancel := context.WithTimeout(e.baseContext(), timeout)
 	defer cancel()
-	return e.monitor.ProbeAll(ctx)
+	return e.monitor.ProbeAllWithMode(ctx, mode)
 }
 
 func (e *Engine) ProbeNode(nodeID string) (health.NodeStatus, error) {
-	ctx, cancel := context.WithTimeout(e.baseContext(), 15*time.Second)
+	return e.ProbeNodeWithMode(nodeID, health.ProbeModeDefault)
+}
+
+func (e *Engine) ProbeNodeWithMode(nodeID, mode string) (health.NodeStatus, error) {
+	timeout := 15 * time.Second
+	if norm, err := health.NormalizeProbeMode(mode); err == nil && (norm == health.ProbeModeSpeed || norm == health.ProbeModeAll) {
+		timeout = 35 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(e.baseContext(), timeout)
 	defer cancel()
-	return e.monitor.ProbeNode(ctx, nodeID)
+	return e.monitor.ProbeNodeWithMode(ctx, nodeID, mode)
+}
+
+func (e *Engine) CancelActiveProbe() {
+	e.monitor.CancelActiveProbe()
 }
 
 func (e *Engine) handleCoreCrash(exitErr error) {
@@ -779,8 +822,10 @@ func (e *Engine) Status() StatusSnapshot {
 		Routing:      cfg.Routing,
 		DNS:          cfg.DNS,
 		DNSStatus:    dnsStatus,
-		Endpoints:    epsRT,
-		Nodes:        nodesRT,
+		Endpoints:              epsRT,
+		Nodes:                  nodesRT,
+		ProbeProgress:          e.monitor.ProbeProgress(),
+		Stats:                  e.stats.Summary(),
 		HealthConfig:           cfg.Health,
 		AlertConfig:            cfg.Alerts,
 		NotificationPermission: e.notifier.NotificationPermissionCached(),

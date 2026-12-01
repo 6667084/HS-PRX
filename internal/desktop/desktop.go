@@ -75,12 +75,8 @@ func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
 		} else if er.ActiveNodeName != "" {
 			li := latByNode[er.ActiveNodeID]
 			switch {
-			case li.realMS > 0 && li.tcpMS > 0:
-				detail = fmt.Sprintf("%s · 真实 %dms / TCP %dms", er.ActiveNodeName, li.realMS, li.tcpMS)
 			case li.realMS > 0:
 				detail = fmt.Sprintf("%s · %dms", er.ActiveNodeName, li.realMS)
-			case li.tcpMS > 0:
-				detail = fmt.Sprintf("%s · TCP %dms", er.ActiveNodeName, li.tcpMS)
 			default:
 				detail = er.ActiveNodeName
 			}

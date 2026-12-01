@@ -12,12 +12,13 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 |---|---|
 | `hs-prx` / `hs-prx app [--minimized]` | 启动原生桌面菜单栏应用（若后台守护服务已在运行则自动附着；无图形环境自动降级为 `serve`） |
 | `hs-prx serve [--listen 127.0.0.1:23330] [--daemon]` | 运行代理核心、本地 API 与内嵌管理界面（`--daemon` 模式下若桌面端已持有实例锁则静默待机并在退出时自动接管） |
-| `hs-prx status [--json]` | 查看内核状态、端口激活节点、真实延迟与 TCP Ping、分流模式、窗口配置与更新状态 |
-| `hs-prx node ls [--json]` | 列出所有 AnyTLS 节点、健康状态、真实延迟与 TCP Ping |
+| `hs-prx status [--json]` | 查看内核状态、端口激活节点、真实延迟、今日流量汇总、分流模式、窗口配置与更新状态 |
+| `hs-prx stats [reset] [--json]` | 查看流量统计、实时速率、近一年 52 周用量热力图与节点/端口排行（`reset` 清空统计） |
+| `hs-prx node ls [--json]` | 列出所有 AnyTLS 节点、健康状态、真实延迟、TCP Ping 与真实下载速度 |
 | `hs-prx node add --name 香港 --server 主机 --port 443 --password 密码 [--sni ...] [--insecure]` | 手动添加 AnyTLS 节点 |
 | `hs-prx node import <链接\|文件\|订阅URL> [--bind ep-default]` | 导入 `anytls://` 链接、多行文本、Clash YAML 或在线订阅 |
 | `hs-prx node rm <节点ID>` | 删除节点 |
-| `hs-prx node probe [节点ID]` | 立即并发测试全部或指定节点的**真实代理延迟**与 **TCP Ping** |
+| `hs-prx node probe [节点ID] [--mode real\|tcp\|speed\|all]` | 按需分别或逐一测试**真实代理延迟**、**TCP Ping** 与 **真实下载速度** |
 | `hs-prx port ls [--json]` | 列出所有本地 / 局域网代理端口与绑定队列 |
 | `hs-prx port add --name 局域网 --protocol mixed --listen 0.0.0.0 --port 23334 [--auth-user u --auth-pass p]` | 新增代理端口 |
 | `hs-prx port set <端口ID> [--protocol ...] [--listen ...] [--port ...] [--auth-enabled true\|false]` | 修改端口参数、监听地址与认证 |
@@ -53,7 +54,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `GET /api/nodes` / `POST /api/nodes` / `PUT /api/nodes/{id}` / `DELETE /api/nodes/{id}` | 节点增删改查 |
 | `GET /api/nodes/{id}/uri` | 导出指定节点的标准 `anytls://` 分享链接 |
 | `POST /api/nodes/import` | 批量导入节点或在线订阅（`{"input":"...","bind_endpoint_id":"..."}`） |
-| `POST /api/nodes/probe` | 立即触发真实延迟 + TCP Ping 测速（可选 `{"node_id":"..."}`） |
+| `POST /api/nodes/probe` / `POST /api/nodes/probe/cancel` | 触发指定模式测速（`{"node_id":"...","mode":"real\|tcp\|speed\|all","async":true}`）或取消批量测速 |
+| `GET /api/stats` / `POST /api/stats/reset` | 查询完整流量统计报告（52 周用量热力图、实时速率曲线、24 小时柱状分布、节点与端口排行）或清空统计 |
 | `GET /api/endpoints` / `POST /api/endpoints` / `PUT /api/endpoints/{id}` / `DELETE /api/endpoints/{id}` | 代理端口增删改查 |
 | `POST /api/endpoints/{id}/select` | 手动热切端口当前活跃节点（`{"node_id":"..."}`） |
 | `GET /api/routing` / `PUT /api/routing` | 读写分流模式与规则列表 |

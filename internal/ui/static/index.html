@@ -9,6 +9,112 @@
   <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
+  <!-- 顶部状态栏弹出面板（参考 Magpie：精简紧凑，右上角固定「刷新 / 新窗口打开 / 设置」三按钮） -->
+  <div class="popover-shell hidden" id="popoverShell">
+    <header class="pop-header">
+      <div class="pop-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+            <rect width="24" height="24" rx="6" fill="currentColor"/>
+            <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
+            <circle cx="16.4" cy="12" r="2.2" fill="#22c55e"/>
+          </svg>
+        </span>
+        <span class="pop-brand-name">HS-PRX</span>
+        <span class="dot" id="popCoreDot"></span>
+        <span class="mono muted small" id="popCoreState">启动中</span>
+      </div>
+
+      <div class="pop-actions" role="toolbar" aria-label="快捷操作">
+        <button class="pop-icon-btn" id="popRefreshBtn" title="刷新状态并检测真实延迟" aria-label="刷新">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.15"/>
+            <path d="M16.5 3.8v2.8h-2.8"/>
+          </svg>
+        </button>
+        <button class="pop-icon-btn" id="popOpenWinBtn" title="在新窗口打开主界面" aria-label="新窗口打开">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="14" height="12" rx="2.5"/>
+            <path d="M10.5 9.5L15 5M11.6 5H15v3.4"/>
+          </svg>
+        </button>
+        <button class="pop-icon-btn" id="popSettingsBtn" title="打开系统设置" aria-label="设置">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="10" cy="10" r="2.5"/>
+            <path d="M16.1 10c0-.4-.04-.78-.11-1.15l1.46-1.13a.45.45 0 0 0 .11-.57l-1.38-2.39a.45.45 0 0 0-.54-.2l-1.72.69a5.9 5.9 0 0 0-1.99-1.15l-.26-1.83a.45.45 0 0 0-.45-.38H8.78a.45.45 0 0 0-.45.38l-.26 1.83a5.9 5.9 0 0 0-1.99 1.15l-1.72-.69a.45.45 0 0 0-.54.2L2.44 7.15a.45.45 0 0 0 .11.57l1.46 1.13A6.2 6.2 0 0 0 3.9 10c0 .4.04.78.11 1.15L2.55 12.28a.45.45 0 0 0-.11.57l1.38 2.39c.11.19.34.27.54.2l1.72-.69c.59.49 1.26.88 1.99 1.15l.26 1.83c.04.22.23.38.45.38h2.44c.22 0 .41-.16.45-.38l.26-1.83a5.9 5.9 0 0 0 1.99-1.15l1.72.69c.2.07.43-.01.54-.2l1.38-2.39a.45.45 0 0 0-.11-.57l-1.46-1.13c.07-.37.11-.75.11-1.15Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="pop-body">
+      <div class="pop-critical hidden" id="popCriticalBar">
+        <span class="dot down pulse"></span>
+        <span id="popCriticalText"></span>
+      </div>
+
+      <!-- 代理服务开关与核心速览 -->
+      <div class="surface pop-card">
+        <div class="pop-service-row">
+          <div class="pop-service-main">
+            <div class="pop-service-title">AnyTLS 代理网关</div>
+            <div class="pop-service-sub mono" id="popServiceSub">—</div>
+          </div>
+          <label class="switch" id="popCoreSwitchWrap" title="启动 / 停止代理内核">
+            <input type="checkbox" id="popCoreSwitch" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="pop-kpi-grid">
+          <div class="pop-kpi">
+            <div class="pop-kpi-lbl">今日流量</div>
+            <div class="pop-kpi-val mono" id="popTodayTotal">0 B</div>
+            <div class="pop-kpi-sub mono" id="popTodaySplit">↑ 0 B · ↓ 0 B</div>
+          </div>
+          <div class="pop-kpi">
+            <div class="pop-kpi-lbl">实时速率</div>
+            <div class="pop-kpi-val mono" id="popLiveRate">0 B/s</div>
+            <div class="pop-kpi-sub mono" id="popActiveConns">0 活跃连接</div>
+          </div>
+          <button type="button" class="pop-kpi pop-kpi-btn" id="popRouteBtn" title="点击切换分流模式">
+            <div class="pop-kpi-lbl">分流模式</div>
+            <div class="pop-kpi-val" id="popRouteMode">—</div>
+            <div class="pop-kpi-sub">点击快速切换</div>
+          </button>
+        </div>
+      </div>
+
+      <!-- 近期用量迷你热力图（点击直达主窗口「统计」） -->
+      <div class="surface pop-card pop-heat-card" id="popHeatCard" role="button" tabindex="0" title="点击在新窗口查看完整统计与 26 周用量热力图">
+        <div class="pop-card-head">
+          <span class="pop-card-title">近 14 天用量热力图</span>
+          <span class="pop-card-link" id="popHeatMeta">查看统计 ›</span>
+        </div>
+        <div class="pop-mini-heat" id="popMiniHeat"></div>
+      </div>
+
+      <!-- 代理端口与出口节点（默认仅显示真实延迟） -->
+      <div class="pop-section-head">
+        <span>代理端口与当前出口</span>
+        <span class="small muted">默认仅显示真实延迟</span>
+      </div>
+      <div class="pop-ports-wrap" id="popPortsWrap"></div>
+    </div>
+
+    <footer class="pop-footer">
+      <div class="pop-footer-left">
+        <span class="mono muted small" id="popVersionText">v—</span>
+        <button type="button" class="pop-update-pill hidden" id="popUpdatePill">发现新版</button>
+      </div>
+      <div class="pop-footer-right">
+        <button type="button" class="ghost-text small" id="popOpenStatsBtn">统计</button>
+        <button type="button" class="ghost-text small" id="popOpenNodesBtn">测速</button>
+        <button type="button" class="ghost-text small danger" id="popQuitBtn">退出</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 完整主窗口界面 -->
   <div class="shell" id="appShell">
     <header class="topbar">
       <div class="brand">
@@ -27,28 +133,18 @@
       </div>
 
       <nav class="tabs" id="navTabs" role="tablist">
-        <button class="tab active" data-tab="ports" role="tab">端口</button>
+        <button class="tab active" data-tab="ports" role="tab">状态</button>
         <button class="tab" data-tab="nodes" role="tab">节点</button>
+        <button class="tab" data-tab="stats" role="tab">统计</button>
         <button class="tab" data-tab="routing" role="tab">分流</button>
         <button class="tab" data-tab="system" role="tab">设置<span class="tab-dot hidden" id="tabSystemDot" aria-hidden="true"></span></button>
       </nav>
 
       <div class="top-actions">
-        <button class="ghost-icon" id="topProbeBtn" title="全部节点测速（真实延迟 + TCP Ping）" aria-label="全部节点测速">
+        <button class="ghost-icon" id="topProbeBtn" title="刷新状态并检测全部节点真实延迟" aria-label="刷新并检测真实延迟">
           <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
             <path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.15"/>
             <path d="M16.5 3.8v2.8h-2.8"/>
-          </svg>
-        </button>
-        <button class="ghost-icon hidden" id="windowModeBtn" title="切换独立窗口 / 吸附顶部菜单栏" aria-label="切换窗口吸附模式">
-          <svg class="icon-popout" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="4" width="14" height="12" rx="2.5"/>
-            <path d="M10.5 9.5L15 5M11.8 5H15v3.2"/>
-          </svg>
-          <svg class="icon-dockbar" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 4.5h14"/>
-            <rect x="4.5" y="7.5" width="11" height="8.5" rx="2"/>
-            <path d="M10 4.5v3"/>
           </svg>
         </button>
         <button class="ghost-icon" id="themeBtn" title="切换浅色 / 深色主题" aria-label="切换主题">
@@ -60,7 +156,7 @@
             <path d="M15.9 12.6A6.5 6.5 0 0 1 7.4 4.1a6.5 6.5 0 1 0 8.5 8.5Z"/>
           </svg>
         </button>
-        <label class="switch core-switch" title="启动 / 停止代理内核">
+        <label class="switch core-switch" id="corePowerSwitchWrap" title="启动 / 停止代理内核">
           <input type="checkbox" id="corePowerSwitch" />
           <span class="switch-track"></span>
         </label>
@@ -76,7 +172,7 @@
     </div>
 
     <main class="content">
-      <!-- 端口与实时故障转移 -->
+      <!-- 状态：端口与实时故障转移（默认仅显示真实延迟） -->
       <section class="view active" id="view-ports">
         <div class="section-bar">
           <div class="section-kicker">
@@ -86,7 +182,7 @@
           </div>
           <div class="section-tools">
             <button class="mode-chip" id="routeQuickBtn" title="点击切换分流模式">—</button>
-            <button class="ghost-text" id="portsProbeBtn">全部测速</button>
+            <button class="ghost-text" id="portsProbeBtn" title="检测所有节点真实代理延迟">测真实延迟</button>
           </div>
         </div>
 
@@ -113,25 +209,166 @@
         <div class="surface group-list" id="portsList"></div>
       </section>
 
-      <!-- AnyTLS 节点 -->
+      <!-- 节点：支持分别或自动逐一测试真实延迟、TCP Ping 与真实速度 -->
       <section class="view" id="view-nodes">
-        <div class="section-bar">
+        <div class="section-bar nodes-section-bar">
           <div class="section-kicker">
-            <span>AnyTLS 节点</span>
-            <span class="kicker-sub">同时检测真实代理延迟与 TCP Ping</span>
+            <span>状态节点</span>
+            <span class="kicker-sub">支持单项独立测试或自动逐一全测（真实延迟 · TCP Ping · 真实速度）</span>
           </div>
           <div class="section-tools">
-            <button class="ghost-text" id="nodesProbeBtn">全部测速</button>
             <button class="ghost-text" id="importNodeBtn">导入链接 / 订阅</button>
             <button class="ghost-text strong" id="addNodeBtn">+ 添加节点</button>
           </div>
         </div>
 
-        <div class="surface group-list" id="nodesList"></div>
+        <div class="node-test-toolbar surface">
+          <div class="node-test-group">
+            <button type="button" class="btn sm" id="nodesProbeRealBtn" title="并发测试全部节点的端到端真实代理延迟">测真实延迟</button>
+            <button type="button" class="btn sm" id="nodesProbeTcpBtn" title="并发测试全部节点的直连 TCP 握手延迟">测 TCP Ping</button>
+            <button type="button" class="btn sm" id="nodesProbeSpeedBtn" title="按顺序逐一测试全部节点的真实下载带宽（避免带宽互相抢占）">测真实速度</button>
+            <button type="button" class="btn sm primary" id="nodesProbeAllBtn" title="自动逐一为每个节点依次执行：真实延迟 → TCP Ping → 真实速度">自动逐一全测</button>
+            <button type="button" class="btn sm danger-outline hidden" id="nodesProbeCancelBtn">停止测试</button>
+          </div>
+          <span class="small muted node-test-hint">点击节点行内任意指标胶囊可单独重测该项</span>
+        </div>
+
+        <div class="probe-progress-bar surface hidden" id="probeProgressBar">
+          <div class="probe-progress-top">
+            <div class="probe-progress-left">
+              <span class="dot ok pulse-ok"></span>
+              <span id="probeProgressText">正在逐一测试…</span>
+            </div>
+            <span class="mono small muted" id="probeProgressCount">0/0</span>
+          </div>
+          <div class="probe-progress-track">
+            <div class="probe-progress-fill" id="probeProgressFill" style="width:0%"></div>
+          </div>
+        </div>
+
+        <div class="surface group-list top-gap-sm" id="nodesList"></div>
 
         <div class="list-footer">
           <button class="ghost-text" id="addNodeFootBtn">+ 添加节点</button>
           <button class="ghost-text" id="importNodeFootBtn">导入链接 / 订阅</button>
+        </div>
+      </section>
+
+      <!-- 统计：用量热力图、实时速率曲线、24 小时分布与节点/端口排行 -->
+      <section class="view" id="view-stats">
+        <div class="section-bar">
+          <div class="section-kicker">
+            <span>用量统计与热力图</span>
+            <span class="kicker-sub mono" id="statsLiveStrip">↑ 0 B/s · ↓ 0 B/s</span>
+          </div>
+          <div class="section-tools">
+            <button class="ghost-text" id="statsRefreshBtn">刷新</button>
+            <button class="ghost-text danger" id="statsResetBtn">清空统计</button>
+          </div>
+        </div>
+
+        <div class="stats-kpi-grid">
+          <div class="surface stat-kpi-card">
+            <div class="stat-kpi-lbl">今日总流量</div>
+            <div class="stat-kpi-val mono" id="stTodayTotal">0 B</div>
+            <div class="stat-kpi-sub mono" id="stTodaySplit">↑ 0 B · ↓ 0 B</div>
+          </div>
+          <div class="surface stat-kpi-card">
+            <div class="stat-kpi-lbl">近 30 天用量</div>
+            <div class="stat-kpi-val mono" id="st30dTotal">0 B</div>
+            <div class="stat-kpi-sub mono" id="st7dSub">近 7 天 0 B</div>
+          </div>
+          <div class="surface stat-kpi-card">
+            <div class="stat-kpi-lbl">累计总流量</div>
+            <div class="stat-kpi-val mono" id="stAllTotal">0 B</div>
+            <div class="stat-kpi-sub mono" id="stConnsSub">0 连接 · 当前 0 活跃</div>
+          </div>
+          <div class="surface stat-kpi-card">
+            <div class="stat-kpi-lbl">活跃记录</div>
+            <div class="stat-kpi-val mono" id="stActiveDays">0 天</div>
+            <div class="stat-kpi-sub mono" id="stStreakMem">连续 0 天 · 内存 —</div>
+          </div>
+        </div>
+
+        <!-- 用量热力图卡片（近一年 52 周，7 × 52 正方形日历网格） -->
+        <div class="surface pad top-gap">
+          <div class="card-head-row">
+            <div>
+              <span class="card-head">用量热力图（近一年）</span>
+              <span class="small muted" id="stHeatmapPeak" style="margin-left:8px;"></span>
+            </div>
+            <div class="heat-legend small muted">
+              <span>少</span>
+              <span class="heat-cell lvl-0"></span>
+              <span class="heat-cell lvl-1"></span>
+              <span class="heat-cell lvl-2"></span>
+              <span class="heat-cell lvl-3"></span>
+              <span class="heat-cell lvl-4"></span>
+              <span>多</span>
+            </div>
+          </div>
+          <div class="heatmap-wrap" id="heatmapWrap">
+            <div class="heatmap-months" id="heatmapMonths"></div>
+            <div class="heatmap-body">
+              <div class="heatmap-weekdays" aria-hidden="true">
+                <span></span><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span>
+              </div>
+              <div class="heatmap-grid" id="heatmapGrid"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 实时速率曲线 + 24 小时柱状分布 -->
+        <div class="grid-2 top-gap">
+          <div class="surface pad">
+            <div class="card-head-row">
+              <span class="card-head">实时速率（近 2 分钟）</span>
+              <span class="small mono muted" id="stSpeedPeak">峰值 —</span>
+            </div>
+            <div class="spark-box" id="liveSparkBox">
+              <svg id="liveSparkSvg" viewBox="0 0 420 118" preserveAspectRatio="none"></svg>
+            </div>
+            <div class="spark-legend small muted">
+              <span><i class="leg-dot down-col"></i>下载 <b class="mono" id="stCurDown">0 B/s</b></span>
+              <span><i class="leg-dot up-col"></i>上传 <b class="mono" id="stCurUp">0 B/s</b></span>
+            </div>
+          </div>
+
+          <div class="surface pad">
+            <div class="card-head-row">
+              <span class="card-head">近 24 小时流量分布</span>
+              <span class="small mono muted" id="stHourlyPeak">峰值 —</span>
+            </div>
+            <div class="hourly-bars" id="hourlyBars"></div>
+            <div class="split-ratio-wrap top-gap-sm">
+              <div class="split-ratio-head small muted">
+                <span>代理 vs 直连流量占比</span>
+                <span class="mono" id="stProxyRatioText">—</span>
+              </div>
+              <div class="split-ratio-track">
+                <div class="split-ratio-proxy" id="stProxyRatioBar" style="width:100%"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 节点排行 + 端口排行 -->
+        <div class="grid-2 top-gap">
+          <div class="surface pad">
+            <div class="card-head-row">
+              <span class="card-head">节点用量排行</span>
+              <span class="small muted">按累计代理流量排序</span>
+            </div>
+            <div class="rank-list" id="statsNodeRank"></div>
+          </div>
+
+          <div class="surface pad">
+            <div class="card-head-row">
+              <span class="card-head">代理端口用量分布</span>
+              <span class="small muted">按本地入口端口汇总</span>
+            </div>
+            <div class="rank-list" id="statsEpRank"></div>
+          </div>
         </div>
       </section>
 
@@ -227,7 +464,7 @@
             <div class="group-row compact">
               <div class="row-main">
                 <div class="row-title">吸附顶部菜单栏</div>
-                <div class="row-sub">点击顶部菜单栏图标直接展开完整界面</div>
+                <div class="row-sub">点击顶部菜单栏图标弹出精简状态面板（右上角支持刷新、新窗口打开与设置）</div>
               </div>
               <label class="switch">
                 <input type="checkbox" id="deskPopoverChk" />
@@ -531,6 +768,9 @@
       </section>
     </main>
   </div>
+
+  <!-- 悬浮热力图提示层 -->
+  <div class="heat-tooltip hidden" id="heatTooltip"></div>
 
   <!-- 弹窗表单 -->
   <div class="modal-backdrop hidden" id="modalBackdrop">

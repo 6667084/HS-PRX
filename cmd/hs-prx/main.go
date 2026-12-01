@@ -25,6 +25,7 @@ import (
 	"github.com/6667084/HS-PRX/internal/daemon"
 	"github.com/6667084/HS-PRX/internal/desktop"
 	"github.com/6667084/HS-PRX/internal/notify"
+	"github.com/6667084/HS-PRX/internal/stats"
 	"github.com/6667084/HS-PRX/internal/ui"
 	"github.com/6667084/HS-PRX/internal/updater"
 )
@@ -116,6 +117,8 @@ func run(rawArgs []string) int {
 		return cmdRouting(ctx, sub)
 	case "dns":
 		return cmdDNS(ctx, sub)
+	case "stats", "stat":
+		return cmdStats(ctx, sub)
 	case "update":
 		return cmdUpdate(ctx, sub)
 	case "alerts", "alert":
@@ -451,8 +454,14 @@ func cmdNode(ctx *cliContext, args []string) int {
 				} else if nr.Health.TCPPingError != "" {
 					tcpLat = "失败"
 				}
-				fmt.Printf("%-14s %-18s %s:%d  %-8s 真实:%-7s TCP:%s\n",
-					nr.Node.ID, nr.Node.Name, nr.Node.Server, nr.Node.Port, nr.Health.Status, realLat, tcpLat)
+				spdStr := "-"
+				if nr.Health.SpeedMbps > 0 {
+					spdStr = fmt.Sprintf("%.1fMbps", nr.Health.SpeedMbps)
+				} else if nr.Health.SpeedError != "" {
+					spdStr = "失败"
+				}
+				fmt.Printf("%-14s %-18s %s:%d  %-8s 真实:%-7s TCP:%-7s 速度:%s\n",
+					nr.Node.ID, nr.Node.Name, nr.Node.Server, nr.Node.Port, nr.Health.Status, realLat, tcpLat, spdStr)
 			}
 			return 0
 		}
@@ -655,9 +664,17 @@ func cmdNode(ctx *cliContext, args []string) int {
 		return printResult(ctx, map[string]string{"deleted": id}, "deleted node "+id)
 
 	case "probe":
-		body := map[string]string{}
-		if len(args) > 1 {
-			body["node_id"] = args[1]
+		fs := flag.NewFlagSet("node probe", flag.ContinueOnError)
+		mode := fs.String("mode", "", "测速模式：real | tcp | speed | all（默认 real+tcp）")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		body := map[string]any{}
+		if fs.NArg() > 0 {
+			body["node_id"] = fs.Arg(0)
+		}
+		if strings.TrimSpace(*mode) != "" {
+			body["mode"] = strings.TrimSpace(*mode)
 		}
 		var resp map[string]any
 		if err := ctx.apiDo(http.MethodPost, "/api/nodes/probe", body, &resp); err != nil {
@@ -1785,13 +1802,61 @@ func printJSON(v any) int {
 	return 0
 }
 
+func cmdStats(ctx *cliContext, args []string) int {
+	if len(args) > 0 && args[0] == "reset" {
+		var resp map[string]any
+		if err := ctx.apiDo(http.MethodPost, "/api/stats/reset", map[string]any{}, &resp); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, resp, "已清空流量统计与热力图记录")
+	}
+	var rep stats.Report
+	if err := ctx.apiDo(http.MethodGet, "/api/stats", nil, &rep); err != nil {
+		return fail(err)
+	}
+	if ctx.jsonOut {
+		return printJSON(rep)
+	}
+	fmt.Printf("今日流量：%s（上传 %s / 下载 %s） · 活跃连接：%d\n",
+		formatBytesCLI(rep.TodayTotal), formatBytesCLI(rep.TodayUpload), formatBytesCLI(rep.TodayDownload), rep.ActiveConnections)
+	fmt.Printf("累计流量：%s（近 7 天 %s / 近 30 天 %s） · 活跃天数：%d 天（连续 %d 天）\n",
+		formatBytesCLI(rep.TotalBytes), formatBytesCLI(rep.Last7DaysBytes), formatBytesCLI(rep.Last30DaysBytes), rep.ActiveDays, rep.CurrentStreakDays)
+	fmt.Printf("实时速率：↑ %s/s  ↓ %s/s · 内核内存：%s\n",
+		formatBytesCLI(rep.UpBPS), formatBytesCLI(rep.DownBPS), formatBytesCLI(rep.MemoryBytes))
+	return 0
+}
+
+func formatBytesCLI(b int64) string {
+	const (
+		kb = 1024.0
+		mb = 1024.0 * kb
+		gb = 1024.0 * mb
+		tb = 1024.0 * gb
+	)
+	v := float64(b)
+	switch {
+	case v >= tb:
+		return fmt.Sprintf("%.2f TB", v/tb)
+	case v >= gb:
+		return fmt.Sprintf("%.2f GB", v/gb)
+	case v >= mb:
+		return fmt.Sprintf("%.2f MB", v/mb)
+	case v >= kb:
+		return fmt.Sprintf("%.1f KB", v/kb)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
 func printProbeStatusLine(st map[string]any) {
 	id, _ := st["node_id"].(string)
 	status, _ := st["status"].(string)
 	realMS, _ := st["latency_ms"].(float64)
 	tcpMS, _ := st["tcp_ping_ms"].(float64)
+	speedMbps, _ := st["speed_mbps"].(float64)
 	lastErr, _ := st["last_error"].(string)
 	tcpErr, _ := st["tcp_ping_error"].(string)
+	speedErr, _ := st["speed_error"].(string)
 
 	realStr := "-"
 	if realMS > 0 {
@@ -1805,7 +1870,13 @@ func printProbeStatusLine(st map[string]any) {
 	} else if tcpErr != "" {
 		tcpStr = "失败（" + tcpErr + "）"
 	}
-	fmt.Printf("%-14s 状态:%-8s 真实延迟:%-18s TCP Ping:%s\n", id, status, realStr, tcpStr)
+	spdStr := "-"
+	if speedMbps > 0 {
+		spdStr = fmt.Sprintf("%.2f Mbps", speedMbps)
+	} else if speedErr != "" {
+		spdStr = "失败（" + speedErr + "）"
+	}
+	fmt.Printf("%-14s 状态:%-8s 真实延迟:%-16s TCP Ping:%-14s 真实速度:%s\n", id, status, realStr, tcpStr, spdStr)
 }
 
 func fail(err error) int {
@@ -1823,8 +1894,9 @@ func printHelp() {
   app [--minimized]           启动 Magpie 风格菜单栏桌面应用（如后台服务已运行则自动附着）
   serve [--listen 地址]        运行代理引擎、本地 API 与内嵌管理界面
   status                      查看内核、端口、节点、分流与 DNS 状态
+  stats [reset]               查看流量统计、实时速率与用量热力图（或清空统计）
   node <ls|add|import|rm|probe>
-                              管理 AnyTLS 节点与执行真实延迟 + TCP Ping 测速
+                              管理 AnyTLS 节点与分别/逐一测试真实延迟、TCP Ping、真实速度
   port <ls|add|set|bind|use|rm>
                               管理多端口代理监听、认证与故障转移队列
   routing <get|mode|add|rm>   管理绕过中国大陆 / 白名单 / 黑名单分流规则

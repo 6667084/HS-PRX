@@ -61,11 +61,73 @@ static void hsPrxRefreshNotificationStatusAsync(BOOL notifyGoOnChange) {
     }
 }
 
-@interface HSPrxAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKNavigationDelegate, UNUserNotificationCenterDelegate>
+@interface HSPrxWeakScriptHandler : NSObject <WKScriptMessageHandler>
+@property (weak, nonatomic) id<WKScriptMessageHandler> target;
+- (instancetype)initWithTarget:(id<WKScriptMessageHandler>)target;
+@end
+
+@implementation HSPrxWeakScriptHandler
+- (instancetype)initWithTarget:(id<WKScriptMessageHandler>)target {
+    self = [super init];
+    if (self) {
+        _target = target;
+    }
+    return self;
+}
+- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    [self.target userContentController:userContentController didReceiveScriptMessage:message];
+}
+@end
+
+static NSColor *hsPrxThemeBackgroundColor(NSString *themeOverride) {
+    NSColor *lightCol = [NSColor colorWithSRGBRed:245.0/255.0 green:245.0/255.0 blue:247.0/255.0 alpha:1.0];
+    NSColor *darkCol = [NSColor colorWithSRGBRed:22.0/255.0 green:22.0/255.0 blue:24.0/255.0 alpha:1.0];
+    if ([themeOverride isEqualToString:@"dark"]) {
+        return darkCol;
+    }
+    if ([themeOverride isEqualToString:@"light"]) {
+        return lightCol;
+    }
+    if (@available(macOS 10.15, *)) {
+        return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+            NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
+            if ([match isEqualToString:NSAppearanceNameDarkAqua]) {
+                return darkCol;
+            }
+            return lightCol;
+        }];
+    }
+    return lightCol;
+}
+
+static NSURL *hsPrxBuildURLWithQuery(NSString *baseURL, NSString *key, NSString *val) {
+    if (baseURL.length == 0) return nil;
+    NSURLComponents *comps = [NSURLComponents componentsWithString:baseURL];
+    if (!comps) return [NSURL URLWithString:baseURL];
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithArray:(comps.queryItems ?: @[])];
+    [items addObject:[NSURLQueryItem queryItemWithName:key value:val]];
+    comps.queryItems = items;
+    return comps.URL ?: [NSURL URLWithString:baseURL];
+}
+
+static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
+    if (!child || !parent) return;
+    child.translatesAutoresizingMaskIntoConstraints = NO;
+    [parent addSubview:child];
+    [NSLayoutConstraint activateConstraints:@[
+        [child.leadingAnchor constraintEqualToAnchor:parent.leadingAnchor],
+        [child.trailingAnchor constraintEqualToAnchor:parent.trailingAnchor],
+        [child.topAnchor constraintEqualToAnchor:parent.topAnchor],
+        [child.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor],
+    ]];
+}
+
+@interface HSPrxAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKNavigationDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate>
 @property (strong, nonatomic) NSWindow *window;
 @property (strong, nonatomic) NSPopover *popover;
 @property (strong, nonatomic) NSViewController *popoverVC;
-@property (strong, nonatomic) WKWebView *webView;
+@property (strong, nonatomic) WKWebView *popoverWebView;
+@property (strong, nonatomic) WKWebView *windowWebView;
 @property (strong, nonatomic) NSStatusItem *statusItem;
 @property (strong, nonatomic) id globalMouseMonitor;
 @property (strong, nonatomic) id localKeyMonitor;
@@ -75,7 +137,10 @@ static void hsPrxRefreshNotificationStatusAsync(BOOL notifyGoOnChange) {
 @property (copy, nonatomic) NSString *trayBadge;
 @property (copy, nonatomic) NSString *trayLines;
 @property (copy, nonatomic) NSString *trayRouteMode;
+@property (copy, nonatomic) NSString *pendingWindowTab;
+@property (copy, nonatomic) NSString *themeMode;
 
+@property (assign, nonatomic) BOOL windowLoaded;
 @property (assign, nonatomic) BOOL startMinimized;
 @property (assign, nonatomic) BOOL popoverMode;
 @property (assign, nonatomic) BOOL hideDockIcon;
@@ -88,6 +153,8 @@ static void hsPrxRefreshNotificationStatusAsync(BOOL notifyGoOnChange) {
 - (void)showPopover;
 - (void)closePopover;
 - (void)showStandaloneWindow:(id)sender;
+- (void)showStandaloneWindowWithTab:(NSString *)tab;
+- (void)applyThemeMode:(NSString *)theme;
 - (void)updateTrayWithBadge:(NSString *)badge
                       lines:(NSString *)lines
                   routeMode:(NSString *)mode
@@ -188,6 +255,47 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     [NSApp setMainMenu:menubar];
 }
 
+- (WKWebView *)createPinnedWebViewIn:(NSView *)container {
+    WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+    HSPrxWeakScriptHandler *weakHandler = [[HSPrxWeakScriptHandler alloc] initWithTarget:self];
+    [cfg.userContentController addScriptMessageHandler:weakHandler name:@"hsprx"];
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:container.bounds configuration:cfg];
+    wv.navigationDelegate = self;
+    wv.wantsLayer = YES;
+    if (@available(macOS 12.0, *)) {
+        wv.underPageBackgroundColor = hsPrxThemeBackgroundColor(self.themeMode);
+    }
+    hsPrxPinEdgeToEdge(wv, container);
+    return wv;
+}
+
+- (void)applyThemeMode:(NSString *)theme {
+    self.themeMode = theme ?: @"auto";
+    NSAppearance *app = nil;
+    if ([self.themeMode isEqualToString:@"dark"]) {
+        app = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    } else if ([self.themeMode isEqualToString:@"light"]) {
+        app = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    }
+    NSColor *bg = hsPrxThemeBackgroundColor(self.themeMode);
+    if (self.window) {
+        self.window.appearance = app;
+        self.window.backgroundColor = bg;
+    }
+    if (self.popover) {
+        self.popover.appearance = app;
+    }
+    if (@available(macOS 12.0, *)) {
+        if (self.popoverWebView) self.popoverWebView.underPageBackgroundColor = bg;
+        if (self.windowWebView) self.windowWebView.underPageBackgroundColor = bg;
+    }
+    // Sync theme across both WKWebViews (popover <-> standalone window).
+    NSString *js = [NSString stringWithFormat:@"if (window.hsprxApplyTheme) window.hsprxApplyTheme('%@');",
+                    ([self.themeMode isEqualToString:@"dark"] ? @"dark" : ([self.themeMode isEqualToString:@"light"] ? @"light" : @"auto"))];
+    if (self.popoverWebView) [self.popoverWebView evaluateJavaScript:js completionHandler:nil];
+    if (self.windowWebView) [self.windowWebView evaluateJavaScript:js completionHandler:nil];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self setupMainMenu];
     [self setupUserNotifications];
@@ -195,9 +303,10 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     self.trayBadge = @"stopped";
     self.trayLines = @"HS-PRX · 启动中";
     self.trayRouteMode = @"bypass_cn";
+    self.themeMode = @"auto";
 
-    // Create standalone resizable window (used when detached from menu bar or when menu bar icon is hidden).
-    NSRect frame = NSMakeRect(0, 0, 1020, 700);
+    // Create full standalone resizable window (opened via popover's "Open in New Window" / "Settings", or when popover mode is disabled).
+    NSRect frame = NSMakeRect(0, 0, 1020, 740);
     NSWindowStyleMask style = NSWindowStyleMaskTitled |
                               NSWindowStyleMaskClosable |
                               NSWindowStyleMaskMiniaturizable |
@@ -210,50 +319,52 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     self.window.title = self.windowTitle ?: @"HS-PRX";
     self.window.titleVisibility = NSWindowTitleHidden;
     self.window.titlebarAppearsTransparent = YES;
-    self.window.minSize = NSMakeSize(780, 540);
+    if (@available(macOS 11.0, *)) {
+        self.window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    }
+    self.window.backgroundColor = hsPrxThemeBackgroundColor(self.themeMode);
+    self.window.minSize = NSMakeSize(800, 560);
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
     self.window.delegate = self;
     [self.window center];
 
-    // Create anchored Magpie-style menu bar Popover.
+    self.windowWebView = [self createPinnedWebViewIn:self.window.contentView];
+
+    // Create compact Magpie-style anchored menu bar Popover (440x580).
+    // IMPORTANT: Never overwrite popoverVC.view.frame after NSPopover takes ownership;
+    // NSPopover positions popoverVC.view at (13, 13) inside NSPopoverFrame and mutating
+    // its origin to (0, 0) causes a 13pt translucent gap on the top and right edges.
+    NSSize popSz = NSMakeSize(440.0, 580.0);
     self.popoverVC = [[NSViewController alloc] init];
-    self.popoverVC.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 880, 640)];
-    self.popoverVC.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    self.popoverVC.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, popSz.width, popSz.height)];
 
     self.popover = [[NSPopover alloc] init];
     self.popover.contentViewController = self.popoverVC;
-    self.popover.contentSize = NSMakeSize(880, 640);
-    // ApplicationDefined + outside-click monitor avoids macOS WKWebView <select> dismiss bugs and keeps popover stable during dialogs.
+    self.popover.contentSize = popSz;
     self.popover.behavior = NSPopoverBehaviorApplicationDefined;
     self.popover.animates = YES;
     self.popover.delegate = self;
 
-    // Single shared WKWebView seamlessly reparented between NSPopover and standalone NSWindow.
-    WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-    self.webView = [[WKWebView alloc] initWithFrame:self.popoverVC.view.bounds configuration:cfg];
-    self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    self.webView.navigationDelegate = self;
-    if (self.popoverMode && !self.hideMenuBarIcon) {
-        [self.popoverVC.view addSubview:self.webView];
-    } else {
-        self.webView.frame = self.window.contentView.bounds;
-        [self.window.contentView addSubview:self.webView];
-    }
+    self.popoverWebView = [self createPinnedWebViewIn:self.popoverVC.view];
 
     if (self.initialURL.length > 0) {
-        NSURL *u = [NSURL URLWithString:self.initialURL];
-        if (u) {
-            [self.webView loadRequest:[NSURLRequest requestWithURL:u]];
+        NSURL *winURL = hsPrxBuildURLWithQuery(self.initialURL, @"desktop", @"1");
+        NSURL *popURL = hsPrxBuildURLWithQuery(self.initialURL, @"view", @"popover");
+        if (winURL) {
+            [self.windowWebView loadRequest:[NSURLRequest requestWithURL:winURL]];
+        }
+        if (popURL) {
+            [self.popoverWebView loadRequest:[NSURLRequest requestWithURL:popURL]];
         }
     }
 
-    // Create compact macOS menu bar icon (left-click toggles full UI popover, right-click opens Chinese quick menu).
+    // Create compact macOS menu bar icon (left-click toggles Magpie-style popover, right-click opens Chinese quick menu).
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     if (self.statusItem.button) {
         self.statusItem.button.image = hsPrxCreateStatusBarImage(@"stopped");
         self.statusItem.button.imagePosition = NSImageOnly;
         self.statusItem.button.title = @"";
-        self.statusItem.button.toolTip = @"HS-PRX（点击展开界面，右键打开快捷菜单）";
+        self.statusItem.button.toolTip = @"HS-PRX（点击展开状态面板，右键打开快捷菜单）";
         self.statusItem.button.target = self;
         self.statusItem.button.action = @selector(onStatusItemClick:);
         [self.statusItem.button sendActionOn:(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)];
@@ -267,7 +378,6 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
     if (!self.startMinimized) {
         if (self.popoverMode && !self.hideMenuBarIcon) {
-            // Brief delay allows macOS to finish laying out the menu bar status item button frame.
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 if (!self.quitting) {
                     [self showMainUI:nil];
@@ -281,6 +391,8 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
 - (void)dealloc {
     [self removePopoverMonitors];
+    [self.popoverWebView.configuration.userContentController removeScriptMessageHandlerForName:@"hsprx"];
+    [self.windowWebView.configuration.userContentController removeScriptMessageHandlerForName:@"hsprx"];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -307,9 +419,12 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
                                                                  handler:^NSEvent *(NSEvent *event) {
         HSPrxAppDelegate *strongSelf = weakSelf;
         if (strongSelf && !strongSelf.alertOpen && strongSelf.popover.isShown) {
-            // Cmd+W closes popover cleanly.
             if ((event.modifierFlags & NSEventModifierFlagCommand) &&
                 [[event.charactersIgnoringModifiers lowercaseString] isEqualToString:@"w"]) {
+                [strongSelf closePopover];
+                return nil;
+            }
+            if (event.keyCode == 53) { // Escape closes popover
                 [strongSelf closePopover];
                 return nil;
             }
@@ -339,32 +454,20 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     [self removePopoverMonitors];
 }
 
-- (void)attachWebViewToView:(NSView *)container {
-    if (!container || !self.webView) return;
-    if (self.webView.superview != container) {
-        [self.webView removeFromSuperview];
-        self.webView.frame = container.bounds;
-        self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        [container addSubview:self.webView];
-    } else {
-        self.webView.frame = container.bounds;
-    }
-}
-
 - (NSSize)computePopoverSize {
     NSScreen *scr = self.statusItem.button.window.screen ?: [NSScreen mainScreen];
-    CGFloat maxW = 880.0;
-    CGFloat maxH = 650.0;
+    CGFloat w = 440.0;
+    CGFloat h = 580.0;
     if (scr) {
         NSRect vis = scr.visibleFrame;
         if (vis.size.width > 320.0) {
-            maxW = MIN(maxW, vis.size.width - 24.0);
+            w = MIN(w, vis.size.width - 24.0);
         }
         if (vis.size.height > 320.0) {
-            maxH = MIN(maxH, vis.size.height - 28.0);
+            h = MIN(h, vis.size.height - 28.0);
         }
     }
-    return NSMakeSize(MAX(maxW, 420.0), MAX(maxH, 420.0));
+    return NSMakeSize(MAX(w, 360.0), MAX(h, 420.0));
 }
 
 - (void)showPopover {
@@ -372,13 +475,10 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
         [self showStandaloneWindow:nil];
         return;
     }
-    if (self.window.isVisible) {
-        [self.window orderOut:nil];
-    }
     NSSize sz = [self computePopoverSize];
-    self.popover.contentSize = sz;
-    self.popoverVC.view.frame = NSMakeRect(0, 0, sz.width, sz.height);
-    [self attachWebViewToView:self.popoverVC.view];
+    if (!NSEqualSizes(self.popover.contentSize, sz)) {
+        self.popover.contentSize = sz;
+    }
 
     [self activateApp];
     if (!self.popover.isShown) {
@@ -390,6 +490,9 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     if (popWin) {
         [popWin makeKeyAndOrderFront:nil];
     }
+    if (self.popoverWebView) {
+        [self.popoverWebView evaluateJavaScript:@"if (window.hsprxOnPopoverShow) window.hsprxOnPopoverShow();" completionHandler:nil];
+    }
     [self installPopoverMonitors];
 }
 
@@ -400,11 +503,41 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     [self removePopoverMonitors];
 }
 
-- (void)showStandaloneWindow:(id)sender {
+- (void)navigateWindowToTab:(NSString *)tab {
+    if (tab.length == 0) return;
+    // Allow only safe alphanumeric tab names.
+    NSCharacterSet *allowed = [NSCharacterSet alphanumericCharacterSet];
+    if ([[tab stringByTrimmingCharactersInSet:allowed] length] > 0) return;
+    if (!self.windowLoaded) {
+        self.pendingWindowTab = tab;
+        return;
+    }
+    NSString *js = [NSString stringWithFormat:@"if (window.hsprxNavigateTab) window.hsprxNavigateTab('%@');", tab];
+    [self.windowWebView evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)showStandaloneWindowWithTab:(NSString *)tab {
     [self closePopover];
-    [self attachWebViewToView:self.window.contentView];
     [self activateApp];
     [self.window makeKeyAndOrderFront:nil];
+    if (tab.length > 0) {
+        [self navigateWindowToTab:tab];
+    }
+    if (self.windowLoaded && self.windowWebView) {
+        [self.windowWebView evaluateJavaScript:@"if (window.hsprxOnWindowShow) window.hsprxOnWindowShow();" completionHandler:nil];
+    }
+}
+
+- (void)showStandaloneWindow:(id)sender {
+    [self showStandaloneWindowWithTab:nil];
+}
+
+- (void)openSettingsWindow:(id)sender {
+    [self showStandaloneWindowWithTab:@"system"];
+}
+
+- (void)openStatsWindow:(id)sender {
+    [self showStandaloneWindowWithTab:@"stats"];
 }
 
 - (void)showMainUI:(id)sender {
@@ -464,20 +597,27 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    BOOL uiVisible = self.popover.isShown || self.window.isVisible;
-    NSMenuItem *toggleItem = [[NSMenuItem alloc] initWithTitle:(uiVisible ? @"收起主界面" : @"展开主界面")
-                                                        action:@selector(toggleMainUI:)
-                                                 keyEquivalent:@""];
-    toggleItem.target = self;
-    [menu addItem:toggleItem];
+    NSMenuItem *openWinItem = [[NSMenuItem alloc] initWithTitle:@"新窗口打开主界面"
+                                                         action:@selector(showStandaloneWindow:)
+                                                  keyEquivalent:@""];
+    openWinItem.target = self;
+    [menu addItem:openWinItem];
 
-    NSMenuItem *modeSwitchItem = [[NSMenuItem alloc] initWithTitle:(self.popoverMode ? @"切换为独立窗口" : @"吸附到顶部菜单栏")
-                                                            action:@selector(togglePopoverModeFromMenu:)
-                                                     keyEquivalent:@""];
-    modeSwitchItem.target = self;
-    [menu addItem:modeSwitchItem];
+    NSMenuItem *statsItem = [[NSMenuItem alloc] initWithTitle:@"流量统计与热力图"
+                                                       action:@selector(openStatsWindow:)
+                                                keyEquivalent:@""];
+    statsItem.target = self;
+    [menu addItem:statsItem];
 
-    NSMenuItem *probeItem = [[NSMenuItem alloc] initWithTitle:@"立即检测节点（真实延迟 + TCP）"
+    NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"偏好设置…"
+                                                          action:@selector(openSettingsWindow:)
+                                                   keyEquivalent:@","];
+    settingsItem.target = self;
+    [menu addItem:settingsItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *probeItem = [[NSMenuItem alloc] initWithTitle:@"立即检测节点（真实延迟）"
                                                        action:@selector(probeNow:)
                                                 keyEquivalent:@""];
     probeItem.target = self;
@@ -532,6 +672,39 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     [menu popUpMenuPositioningItem:nil
                         atLocation:NSMakePoint(0, self.statusItem.button.bounds.size.height + 4)
                             inView:self.statusItem.button];
+}
+
+// Native JS Bridge (window.webkit.messageHandlers.hsprx.postMessage({...}))
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (![message.name isEqualToString:@"hsprx"]) return;
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *dict = (NSDictionary *)message.body;
+    NSString *action = [dict[@"action"] isKindOfClass:[NSString class]] ? dict[@"action"] : @"";
+    if ([action isEqualToString:@"openWindow"]) {
+        NSString *tab = [dict[@"tab"] isKindOfClass:[NSString class]] ? dict[@"tab"] : @"";
+        [self showStandaloneWindowWithTab:tab];
+    } else if ([action isEqualToString:@"openPopover"]) {
+        [self showPopover];
+    } else if ([action isEqualToString:@"closePopover"]) {
+        [self closePopover];
+    } else if ([action isEqualToString:@"setTheme"]) {
+        NSString *theme = [dict[@"theme"] isKindOfClass:[NSString class]] ? dict[@"theme"] : @"auto";
+        [self applyThemeMode:theme];
+    } else if ([action isEqualToString:@"quit"]) {
+        [self quitApp:nil];
+    }
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    if (webView == self.windowWebView) {
+        self.windowLoaded = YES;
+        if (self.pendingWindowTab.length > 0) {
+            NSString *tab = self.pendingWindowTab;
+            self.pendingWindowTab = nil;
+            [self navigateWindowToTab:tab];
+        }
+    }
 }
 
 // Restrict WKWebView navigation strictly to localhost/loopback UI origin.
@@ -661,14 +834,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (prevPopover != popoverMode || prevHideMenuBar != hideMenuBarIcon) {
         if (hideMenuBarIcon) {
             [self showStandaloneWindow:nil];
-        } else if (wasVisible) {
-            if (popoverMode) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self showPopover];
-                });
-            } else {
-                [self showStandaloneWindow:nil];
-            }
+        } else if (!popoverMode && wasPopoverOpen) {
+            [self showStandaloneWindow:nil];
         }
     }
 }

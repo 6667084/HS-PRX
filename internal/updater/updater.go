@@ -128,7 +128,7 @@ func NewManager(paths config.Paths, getConfig func() config.Config) *Manager {
 	m := &Manager{
 		paths:             paths,
 		getConfig:         getConfig,
-		httpClient:        &http.Client{Timeout: 90 * time.Second},
+		httpClient:        &http.Client{Timeout: 180 * time.Second},
 		ruleSources:       DefaultRuleSources,
 		releaseAPIURL:     "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
 		appReleaseAPIURL:  "https://api.github.com/repos/6667084/HS-PRX/releases/latest",
@@ -702,7 +702,7 @@ func (m *Manager) downloadBytesViaProxy(ctx context.Context, proxyURL *url.URL, 
 	defer tr.CloseIdleConnections()
 	cl := &http.Client{
 		Transport: tr,
-		Timeout:   90 * time.Second,
+		Timeout:   180 * time.Second,
 	}
 	return m.downloadBytesWithClient(ctx, cl, rawURL, maxBytes)
 }
@@ -712,7 +712,7 @@ func (m *Manager) downloadBytesWithClient(ctx context.Context, cl *http.Client, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HS-PRX/1.5")
+	req.Header.Set("User-Agent", "HS-PRX/1.6")
 	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, err

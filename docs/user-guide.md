@@ -12,20 +12,20 @@
 
 ---
 
-### 第一步：启动应用并初始化内核与规则
+### 第一步：启动应用（内置内核与规则开箱即用）
 
 完成安装（参见 [安装指南](install.md)，**Apple Silicon M 系列 Mac 请直接安装 `arm64.dmg` 获得最高效率**）后：
 
 - **桌面端**：打开 **HS-PRX**，应用常驻顶部菜单栏 / 系统托盘并打开主控制窗口（关闭窗口不会退出代理，服务继续在后台运行）。右上角支持一键切换 **浅色 / 深色模式**、**中文 / English** 与内核总开关。
 - **服务器 / 无头模式**：运行 `hs-prx serve` 后，浏览器访问 `http://127.0.0.1:23330`（或通过 SSH 端口转发访问）。
 
-首次运行需下载底层 `sing-box` 内核与 `.srs` 路由规则集：
+官方安装包已内置对应架构的 **`sing-box` 内核** 与 **3 套默认 `.srs` 路由规则集**（`geosite-cn.srs`、`geoip-cn.srs`、`geosite-private.srs`），且默认同时开启两者的 **自动更新** 开关：
 
-1. 点击顶部居中导航栏的 **设置** 标签页。
-2. 在 **sing-box 内核** 与 **路由规则集** 两张分组卡片中分别点击 **立即更新**，并打开各自的 **自动更新** 开关。
-3. 若所在网络访问 GitHub 较慢，可先在 **异常提醒与镜像** 卡片中填写 `GitHub 镜像前缀`（例如 `https://gh-proxy.com/`）并保存后再更新。
+1. 首次启动即可直接运行，无需先连接 GitHub 下载内核。
+2. 当你按第二步导入 AnyTLS 节点并连通上线后，HS-PRX 会**自动通过已连通的代理通道**静默检查并在有新版时原子升级 `sing-box` 内核与规则集，后续按周期自动保持最新。
+3. 你也可以随时前往 **设置** 标签页手动点击 **立即更新**，或在 **异常提醒与镜像** 中配置 `GitHub 镜像前缀`（如 `https://gh-proxy.com/`）。
 
-> 命令行等价操作：`hs-prx update core && hs-prx update rules`
+> 命令行等价操作：`hs-prx update core && hs-prx update rules`（仅源码裸编译且未内置内核时需要手动运行）
 
 ---
 
@@ -187,8 +187,8 @@ git config --global http.https://github.com.proxy socks5h://127.0.0.1:23333
 
 - **Q：Apple Silicon（M1 / M2 / M3 / M4）Mac 应该选哪个安装包？**
   A：直接选择 **`HS-PRX-<版本>-macos-arm64.dmg`**。它只包含纯原生 `arm64` 代码，体积约为通用版的一半，零 Rosetta 2、运行效率最高。
-- **Q：首次开启代理提示找不到 `sing-box`？**
-  A：前往「设置」页点击 `sing-box 内核` 的 **立即更新**（或执行 `hs-prx update core`）自动下载官方内核。
+- **Q：从源码自己 `go build` 运行提示找不到 `sing-box`？**
+  A：官方 Release 安装包均已内置 `sing-box` 内核与 `.srs` 规则开箱即用；如果直接从源码编译裸二进制，前往「设置」页点击 `sing-box 内核` 的 **立即更新**（或执行 `hs-prx update core`）即可自动下载。
 - **Q：如何验证 DNS 没有泄露？**
   A：确保客户端使用 `http://` 或 **`socks5h://`**（注意末尾的 **`h`**，勿用 `socks5://`），通过代理访问 `https://browserleaks.com/dns` 或 `https://ipleak.net`，应仅看到代理节点出口侧的 Cloudflare / 远端 DoH DNS，而不会出现本地宽带运营商 DNS。
 - **Q：局域网其他设备连不上 `0.0.0.0:23334`？**
@@ -206,10 +206,10 @@ git config --global http.https://github.com.proxy socks5h://127.0.0.1:23333
 
 This illustrated guide walks through setting up and using **HS-PRX** end to end on macOS and Linux — featuring a **Magpie-inspired Light & Dark UI** and pragmatic **smart 3-mode routing** (drawing selectively from v2rayN's routing model while keeping the UI clean and leak-free).
 
-### 1. First Launch & Core/Rules Initialization
+### 1. First Launch (Out-of-the-Box Core & Rules)
 
 1. Install **HS-PRX** (on Apple Silicon M1–M4+ Macs, install **`HS-PRX-<ver>-macos-arm64.dmg`** for pure native `arm64` efficiency) and launch from Applications, your Linux app menu, or `hs-prx serve` (`http://127.0.0.1:23330`).
-2. Open the **Settings** tab and click **Update now** on both **sing-box Core** and **Rule Sets** (or run `hs-prx update core && hs-prx update rules`). Toggle **Auto update** independently for each.
+2. Official installers already bundle the matching-arch `sing-box` core and 3 `.srs` rule-sets (`geosite-cn`, `geoip-cn`, `geosite-private`) with **Auto update** enabled for both. Once you import an AnyTLS node and it comes online, HS-PRX automatically checks and upgrades both core and rules through the active proxy. You can also trigger manual updates anytime under **Settings** (or run `hs-prx update core && hs-prx update rules`).
 
 ### 2. Import AnyTLS Nodes
 

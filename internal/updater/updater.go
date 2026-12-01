@@ -11,12 +11,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
@@ -45,6 +49,7 @@ var DefaultRuleSources = []RuleSource{
 
 type State struct {
 	CoreVersion    string            `json:"core_version,omitempty"`
+	CoreSource     string            `json:"core_source,omitempty"`
 	CoreLatest     string            `json:"core_latest,omitempty"`
 	CoreCheckedAt  time.Time         `json:"core_checked_at,omitempty"`
 	CoreUpdatedAt  time.Time         `json:"core_updated_at,omitempty"`
@@ -81,32 +86,36 @@ type RulesResult struct {
 }
 
 type Manager struct {
-	mu             sync.RWMutex
-	saveMu         sync.Mutex
-	paths          config.Paths
-	state          State
-	httpClient     *http.Client
-	getConfig      func() config.Config
-	onCoreUpdated  func(version string)
-	onRulesUpdated func(changed []string)
-	ruleSources    []RuleSource
-	releaseAPIURL  string
-	lastCoreFail   time.Time
-	lastRulesFail  time.Time
+	mu                sync.RWMutex
+	saveMu            sync.Mutex
+	paths             config.Paths
+	state             State
+	httpClient        *http.Client
+	getConfig         func() config.Config
+	proxyProvider     func() (*url.URL, bool)
+	onCoreUpdated     func(version string)
+	onRulesUpdated    func(changed []string)
+	ruleSources       []RuleSource
+	releaseAPIURL     string
+	lastCoreFail      time.Time
+	lastRulesFail     time.Time
+	proxyTriggerDelay time.Duration
 
-	schedMu     sync.Mutex
-	schedCancel context.CancelFunc
-	coreOpMu    sync.Mutex
-	rulesOpMu   sync.Mutex
+	proxyTriggerBusy atomic.Bool
+	schedMu          sync.Mutex
+	schedCancel      context.CancelFunc
+	coreOpMu         sync.Mutex
+	rulesOpMu        sync.Mutex
 }
 
 func NewManager(paths config.Paths, getConfig func() config.Config) *Manager {
 	m := &Manager{
-		paths:         paths,
-		getConfig:     getConfig,
-		httpClient:    &http.Client{Timeout: 90 * time.Second},
-		ruleSources:   DefaultRuleSources,
-		releaseAPIURL: "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
+		paths:             paths,
+		getConfig:         getConfig,
+		httpClient:        &http.Client{Timeout: 90 * time.Second},
+		ruleSources:       DefaultRuleSources,
+		releaseAPIURL:     "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
+		proxyTriggerDelay: 1200 * time.Millisecond,
 		state: State{
 			RulesHashes: map[string]string{},
 		},
@@ -121,6 +130,28 @@ func (m *Manager) SetCallbacks(onCore func(string), onRules func([]string)) {
 	defer m.mu.Unlock()
 	m.onCoreUpdated = onCore
 	m.onRulesUpdated = onRules
+}
+
+// SetProxyProvider registers a dynamic callback returning a healthy local proxy URL
+// (typically sing-box's internal authenticated loopback proxy via an online AnyTLS node).
+func (m *Manager) SetProxyProvider(fn func() (*url.URL, bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.proxyProvider = fn
+}
+
+func (m *Manager) activeProxyURL() (*url.URL, bool) {
+	m.mu.RLock()
+	fn := m.proxyProvider
+	m.mu.RUnlock()
+	if fn == nil {
+		return nil, false
+	}
+	u, ok := fn()
+	if !ok || u == nil || u.Host == "" {
+		return nil, false
+	}
+	return u, true
 }
 
 // SetEndpoints overrides upstream URLs (used in automated tests).
@@ -160,7 +191,7 @@ func (m *Manager) StartScheduler(ctx context.Context) {
 		case <-runCtx.Done():
 			return
 		case <-time.After(15 * time.Second):
-			m.runDueUpdates(runCtx)
+			m.runDueUpdates(runCtx, false)
 		}
 
 		for {
@@ -168,9 +199,42 @@ func (m *Manager) StartScheduler(ctx context.Context) {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				m.runDueUpdates(runCtx)
+				m.runDueUpdates(runCtx, false)
 			}
 		}
+	}()
+}
+
+// NotifyProxyReady clears prior offline/direct-connect failure backoff and asynchronously
+// triggers due core & rules update checks through the newly online proxy path.
+func (m *Manager) NotifyProxyReady(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.Lock()
+	m.lastCoreFail = time.Time{}
+	m.lastRulesFail = time.Time{}
+	delay := m.proxyTriggerDelay
+	m.mu.Unlock()
+
+	if !m.proxyTriggerBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.proxyTriggerBusy.Store(false)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		m.runDueUpdates(ctx, true)
 	}()
 }
 
@@ -183,18 +247,31 @@ func (m *Manager) StopScheduler() {
 	}
 }
 
-func (m *Manager) runDueUpdates(ctx context.Context) {
+func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 	if m.getConfig == nil {
 		return
 	}
 	cfg := m.getConfig()
 	st := m.State()
 
+	_, hasProxy := m.activeProxyURL()
+	onlineViaProxy := proxyReady || hasProxy
+	hasMirror := strings.TrimSpace(cfg.Updates.GitHubMirror) != ""
+
 	m.mu.RLock()
 	ruleCount := len(m.ruleSources)
 	lastCoreFail := m.lastCoreFail
 	lastRulesFail := m.lastRulesFail
 	m.mu.RUnlock()
+
+	// When bundled core & all rule-sets are already installed and no proxy node is online yet
+	// (and no mirror is configured), wait quietly for the user to connect a node instead of
+	// hitting blocked direct GitHub connections and polluting UI status with offline errors.
+	hasCore := st.CoreVersion != ""
+	hasAllRules := len(st.RulesInstalled) >= ruleCount
+	if !onlineViaProxy && !hasMirror && hasCore && hasAllRules {
+		return
+	}
 
 	const failRetryBackoff = 30 * time.Minute
 
@@ -255,27 +332,28 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	m.mu.Unlock()
 
 	destPath := filepath.Join(m.paths.BinDir, "sing-box")
-	if info, err := os.Stat(destPath); err == nil && !info.IsDir() && info.Size() > 0 {
-		if installedVer, err := singbox.QueryBinaryVersion(ctx, destPath); err == nil && installedVer == ver {
+	if curInfo, err := singbox.NewManager(m.paths).ResolveBinaryInfo(ctx, ""); err == nil && curInfo.Version != "" {
+		if singbox.CompareVersions(curInfo.Version, ver) >= 0 {
 			m.mu.Lock()
-			m.state.CoreVersion = installedVer
+			m.state.CoreVersion = curInfo.Version
+			m.state.CoreSource = curInfo.Source
 			m.mu.Unlock()
 			succeeded = true
-			return CoreResult{Updated: false, Version: ver, Path: destPath}, nil
+			return CoreResult{Updated: false, Version: curInfo.Version, Path: curInfo.Path}, nil
 		}
 	}
 
 	assetName := fmt.Sprintf("sing-box-%s-%s-%s.tar.gz", ver, runtime.GOOS, runtime.GOARCH)
-	downloadURL := ""
+	officialURL := ""
 	expectedDigest := ""
 	for _, a := range rel.Assets {
 		if a.Name == assetName {
-			downloadURL = a.BrowserDownloadURL
+			officialURL = a.BrowserDownloadURL
 			expectedDigest = strings.TrimSpace(a.Digest)
 			break
 		}
 	}
-	if downloadURL == "" {
+	if officialURL == "" {
 		err := fmt.Errorf("release %s missing asset %s", rel.TagName, assetName)
 		m.setCoreErr(err)
 		return CoreResult{}, err
@@ -289,9 +367,9 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
-	downloadURL = applyMirrorPrefix(downloadURL, mirrorPrefix)
+	mirrorURL := applyMirrorPrefix(officialURL, mirrorPrefix)
 
-	archiveBytes, err := m.downloadBytes(ctx, downloadURL, 128<<20)
+	archiveBytes, err := m.downloadWithFallback(ctx, officialURL, mirrorURL, 128<<20)
 	if err != nil {
 		m.setCoreErr(err)
 		return CoreResult{}, err
@@ -365,6 +443,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 
 	m.mu.Lock()
 	m.state.CoreVersion = verifiedVer
+	m.state.CoreSource = singbox.SourceManaged
 	m.state.CoreLatest = verifiedVer
 	m.state.CoreUpdatedAt = time.Now()
 	m.state.CoreError = ""
@@ -425,7 +504,7 @@ func (m *Manager) UpdateRules(ctx context.Context) (RulesResult, error) {
 			return RulesResult{}, err
 		}
 		dlURL := m.applyMirror(src.URL)
-		data, err := m.downloadBytes(ctx, dlURL, 32<<20)
+		data, err := m.downloadWithFallback(ctx, src.URL, dlURL, 32<<20)
 		if err != nil {
 			m.setRulesErr(fmt.Errorf("download %s: %w", src.Filename, err))
 			return RulesResult{}, err
@@ -501,7 +580,7 @@ type ghRelease struct {
 }
 
 func (m *Manager) fetchLatestRelease(ctx context.Context, apiURL string) (ghRelease, error) {
-	data, err := m.downloadBytes(ctx, apiURL, 4<<20)
+	data, err := m.downloadWithFallback(ctx, apiURL, apiURL, 4<<20)
 	if err != nil {
 		return ghRelease{}, fmt.Errorf("query latest sing-box release: %w", err)
 	}
@@ -548,13 +627,66 @@ func extractSingboxBinary(archiveBytes []byte) ([]byte, error) {
 	return binBytes, nil
 }
 
-func (m *Manager) downloadBytes(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+func (m *Manager) downloadWithFallback(ctx context.Context, officialURL, mirrorURL string, maxBytes int64) ([]byte, error) {
+	if mirrorURL == "" {
+		mirrorURL = officialURL
+	}
+	// Never route loopback test/local URLs through an external AnyTLS node proxy.
+	if isLoopbackURL(officialURL) {
+		return m.downloadBytesWithClient(ctx, m.httpClient, mirrorURL, maxBytes)
+	}
+
+	proxyURL, hasProxy := m.activeProxyURL()
+	useMirror := mirrorURL != officialURL
+
+	if useMirror {
+		data, err := m.downloadBytesWithClient(ctx, m.httpClient, mirrorURL, maxBytes)
+		if err == nil || !hasProxy || ctx.Err() != nil {
+			return data, err
+		}
+		return m.downloadBytesViaProxy(ctx, proxyURL, officialURL, maxBytes)
+	}
+
+	if hasProxy {
+		data, err := m.downloadBytesViaProxy(ctx, proxyURL, officialURL, maxBytes)
+		if err == nil || ctx.Err() != nil {
+			return data, err
+		}
+		// Fallback to direct if the proxy tunnel had a transient error.
+		directData, directErr := m.downloadBytesWithClient(ctx, m.httpClient, officialURL, maxBytes)
+		if directErr == nil {
+			return directData, nil
+		}
+		return nil, fmt.Errorf("via proxy (%v); direct fallback (%w)", err, directErr)
+	}
+
+	return m.downloadBytesWithClient(ctx, m.httpClient, officialURL, maxBytes)
+}
+
+func (m *Manager) downloadBytesViaProxy(ctx context.Context, proxyURL *url.URL, rawURL string, maxBytes int64) ([]byte, error) {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyURL(proxyURL),
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   20 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
+	}
+	defer tr.CloseIdleConnections()
+	cl := &http.Client{
+		Transport: tr,
+		Timeout:   90 * time.Second,
+	}
+	return m.downloadBytesWithClient(ctx, cl, rawURL, maxBytes)
+}
+
+func (m *Manager) downloadBytesWithClient(ctx context.Context, cl *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HS-PRX/1.0")
-	resp, err := m.httpClient.Do(req)
+	req.Header.Set("User-Agent", "HS-PRX/1.3")
+	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -563,6 +695,19 @@ func (m *Manager) downloadBytes(ctx context.Context, rawURL string, maxBytes int
 		return nil, fmt.Errorf("HTTP %d for %s", resp.StatusCode, rawURL)
 	}
 	return readAllStrict(resp.Body, maxBytes)
+}
+
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 func readAllStrict(r io.Reader, maxBytes int64) ([]byte, error) {
@@ -628,13 +773,22 @@ func (m *Manager) refreshRulesInventoryFast() {
 
 // refreshLocalInventory runs once on startup (never under lock during exec).
 func (m *Manager) refreshLocalInventory() {
+	_, _ = singbox.SeedBundledRules(m.paths.RulesDir)
 	m.refreshRulesInventoryFast()
 
-	binPath := filepath.Join(m.paths.BinDir, "sing-box")
-	if info, err := os.Stat(binPath); err == nil && !info.IsDir() && info.Size() > 0 {
-		if ver, err := singbox.QueryBinaryVersion(context.Background(), binPath); err == nil {
+	override := ""
+	if m.getConfig != nil {
+		override = m.getConfig().Updates.CoreBinaryPath
+	}
+	if info, err := singbox.NewManager(m.paths).ResolveBinaryInfo(context.Background(), override); err == nil {
+		ver := info.Version
+		if ver == "" {
+			ver, _ = singbox.QueryBinaryVersion(context.Background(), info.Path)
+		}
+		if ver != "" {
 			m.mu.Lock()
 			m.state.CoreVersion = ver
+			m.state.CoreSource = info.Source
 			m.mu.Unlock()
 		}
 	}

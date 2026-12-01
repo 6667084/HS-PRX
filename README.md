@@ -43,19 +43,19 @@
 
 ### 下载系统安装包（推荐）
 
-前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 直接下载原生系统安装包（所有产物均附带 `SHA256SUMS.txt` 校验文件）：
+前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 直接下载原生系统安装包（所有安装包均**内置对应架构的 `sing-box` 内核与 3 套默认 `.srs` 路由规则集**，首次安装零前置下载、开箱即用，且附带 `SHA256SUMS.txt` 校验文件）：
 
-> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.2.2-macos-arm64.dmg`** —— 纯原生 `arm64` 单架构 Mach-O 二进制，不含 x86_64 冗余切片、零 Rosetta 2、安装包体积减半，冷启动与常驻运行效率最高。
+> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.3.0-macos-arm64.dmg`** —— 主程序与内置 `sing-box` 均为纯原生 `arm64` 单架构二进制，不含 x86_64 冗余切片、零 Rosetta 2、安装包体积减半，冷启动与常驻运行效率最高。
 
 | 系统与硬件 | 推荐安装包 | 说明 |
 |---|---|---|
-| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.2.2-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，体积减半、启动与运行效率最高，拖入「应用程序」即用 |
-| **macOS · Intel 芯片** | `HS-PRX-1.2.2-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，拖入「应用程序」即用 |
-| **macOS · 通用版 / 一键含 CLI** | `HS-PRX-1.2.2-macos-universal.dmg` / `.pkg` | 跨架构分发用 Universal 包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
-| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.2.2_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 桌面图标 + CLI + systemd 服务 |
-| **Debian / Ubuntu 服务器版** | `hs-prx_1.2.2_amd64.deb` / `arm64.deb` | 纯静态零图形依赖，内置 systemd 系统/用户服务，适合无头服务器 |
-| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含菜单快捷方式、图标与 systemd 服务） |
-| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，零图形库依赖 |
+| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.3.0-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，内置 `sing-box` 内核与规则集，拖入「应用程序」即用 |
+| **macOS · Intel 芯片** | `HS-PRX-1.3.0-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，内置 `sing-box` 内核与规则集，拖入「应用程序」即用 |
+| **macOS · 通用版 / 一键含 CLI** | `HS-PRX-1.3.0-macos-universal.dmg` / `.pkg` | 跨架构分发用 Universal 包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
+| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.3.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 内置 `sing-box`/规则 + 桌面图标 + CLI + systemd 服务 |
+| **Debian / Ubuntu 服务器版** | `hs-prx_1.3.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖 + 内置 `sing-box`/规则 + systemd 服务，适合无头服务器 |
+| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.3.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含内置内核/规则、菜单快捷方式、图标与 systemd 服务） |
+| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.3.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，含内置内核/规则，零图形库依赖 |
 
 > 完整安装、macOS Gatekeeper 放行、校验与卸载步骤见 **[安装与卸载指南](docs/install.md)**。
 
@@ -79,7 +79,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 | **故障转移 + 自动恢复 + 强弹窗** | 每个端口绑定有序节点队列（如 `#1 HK → #2 JP → #3 SG`）：主节点异常时毫秒级热切至下一节点、端口不中断；主节点恢复后自动切回；切换/恢复发系统通知，**全部节点故障时触发置顶强提醒弹窗**（无桌面自动降级为 Web 告警、日志与 Webhook）。 |
 | **智能三模式分流（借鉴 v2rayN 取长补短）** | 保留 **绕过中国大陆（默认）**、**白名单**、**黑名单** 三模式与 `domain:`、`full:`、`keyword:`、`regexp:`、IP/CIDR 语法，改进为**未匹配规则一律默认走代理**、零冗杂配置面板与 `.srs` 二进制规则热更新。 |
 | **DNS 防泄露** | 分流加密解析：非直连与未知域名强制经当前活跃代理池走加密 DoH（默认 `https://1.1.1.1/dns-query`），绝不泄露至本地 ISP DNS；自动劫持代理端口 DNS 请求，复制链接默认 `socks5h://`，未绑定节点端口默认 `reject`（Fail-Closed）。 |
-| **内核与规则独立自动更新** | `sing-box` 内核（SHA-256 强制校验）与 `.srs` 规则集（`geosite-cn`、`geoip-cn`、`geosite-private`）拥有各自独立的自动更新开关、周期与手动触发入口，支持配置 GitHub 镜像前缀。 |
+| **开箱即用 + 代理自动更新** | 全平台安装包已内置对应架构 `sing-box` 内核与 3 套 `.srs` 路由规则集，首次安装无需先连 GitHub 即可直接启动；接入 AnyTLS 节点连通后，自动经本地代理通道检查并原子升级内核（SHA-256 校验）与规则集，两者均保留独立自动更新开关与周期，支持配置 GitHub 镜像前缀。 |
 | **系统重启自动启动** | 内置 `hs-prx daemon install` 一键配置 macOS `launchd`（LaunchAgent / LaunchDaemon）与 Linux `systemd`（自动启用 `loginctl enable-linger` 或系统级 `--system`），重启即用、无端口冲突。 |
 | **UX + DX + AX 一体** | 原生桌面托盘窗口（UX）、简洁 CLI 与原子配置（DX）、全命令 `--json` + 本地 REST/SSE API + `AGENTS.md`（AX）。 |
 
@@ -124,35 +124,29 @@ Magpie 风格分组节点列表：一眼查看各 AnyTLS 节点健康状态、�
 
 #### 方式 A：图形界面（推荐日常桌面用户）
 
-1. **安装并启动**：
-   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.2.2-macos-arm64.dmg`**，拖入「应用程序」以纯原生 `arm64` 最高效率运行（Intel Mac 下载 `amd64.dmg`）。
+1. **安装并启动（开箱即用）**：
+   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.3.0-macos-arm64.dmg`**，拖入「应用程序」以纯原生 `arm64` 最高效率运行（Intel Mac 下载 `amd64.dmg`）。
    - **Linux**：安装 `.deb` 或 `.rpm` 桌面包，从应用菜单启动 **HS-PRX**（或终端运行 `hs-prx`）。
-2. **首次初始化内核与规则**：进入「设置」页点击 `sing-box 内核` 与 `路由规则集` 的 **立即更新**，并分别开启各自的 **自动更新** 开关（访问 GitHub 受限时可先填写 GitHub 镜像前缀）。
-3. **导入 AnyTLS 节点**：切到「节点」页 → 点击 **导入链接 / 订阅** → 粘贴一个或多个 `anytls://...` 链接 → 选择绑定到 `Default (:23333)` → 点击 **导入**。
-4. **使用代理**：切回「端口」页，点击 `HTTP` 或 `SOCKS5` 一键复制代理地址（默认 `http://127.0.0.1:23333` / `socks5h://127.0.0.1:23333`）填入浏览器、系统代理或终端即可。
+   - 首次启动会自动加载内置的 `sing-box` 内核与默认 3 套 `.srs` 分流规则集，无需先翻墙下载。
+2. **导入 AnyTLS 节点**：切到「节点」页 → 点击 **导入链接 / 订阅** → 粘贴一个或多个 `anytls://...` 链接 → 选择绑定到 `Default (:23333)` → 点击 **导入**。节点连通上线后，HS-PRX 会自动经代理通道检查并保持 `sing-box` 内核与规则集最新。
+3. **使用代理**：切回「端口」页，点击 `HTTP` 或 `SOCKS5` 一键复制代理地址（默认 `http://127.0.0.1:23333` / `socks5h://127.0.0.1:23333`）填入浏览器、系统代理或终端即可。
 
 #### 方式 B：命令行与服务器（CLI / Headless）
 
 ```bash
-# 1. 下载 sing-box 内核与 .srs 路由规则集，并分别开启自动更新
-hs-prx update core --auto on
-hs-prx update rules --auto on
-hs-prx update core
-hs-prx update rules
-
-# 2. 导入 3 个 AnyTLS 节点并按优先级绑定到默认 23333 端口
+# 1. 导入 3 个 AnyTLS 节点并按优先级绑定到默认 23333 端口（安装包已自带 sing-box 内核与 .srs 规则，且默认开启自动更新）
 hs-prx node import "anytls://pass@hk-01.example.com:443/?sni=hk-01.example.com#HK-01" --bind ep-default
 hs-prx node import "anytls://pass@jp-02.example.com:443/?sni=jp-02.example.com#JP-02" --bind ep-default
 hs-prx node import "anytls://pass@sg-03.example.com:443/?sni=sg-03.example.com#SG-03" --bind ep-default
 
-# 3. 可选：开放局域网端口并开启账号密码认证
+# 2. 可选：开放局域网端口并开启账号密码认证
 hs-prx port set ep-default --listen 0.0.0.0 --port 23333 --auth-user team --auth-pass strongpass
 
-# 4. 安装开机自启服务（系统重启后自动恢复运行）
+# 3. 安装开机自启服务（系统重启后自动恢复运行；节点上线后自动经代理检查更新内核与规则）
 hs-prx daemon install                  # macOS LaunchAgent / Linux systemd --user (自动开启 linger)
 # sudo hs-prx daemon install --system  # 无头 Linux / macOS 无人值守开机即起
 
-# 5. 验证代理与查看结构化状态
+# 4. 验证代理与查看结构化状态（如需手动立即更新可执行 hs-prx update core / hs-prx update rules）
 curl -x http://127.0.0.1:23333 https://api.ipify.org
 curl -x socks5h://127.0.0.1:23333 https://api.ipify.org
 hs-prx status --json
@@ -201,19 +195,19 @@ export ALL_PROXY="socks5h://team:strongpass@192.168.1.10:23334"
 
 ### Download Native System Installers
 
-Download ready-to-install packages from **[GitHub Releases (Latest)](https://github.com/6667084/HS-PRX/releases/latest)** (all assets verified via `SHA256SUMS.txt`):
+Download ready-to-install packages from **[GitHub Releases (Latest)](https://github.com/6667084/HS-PRX/releases/latest)** (every installer **bundles the native `sing-box` core and 3 default `.srs` routing rule-sets** for zero-download first launch, and all assets are verified via `SHA256SUMS.txt`):
 
-> **Apple Silicon (M1 / M2 / M3 / M4+) Macs**: Install **`HS-PRX-1.2.2-macos-arm64.dmg`** directly for peak efficiency — pure native single-arch `arm64` Mach-O binary, half the footprint, zero x86_64 slice overhead, and zero Rosetta 2.
+> **Apple Silicon (M1 / M2 / M3 / M4+) Macs**: Install **`HS-PRX-1.3.0-macos-arm64.dmg`** directly for peak efficiency — both `hs-prx` and the bundled `sing-box` core are pure single-arch `arm64` binaries with half the footprint, zero x86_64 slice overhead, and zero Rosetta 2.
 
 | Platform & CPU | Recommended Package | Details |
 |---|---|---|
-| **macOS · Apple Silicon M-Series (Best Efficiency)** | **`HS-PRX-1.2.2-macos-arm64.dmg`** | Pure native `arm64` `.app` for M1–M4+ Macs — smallest footprint, fastest launch — drag to `/Applications` |
-| **macOS · Intel (x86_64)** | `HS-PRX-1.2.2-macos-amd64.dmg` | Pure native Intel `.app` — drag to `/Applications` |
-| **macOS · Universal / App + CLI `.pkg`** | `HS-PRX-1.2.2-macos-universal.dmg` / `.pkg` | Multi-arch universal image or `.pkg` installer that also symlinks `/usr/local/bin/hs-prx` |
-| **Debian / Ubuntu Desktop** | `hs-prx-desktop_1.2.2_amd64.deb` / `arm64.deb` | Native GTK3 + WebKitGTK tray app + desktop icon + CLI + systemd units |
-| **Debian / Ubuntu Server** | `hs-prx_1.2.2_amd64.deb` / `arm64.deb` | Zero-GUI-dependency static binary + systemd units for headless servers |
-| **Fedora / RHEL / openSUSE Desktop** | `hs-prx-desktop-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | Native RPM desktop package with app launcher, icon & systemd units |
-| **Fedora / RHEL / openSUSE Server** | `hs-prx-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | Static headless RPM package with zero GUI dependencies |
+| **macOS · Apple Silicon M-Series (Best Efficiency)** | **`HS-PRX-1.3.0-macos-arm64.dmg`** | Pure native `arm64` `.app` + bundled `sing-box` & `.srs` rules for M1–M4+ Macs — drag to `/Applications` |
+| **macOS · Intel (x86_64)** | `HS-PRX-1.3.0-macos-amd64.dmg` | Pure native Intel `.app` + bundled `sing-box` & `.srs` rules — drag to `/Applications` |
+| **macOS · Universal / App + CLI `.pkg`** | `HS-PRX-1.3.0-macos-universal.dmg` / `.pkg` | Multi-arch universal image or `.pkg` installer (with bundled core/rules) that also symlinks `/usr/local/bin/hs-prx` |
+| **Debian / Ubuntu Desktop** | `hs-prx-desktop_1.3.0_amd64.deb` / `arm64.deb` | Native GTK3 + WebKitGTK tray app + bundled `sing-box`/rules + desktop icon + CLI + systemd units |
+| **Debian / Ubuntu Server** | `hs-prx_1.3.0_amd64.deb` / `arm64.deb` | Zero-GUI-dependency static binary + bundled `sing-box`/rules + systemd units for headless servers |
+| **Fedora / RHEL / openSUSE Desktop** | `hs-prx-desktop-1.3.0-1.x86_64.rpm` / `aarch64.rpm` | Native RPM desktop package with bundled core/rules, app launcher, icon & systemd units |
+| **Fedora / RHEL / openSUSE Server** | `hs-prx-1.3.0-1.x86_64.rpm` / `aarch64.rpm` | Static headless RPM package with bundled core/rules and zero GUI dependencies |
 
 Or install via one-line shell script (automatically downloads pure native `arm64` on M-series Macs):
 
@@ -229,14 +223,14 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 - **Ordered Failover, Auto-Recovery & Alerts**: Each port binds an ordered queue (`#1 → #2 → #3`). Real end-to-end probes hot-switch via `sing-box` selector API without dropping listeners, auto-recover when higher-priority nodes return, send desktop notifications on switch/recovery, and trigger a prominent modal popup when all nodes on a port fail (gracefully degrading to Web banner, logs, SSE & Webhook on headless servers).
 - **Smart 3-Mode Routing**: Drawing selectively from practical routing modes (`bypass_cn` default, `whitelist`, `blacklist`) and concise rule prefixes while eliminating bloated UIs — unmatched traffic always routes through the endpoint's proxy pool.
 - **Built-In DNS Leak Protection**: Split encrypted DoH (`https://1.1.1.1/dns-query` detoured through each endpoint's active proxy pool) for all non-direct/unknown domains, raw DNS hijacking on proxy ports, `socks5h://` clipboard URLs, and fail-closed `reject` fallback.
-- **Independent Core & Rules Auto-Updates**: Separate auto-update switches, schedules, SHA-256 verification, and manual triggers for `sing-box` and `.srs` binary rule-sets.
+- **Out-of-the-Box Core + Proxy-Aware Auto-Updates**: Official installers bundle the matching-arch `sing-box` binary and 3 `.srs` rule-sets so first launch works immediately without prior GitHub access. Once an AnyTLS node comes online, HS-PRX automatically checks and upgrades both `sing-box` (SHA-256 verified) and `.srs` rule-sets through the active proxy with independent auto-update controls.
 - **Reboot Auto-Start**: Built-in `hs-prx daemon install` (`launchd` on macOS, `systemd --user` with `loginctl enable-linger` or `--system` on Linux).
 - **UX + DX + AX**: Native desktop tray window, `--json` CLI, local REST + SSE API (`127.0.0.1:23330`), and `AGENTS.md`.
 
 ### Quick CLI Example
 
 ```bash
-hs-prx update core && hs-prx update rules
+# Official installers already bundle sing-box & .srs rules with auto-updates enabled:
 hs-prx node import "anytls://pass@hk-01.example.com:443/?sni=hk-01.example.com#HK-01" --bind ep-default
 hs-prx node import "anytls://pass@jp-02.example.com:443/?sni=jp-02.example.com#JP-02" --bind ep-default
 hs-prx daemon install

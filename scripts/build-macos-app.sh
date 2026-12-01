@@ -2,13 +2,18 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.2.2}"
+VERSION="${VERSION:-1.3.0}"
 GOARCH="${GOARCH:-$(go env GOARCH)}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_DIR="${APP_DIR:-$DIST_DIR/HS-PRX.app}"
 CREATE_TARBALL="${CREATE_TARBALL:-1}"
+BUNDLE_ASSETS="${BUNDLE_ASSETS:-1}"
+SINGBOX_VERSION="${SINGBOX_VERSION:-1.14.6}"
 MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 export MACOSX_DEPLOYMENT_TARGET
+
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
 
 verify_macos_minos() {
   local bin="$1"
@@ -71,8 +76,8 @@ LDFLAGS="-s -w -X github.com/6667084/HS-PRX/internal/app.Version=${VERSION} -X g
 
 if [ "$GOARCH" = "universal" ]; then
   echo "Building HS-PRX macOS universal desktop binary (arm64 + amd64, minOS ${MACOSX_DEPLOYMENT_TARGET})..."
-  TMP_BIN="$(mktemp -d)"
-  trap 'rm -rf "$TMP_BIN"' EXIT
+  TMP_BIN="$WORK_TMP/bin"
+  mkdir -p "$TMP_BIN"
   (
     cd "$ROOT_DIR"
     MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
@@ -104,6 +109,27 @@ else
 fi
 
 verify_macos_minos "$APP_DIR/Contents/MacOS/hs-prx" "$MACOSX_DEPLOYMENT_TARGET"
+
+if [ "$BUNDLE_ASSETS" = "1" ]; then
+  mkdir -p "$APP_DIR/Contents/Resources/rules"
+  if [ "$GOARCH" = "universal" ]; then
+    TARGET_OS=darwin TARGET_ARCH=arm64 SINGBOX_VERSION="$SINGBOX_VERSION" OUT_DIR="$WORK_TMP/bundled-arm64" \
+      "$ROOT_DIR/scripts/fetch-bundled-assets.sh"
+    TARGET_OS=darwin TARGET_ARCH=amd64 SINGBOX_VERSION="$SINGBOX_VERSION" OUT_DIR="$WORK_TMP/bundled-amd64" \
+      "$ROOT_DIR/scripts/fetch-bundled-assets.sh"
+    lipo -create -output "$APP_DIR/Contents/MacOS/sing-box" \
+      "$WORK_TMP/bundled-arm64/sing-box" "$WORK_TMP/bundled-amd64/sing-box"
+    chmod 0755 "$APP_DIR/Contents/MacOS/sing-box"
+    cp "$WORK_TMP/bundled-arm64/rules/"*.srs "$APP_DIR/Contents/Resources/rules/"
+    cp "$WORK_TMP/bundled-arm64/THIRD_PARTY_NOTICES.txt" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+  else
+    TARGET_OS=darwin TARGET_ARCH="$GOARCH" SINGBOX_VERSION="$SINGBOX_VERSION" OUT_DIR="$WORK_TMP/bundled-${GOARCH}" \
+      "$ROOT_DIR/scripts/fetch-bundled-assets.sh"
+    install -m 0755 "$WORK_TMP/bundled-${GOARCH}/sing-box" "$APP_DIR/Contents/MacOS/sing-box"
+    cp "$WORK_TMP/bundled-${GOARCH}/rules/"*.srs "$APP_DIR/Contents/Resources/rules/"
+    cp "$WORK_TMP/bundled-${GOARCH}/THIRD_PARTY_NOTICES.txt" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+  fi
+fi
 
 build_icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
@@ -152,6 +178,9 @@ if command -v plutil >/dev/null 2>&1; then
   plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
 fi
 if command -v codesign >/dev/null 2>&1; then
+  if [ -f "$APP_DIR/Contents/MacOS/sing-box" ]; then
+    codesign --force --sign - "$APP_DIR/Contents/MacOS/sing-box"
+  fi
   codesign --force --deep --sign - "$APP_DIR"
   codesign --verify --deep --strict "$APP_DIR"
 fi

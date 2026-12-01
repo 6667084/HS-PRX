@@ -42,6 +42,7 @@ jobs:
       - name: Build macOS installers (.dmg, .pkg, .tar.gz)
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: ./scripts/package-macos.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -84,6 +85,7 @@ jobs:
       - name: Build Linux amd64 (headless + desktop) & arm64 (headless) packages
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           MODE=both PACKAGE=1 GOARCH=amd64 ./scripts/build-linux.sh
           MODE=headless PACKAGE=1 GOARCH=arm64 ./scripts/build-linux.sh
@@ -128,6 +130,7 @@ jobs:
       - name: Build Linux arm64 desktop packages
         env:
           VERSION: ${{ steps.ver.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: MODE=desktop PACKAGE=1 GOARCH=arm64 ./scripts/build-linux.sh
       - uses: actions/upload-artifact@v4
         with:

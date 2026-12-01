@@ -24,6 +24,7 @@ type Status struct {
 	Running          bool      `json:"running"`
 	PID              int       `json:"pid,omitempty"`
 	BinaryPath       string    `json:"binary_path,omitempty"`
+	BinarySource     string    `json:"binary_source,omitempty"`
 	Version          string    `json:"version,omitempty"`
 	StartedAt        time.Time `json:"started_at,omitempty"`
 	LastError        string    `json:"last_error,omitempty"`
@@ -35,16 +36,17 @@ type Status struct {
 type Manager struct {
 	opMu sync.Mutex // Serializes Start / Stop / Reload completely.
 
-	mu          sync.RWMutex
-	paths       config.Paths
-	cmd         *exec.Cmd
-	waitDone    chan struct{}
-	running     bool
-	ready       bool
-	generation  uint64
-	pid         int
-	binaryPath  string
-	version     string
+	mu           sync.RWMutex
+	paths        config.Paths
+	cmd          *exec.Cmd
+	waitDone     chan struct{}
+	running      bool
+	ready        bool
+	generation   uint64
+	pid          int
+	binaryPath   string
+	binarySource string
+	version      string
 	startedAt   time.Time
 	lastError   string
 	clashAddr   string
@@ -87,22 +89,69 @@ func (m *Manager) runtimeConfigPath() string {
 	return filepath.Join(m.paths.RuntimeDir, "sing-box.json")
 }
 
-// ResolveBinary returns the sing-box executable path (explicit config override -> managed bin -> PATH).
+// ResolveBinary returns the best available sing-box executable path.
 func (m *Manager) ResolveBinary(override string) (string, error) {
+	info, err := m.ResolveBinaryInfo(context.Background(), override)
+	if err != nil {
+		return "", err
+	}
+	return info.Path, nil
+}
+
+// ResolveBinaryInfo resolves the active sing-box executable using priority:
+// 1. Explicit user override (core_binary_path)
+// 2. Managed updated binary (BinDir/sing-box) vs installer-bundled binary — whichever has the higher valid version
+// 3. System PATH fallback
+func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (BinaryInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s := strings.TrimSpace(override); s != "" {
 		if info, err := os.Stat(s); err == nil && !info.IsDir() {
-			return s, nil
+			ver, _ := cachedBinaryVersion(ctx, s)
+			return BinaryInfo{Path: s, Source: SourceCustom, Version: ver}, nil
 		}
-		return "", fmt.Errorf("configured sing-box binary not found: %s", s)
+		return BinaryInfo{}, fmt.Errorf("configured sing-box binary not found: %s", s)
 	}
-	managed := filepath.Join(m.paths.BinDir, "sing-box")
-	if info, err := os.Stat(managed); err == nil && !info.IsDir() {
-		return managed, nil
+
+	managedPath := ""
+	if m.paths.BinDir != "" {
+		cand := filepath.Join(m.paths.BinDir, "sing-box")
+		if isExecutableFile(cand) {
+			managedPath = cand
+		}
 	}
+	bundledPath := FindBundledBinary()
+
+	switch {
+	case managedPath != "" && bundledPath != "":
+		managedVer, managedErr := cachedBinaryVersion(ctx, managedPath)
+		bundledVer, bundledErr := cachedBinaryVersion(ctx, bundledPath)
+		if managedErr != nil && bundledErr == nil {
+			return BinaryInfo{Path: bundledPath, Source: SourceBundled, Version: bundledVer}, nil
+		}
+		if bundledErr != nil && managedErr == nil {
+			return BinaryInfo{Path: managedPath, Source: SourceManaged, Version: managedVer}, nil
+		}
+		if managedErr == nil && bundledErr == nil && CompareVersions(bundledVer, managedVer) > 0 {
+			return BinaryInfo{Path: bundledPath, Source: SourceBundled, Version: bundledVer}, nil
+		}
+		return BinaryInfo{Path: managedPath, Source: SourceManaged, Version: managedVer}, nil
+
+	case managedPath != "":
+		ver, _ := cachedBinaryVersion(ctx, managedPath)
+		return BinaryInfo{Path: managedPath, Source: SourceManaged, Version: ver}, nil
+
+	case bundledPath != "":
+		ver, _ := cachedBinaryVersion(ctx, bundledPath)
+		return BinaryInfo{Path: bundledPath, Source: SourceBundled, Version: ver}, nil
+	}
+
 	if p, err := exec.LookPath("sing-box"); err == nil {
-		return p, nil
+		ver, _ := cachedBinaryVersion(ctx, p)
+		return BinaryInfo{Path: p, Source: SourceSystem, Version: ver}, nil
 	}
-	return "", errors.New("sing-box binary not installed; run `hs-prx update core` or click Update Core")
+	return BinaryInfo{}, errors.New("sing-box binary not installed; run `hs-prx update core` or click Update Core")
 }
 
 func QueryBinaryVersion(ctx context.Context, binPath string) (string, error) {
@@ -126,10 +175,12 @@ func (m *Manager) ValidateConfig(ctx context.Context, cfg config.Config, initial
 	if err := m.paths.Ensure(); err != nil {
 		return err
 	}
-	binPath, err := m.ResolveBinary(cfg.Updates.CoreBinaryPath)
+	_, _ = SeedBundledRules(m.paths.RulesDir)
+	binInfo, err := m.ResolveBinaryInfo(ctx, cfg.Updates.CoreBinaryPath)
 	if err != nil {
 		return err
 	}
+	binPath := binInfo.Path
 	clashAddr, probeAddr, err := allocTwoLoopbackAddrs()
 	if err != nil {
 		return err
@@ -201,16 +252,21 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 	if err := m.paths.Ensure(); err != nil {
 		return err
 	}
+	_, _ = SeedBundledRules(m.paths.RulesDir)
 
 	// Reap any verified orphaned sing-box child left over from a previous abrupt crash.
 	m.reapStalePID()
 
-	binPath, err := m.ResolveBinary(cfg.Updates.CoreBinaryPath)
+	binInfo, err := m.ResolveBinaryInfo(ctx, cfg.Updates.CoreBinaryPath)
 	if err != nil {
 		m.setError(err)
 		return err
 	}
-	ver, _ := QueryBinaryVersion(ctx, binPath)
+	binPath := binInfo.Path
+	ver := binInfo.Version
+	if ver == "" {
+		ver, _ = QueryBinaryVersion(ctx, binPath)
+	}
 
 	clashAddr, probeAddr, err := allocTwoLoopbackAddrs()
 	if err != nil {
@@ -278,6 +334,7 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 	m.stopping = false
 	m.pid = cmd.Process.Pid
 	m.binaryPath = binPath
+	m.binarySource = binInfo.Source
 	m.version = ver
 	m.startedAt = time.Now()
 	m.lastError = ""
@@ -458,13 +515,14 @@ func (m *Manager) Status() Status {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	st := Status{
-		Running:    m.running && m.ready,
-		PID:        m.pid,
-		BinaryPath: m.binaryPath,
-		Version:    m.version,
-		StartedAt:  m.startedAt,
-		LastError:  m.lastError,
-		Generation: m.generation,
+		Running:      m.running && m.ready,
+		PID:          m.pid,
+		BinaryPath:   m.binaryPath,
+		BinarySource: m.binarySource,
+		Version:      m.version,
+		StartedAt:    m.startedAt,
+		LastError:    m.lastError,
+		Generation:   m.generation,
 	}
 	if m.meta != nil {
 		st.RemoteDNSEnabled = m.meta.RemoteDNSEnabled

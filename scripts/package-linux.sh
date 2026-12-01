@@ -2,11 +2,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.2.2}"
+VERSION="${VERSION:-1.3.0}"
 GOARCH="${GOARCH:-amd64}"
 VARIANT="${VARIANT:-headless}" # headless | desktop
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 BINARY="${BINARY:-$DIST_DIR/linux-${VARIANT}-${GOARCH}/hs-prx}"
+BUNDLED_DIR="${BUNDLED_DIR:-}"
 
 if ! command -v nfpm >/dev/null 2>&1; then
   echo "error: nfpm not found (install via 'brew install nfpm' or 'go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0')" >&2
@@ -27,9 +28,37 @@ mkdir -p "$DIST_DIR"
 TMP_CFG="$(mktemp)"
 trap 'rm -f "$TMP_CFG"' EXIT
 
+append_bundled_contents() {
+  if [ -z "$BUNDLED_DIR" ] || [ ! -f "$BUNDLED_DIR/sing-box" ]; then
+    return 0
+  fi
+  cat >> "$TMP_CFG" <<EOF
+  - src: "${BUNDLED_DIR}/sing-box"
+    dst: "/usr/lib/hs-prx/sing-box"
+    file_info:
+      mode: 0755
+  - src: "${BUNDLED_DIR}/rules/geosite-cn.srs"
+    dst: "/usr/share/hs-prx/rules/geosite-cn.srs"
+    file_info:
+      mode: 0644
+  - src: "${BUNDLED_DIR}/rules/geosite-private.srs"
+    dst: "/usr/share/hs-prx/rules/geosite-private.srs"
+    file_info:
+      mode: 0644
+  - src: "${BUNDLED_DIR}/rules/geoip-cn.srs"
+    dst: "/usr/share/hs-prx/rules/geoip-cn.srs"
+    file_info:
+      mode: 0644
+  - src: "${BUNDLED_DIR}/THIRD_PARTY_NOTICES.txt"
+    dst: "/usr/share/doc/hs-prx/THIRD_PARTY_NOTICES.txt"
+    file_info:
+      mode: 0644
+EOF
+}
+
 if [ "$VARIANT" = "desktop" ]; then
   PKG_NAME="hs-prx-desktop"
-  DESC="HS-PRX AnyTLS proxy gateway and Magpie-inspired GTK3/WebKitGTK desktop tray app with ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and independent core/rules auto-updates."
+  DESC="HS-PRX AnyTLS proxy gateway and Magpie-inspired GTK3/WebKitGTK desktop tray app with bundled sing-box core & .srs rules, ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and automatic core/rules updates."
   cat > "$TMP_CFG" <<EOF
 name: "${PKG_NAME}"
 arch: "${GOARCH}"
@@ -82,13 +111,16 @@ contents:
     dst: "/usr/lib/systemd/user/hs-prx.service"
     file_info:
       mode: 0644
+EOF
+  append_bundled_contents
+  cat >> "$TMP_CFG" <<EOF
 scripts:
   postinstall: "${ROOT_DIR}/packaging/linux/postinstall-desktop.sh"
   preremove: "${ROOT_DIR}/packaging/linux/preremove.sh"
 EOF
 else
   PKG_NAME="hs-prx"
-  DESC="HS-PRX AnyTLS proxy gateway (CLI, Magpie-inspired local Web UI, REST/SSE API, and systemd daemon) with ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and independent core/rules auto-updates."
+  DESC="HS-PRX AnyTLS proxy gateway (CLI, Magpie-inspired local Web UI, REST/SSE API, and systemd daemon) with bundled sing-box core & .srs rules, ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and automatic core/rules updates."
   cat > "$TMP_CFG" <<EOF
 name: "${PKG_NAME}"
 arch: "${GOARCH}"
@@ -118,6 +150,9 @@ contents:
     dst: "/usr/lib/systemd/user/hs-prx.service"
     file_info:
       mode: 0644
+EOF
+  append_bundled_contents
+  cat >> "$TMP_CFG" <<EOF
 scripts:
   postinstall: "${ROOT_DIR}/packaging/linux/postinstall-headless.sh"
   preremove: "${ROOT_DIR}/packaging/linux/preremove.sh"

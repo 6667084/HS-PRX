@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -19,7 +20,7 @@ import (
 )
 
 var (
-	Version   = "1.2.2"
+	Version   = "1.3.0"
 	BuildMode = "cli"
 )
 
@@ -77,9 +78,10 @@ type Engine struct {
 	logFile        *os.File
 	ctx            context.Context
 	cancel         context.CancelFunc
-	onChange       func()
-	desiredRunning bool
-	shuttingDown   bool
+	onChange        func()
+	desiredRunning  bool
+	shuttingDown    bool
+	hadHealthyNodes bool
 
 	supMu       sync.Mutex
 	supCancel   context.CancelFunc
@@ -92,6 +94,9 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	if err := paths.Ensure(); err != nil {
 		return nil, err
 	}
+	// Seed pre-packaged .srs routing rules into RulesDir on first run (never overwrites existing valid files).
+	_, _ = singbox.SeedBundledRules(paths.RulesDir)
+
 	store := config.NewStore(paths)
 	cfg, err := store.Load()
 	if err != nil {
@@ -123,6 +128,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	}
 
 	upd := updater.NewManager(paths, eng.Config)
+	upd.SetProxyProvider(eng.updaterProxyURL)
 	upd.SetCallbacks(
 		func(ver string) {
 			if eng.isShuttingDown() {
@@ -170,6 +176,15 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	eng.updater = upd
 
 	monitor.SetOnStateChange(func() {
+		hasHealthy := eng.hasHealthyNode()
+		eng.mu.Lock()
+		prevHealthy := eng.hadHealthyNodes
+		eng.hadHealthyNodes = hasHealthy
+		shutting := eng.shuttingDown
+		eng.mu.Unlock()
+		if !prevHealthy && hasHealthy && !shutting {
+			eng.updater.NotifyProxyReady(eng.baseContext())
+		}
 		eng.notifyChange()
 	})
 
@@ -226,6 +241,76 @@ func (e *Engine) isDesiredRunning() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.desiredRunning
+}
+
+func (e *Engine) hasHealthyNode() bool {
+	cfg := e.Config()
+	nodeHealth := e.monitor.NodeStatuses()
+	for _, n := range cfg.Nodes {
+		if !n.Enabled {
+			continue
+		}
+		if st, ok := nodeHealth[n.ID]; ok && st.Status == health.StatusHealthy {
+			return true
+		}
+	}
+	return false
+}
+
+// updaterProxyURL returns an authenticated local loopback HTTP proxy routed strictly through
+// an active healthy AnyTLS node so core/rules auto-updates succeed even when direct GitHub access is blocked.
+func (e *Engine) updaterProxyURL() (*url.URL, bool) {
+	probeAddr, probeSecret, _, ok := e.core.ProbeEndpoint()
+	if !ok {
+		return nil, false
+	}
+	cfg := e.Config()
+	nodeHealth := e.monitor.NodeStatuses()
+	epState := e.monitor.EndpointStatuses()
+
+	enabledNodes := make(map[string]struct{}, len(cfg.Nodes))
+	for _, n := range cfg.Nodes {
+		if n.Enabled {
+			enabledNodes[n.ID] = struct{}{}
+		}
+	}
+
+	selectedID := ""
+	for _, ep := range cfg.Endpoints {
+		if !ep.Enabled {
+			continue
+		}
+		activeID := epState[ep.ID].ActiveNodeID
+		if activeID == "" {
+			continue
+		}
+		if _, enabled := enabledNodes[activeID]; !enabled {
+			continue
+		}
+		if st, exists := nodeHealth[activeID]; exists && st.Status == health.StatusHealthy {
+			selectedID = activeID
+			break
+		}
+	}
+	if selectedID == "" {
+		for _, n := range cfg.Nodes {
+			if !n.Enabled {
+				continue
+			}
+			if st, exists := nodeHealth[n.ID]; exists && st.Status == health.StatusHealthy {
+				selectedID = n.ID
+				break
+			}
+		}
+	}
+	if selectedID == "" {
+		return nil, false
+	}
+	return &url.URL{
+		Scheme: "http",
+		User:   url.UserPassword(singbox.NodeTag(selectedID), probeSecret),
+		Host:   probeAddr,
+	}, true
 }
 
 func (e *Engine) Paths() config.Paths          { return e.store.Paths() }
@@ -451,6 +536,10 @@ func (e *Engine) UpdateConfig(_ context.Context, mutate func(*config.Config) err
 				return prev, fmt.Errorf("reload failed (%w); rollback errors: save=%v restart=%v", err, saveErr, restartErr)
 			}
 			return prev, fmt.Errorf("reload failed (rolled back to previous config): %w", err)
+		}
+	} else if reloadCore && !wasRunning && e.isDesiredRunning() {
+		if _, binErr := e.core.ResolveBinary(next.Updates.CoreBinaryPath); binErr == nil {
+			_ = e.startCoreLocked()
 		}
 	}
 	e.notifyChange()

@@ -97,6 +97,20 @@ elif [ "$OS" = "linux" ]; then
   verify_sha256 "$TMP/$ASSET" "$TMP/SHA256SUMS.txt"
   tar -xzf "$TMP/$ASSET" -C "$TMP"
   install -m 0755 "$TMP/hs-prx" "$BIN_DIR/hs-prx"
+  PREFIX_DIR="$(dirname "$BIN_DIR")"
+  if [ -f "$TMP/sing-box" ]; then
+    mkdir -p "$PREFIX_DIR/lib/hs-prx"
+    install -m 0755 "$TMP/sing-box" "$PREFIX_DIR/lib/hs-prx/sing-box"
+    echo "Installed core: $PREFIX_DIR/lib/hs-prx/sing-box"
+  fi
+  if [ -d "$TMP/rules" ]; then
+    mkdir -p "$PREFIX_DIR/share/hs-prx/rules"
+    for f in "$TMP/rules/"*.srs; do
+      [ -f "$f" ] || continue
+      install -m 0644 "$f" "$PREFIX_DIR/share/hs-prx/rules/$(basename "$f")"
+    done
+    echo "Installed rules: $PREFIX_DIR/share/hs-prx/rules"
+  fi
   if [ -f "$TMP/hs-prx.desktop" ]; then
     mkdir -p "$HOME/.local/share/applications"
     sed "s|^Exec=.*|Exec=\"${BIN_DIR}/hs-prx\" app|" "$TMP/hs-prx.desktop" > "$HOME/.local/share/applications/hs-prx.desktop"

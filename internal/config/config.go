@@ -234,7 +234,7 @@ func DefaultConfig() Config {
 			CriticalPopup: true,
 		},
 		Updates: UpdateConfig{
-			CoreAutoUpdate:     false,
+			CoreAutoUpdate:     true,
 			CoreIntervalHours:  24,
 			RulesAutoUpdate:    true,
 			RulesIntervalHours: 24,

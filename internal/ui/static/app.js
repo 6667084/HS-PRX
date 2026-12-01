@@ -717,12 +717,23 @@ function renderSystem() {
   document.getElementById('sysCoreVer').textContent = status.core.version || us.core_version || '—';
   document.getElementById('coreAutoChk').checked = !!uc.core_auto_update;
   document.getElementById('coreIntervalNum').value = uc.core_interval_hours || 24;
-  document.getElementById('coreMetaLine').textContent = us.core_error || fmtDateTime(us.core_updated_at || us.core_checked_at);
+  const coreTimeText = fmtDateTime(us.core_updated_at || us.core_checked_at);
+  const coreIsBundled = (status.core.binary_source || us.core_source) === 'bundled';
+  document.getElementById('coreMetaLine').textContent = us.core_error || (
+    coreTimeText !== '—' ? coreTimeText : (
+      coreIsBundled ? (lang === 'en' ? 'Bundled · auto-updates once online' : '内置内核 · 接入节点后自动更新') : '—'
+    )
+  );
 
   document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3 .srs`;
   document.getElementById('rulesAutoChk').checked = !!uc.rules_auto_update;
   document.getElementById('rulesIntervalNum').value = uc.rules_interval_hours || 24;
-  document.getElementById('rulesMetaLine').textContent = us.rules_error || fmtDateTime(us.rules_updated_at || us.rules_checked_at);
+  const rulesTimeText = fmtDateTime(us.rules_updated_at || us.rules_checked_at);
+  document.getElementById('rulesMetaLine').textContent = us.rules_error || (
+    rulesTimeText !== '—' ? rulesTimeText : (
+      (us.rules_installed || []).length >= 3 ? (lang === 'en' ? 'Bundled · auto-updates once online' : '内置规则 · 接入节点后自动更新') : '—'
+    )
+  );
 
   document.getElementById('hInterval').value = hc.interval_sec;
   document.getElementById('hTimeout').value = hc.timeout_ms;

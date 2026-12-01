@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.2.1}"
+VERSION="${VERSION:-1.2.2}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 ARCH_ONLY="${ARCH_ONLY:-}" # Optional: arm64 | amd64 to build only a single-arch .dmg + .tar.gz
 MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"

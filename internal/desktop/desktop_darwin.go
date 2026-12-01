@@ -7,7 +7,8 @@ package desktop
 #cgo darwin LDFLAGS: -framework Cocoa -framework WebKit
 #include <stdlib.h>
 
-void hs_prx_darwin_run(const char *url, const char *title, int minimized);
+int hs_prx_darwin_is_main_thread(void);
+int hs_prx_darwin_run(const char *url, const char *title, int minimized);
 void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *lang);
 void hs_prx_darwin_show_critical(const char *title, const char *message);
 void hs_prx_darwin_quit(void);
@@ -16,6 +17,7 @@ import "C"
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -23,6 +25,18 @@ import (
 	"github.com/6667084/HS-PRX/internal/app"
 	"github.com/6667084/HS-PRX/internal/config"
 )
+
+func init() {
+	// AppKit / Cocoa MUST run on OS Thread 0 (com.apple.main-thread).
+	// Locking in init() preserves the Go runtime's initial main-thread lock
+	// across startup I/O and goroutine creation so desktop.Run() always enters
+	// [NSApp run] on the main thread instead of a worker thread.
+	runtime.LockOSThread()
+}
+
+func isMainOSThread() bool {
+	return C.hs_prx_darwin_is_main_thread() != 0
+}
 
 var (
 	activeMu   sync.RWMutex
@@ -68,7 +82,9 @@ func Run(opts Options) error {
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cTitle))
 
-	C.hs_prx_darwin_run(cURL, cTitle, minimized)
+	if rc := C.hs_prx_darwin_run(cURL, cTitle, minimized); rc != 0 {
+		return errors.New("macOS desktop UI must run on the main OS thread")
+	}
 	return nil
 }
 

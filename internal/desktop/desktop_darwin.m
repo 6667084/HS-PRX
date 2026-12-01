@@ -31,7 +31,11 @@ static HSPrxAppDelegate *gDelegate = nil;
     [menubar addItem:appMenuItem];
 
     NSMenu *appMenu = [[NSMenu alloc] init];
-    [appMenu addItemWithTitle:@"Quit HS-PRX" action:@selector(quitApp:) keyEquivalent:@"q"];
+    NSMenuItem *quitMenuItem = [[NSMenuItem alloc] initWithTitle:@"Quit HS-PRX"
+                                                          action:@selector(quitApp:)
+                                                   keyEquivalent:@"q"];
+    quitMenuItem.target = self;
+    [appMenu addItem:quitMenuItem];
     [appMenuItem setSubmenu:appMenu];
 
     // Standard Edit menu so Cmd+C / Cmd+V / Cmd+A / Cmd+Z work inside WKWebView.
@@ -126,8 +130,19 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 }
 
 - (void)showMainWindow:(id)sender {
-    [NSApp activateIgnoringOtherApps:YES];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
     [self.window makeKeyAndOrderFront:nil];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    if (!self.quitting) {
+        self.quitting = YES;
+        hsPrxDarwinOnQuit();
+    }
 }
 
 - (void)probeNow:(id)sender {
@@ -224,7 +239,11 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 - (void)showCriticalTitle:(NSString *)title message:(NSString *)message {
     if (self.alertOpen) return;
     self.alertOpen = YES;
-    [NSApp activateIgnoringOtherApps:YES];
+    if (@available(macOS 14.0, *)) {
+        [NSApp activate];
+    } else {
+        [NSApp activateIgnoringOtherApps:YES];
+    }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleCritical;
     alert.messageText = title ?: @"HS-PRX Alert";
@@ -236,7 +255,14 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 @end
 
-void hs_prx_darwin_run(const char *url, const char *title, int minimized) {
+int hs_prx_darwin_is_main_thread(void) {
+    return [NSThread isMainThread] ? 1 : 0;
+}
+
+int hs_prx_darwin_run(const char *url, const char *title, int minimized) {
+    if (![NSThread isMainThread]) {
+        return -1;
+    }
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -247,6 +273,7 @@ void hs_prx_darwin_run(const char *url, const char *title, int minimized) {
         [NSApp setDelegate:gDelegate];
         [NSApp run];
     }
+    return 0;
 }
 
 void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *lang) {

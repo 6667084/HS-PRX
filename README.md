@@ -45,17 +45,17 @@
 
 前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 直接下载原生系统安装包（所有产物均附带 `SHA256SUMS.txt` 校验文件）：
 
-> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.2.1-macos-arm64.dmg`** —— 纯原生 `arm64` 单架构 Mach-O 二进制，不含 x86_64 冗余切片、零 Rosetta 2、安装包体积减半，冷启动与常驻运行效率最高。
+> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.2.2-macos-arm64.dmg`** —— 纯原生 `arm64` 单架构 Mach-O 二进制，不含 x86_64 冗余切片、零 Rosetta 2、安装包体积减半，冷启动与常驻运行效率最高。
 
 | 系统与硬件 | 推荐安装包 | 说明 |
 |---|---|---|
-| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.2.1-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，体积减半、启动与运行效率最高，拖入「应用程序」即用 |
-| **macOS · Intel 芯片** | `HS-PRX-1.2.1-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，拖入「应用程序」即用 |
-| **macOS · 通用版 / 一键含 CLI** | `HS-PRX-1.2.1-macos-universal.dmg` / `.pkg` | 跨架构分发用 Universal 包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
-| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.2.1_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 桌面图标 + CLI + systemd 服务 |
-| **Debian / Ubuntu 服务器版** | `hs-prx_1.2.1_amd64.deb` / `arm64.deb` | 纯静态零图形依赖，内置 systemd 系统/用户服务，适合无头服务器 |
-| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.2.1-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含菜单快捷方式、图标与 systemd 服务） |
-| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.2.1-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，零图形库依赖 |
+| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.2.2-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，体积减半、启动与运行效率最高，拖入「应用程序」即用 |
+| **macOS · Intel 芯片** | `HS-PRX-1.2.2-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，拖入「应用程序」即用 |
+| **macOS · 通用版 / 一键含 CLI** | `HS-PRX-1.2.2-macos-universal.dmg` / `.pkg` | 跨架构分发用 Universal 包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
+| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.2.2_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 桌面图标 + CLI + systemd 服务 |
+| **Debian / Ubuntu 服务器版** | `hs-prx_1.2.2_amd64.deb` / `arm64.deb` | 纯静态零图形依赖，内置 systemd 系统/用户服务，适合无头服务器 |
+| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含菜单快捷方式、图标与 systemd 服务） |
+| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，零图形库依赖 |
 
 > 完整安装、macOS Gatekeeper 放行、校验与卸载步骤见 **[安装与卸载指南](docs/install.md)**。
 
@@ -125,7 +125,7 @@ Magpie 风格分组节点列表：一眼查看各 AnyTLS 节点健康状态、�
 #### 方式 A：图形界面（推荐日常桌面用户）
 
 1. **安装并启动**：
-   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.2.1-macos-arm64.dmg`**，拖入「应用程序」以纯原生 `arm64` 最高效率运行（Intel Mac 下载 `amd64.dmg`）。
+   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.2.2-macos-arm64.dmg`**，拖入「应用程序」以纯原生 `arm64` 最高效率运行（Intel Mac 下载 `amd64.dmg`）。
    - **Linux**：安装 `.deb` 或 `.rpm` 桌面包，从应用菜单启动 **HS-PRX**（或终端运行 `hs-prx`）。
 2. **首次初始化内核与规则**：进入「设置」页点击 `sing-box 内核` 与 `路由规则集` 的 **立即更新**，并分别开启各自的 **自动更新** 开关（访问 GitHub 受限时可先填写 GitHub 镜像前缀）。
 3. **导入 AnyTLS 节点**：切到「节点」页 → 点击 **导入链接 / 订阅** → 粘贴一个或多个 `anytls://...` 链接 → 选择绑定到 `Default (:23333)` → 点击 **导入**。
@@ -203,17 +203,17 @@ export ALL_PROXY="socks5h://team:strongpass@192.168.1.10:23334"
 
 Download ready-to-install packages from **[GitHub Releases (Latest)](https://github.com/6667084/HS-PRX/releases/latest)** (all assets verified via `SHA256SUMS.txt`):
 
-> **Apple Silicon (M1 / M2 / M3 / M4+) Macs**: Install **`HS-PRX-1.2.1-macos-arm64.dmg`** directly for peak efficiency — pure native single-arch `arm64` Mach-O binary, half the footprint, zero x86_64 slice overhead, and zero Rosetta 2.
+> **Apple Silicon (M1 / M2 / M3 / M4+) Macs**: Install **`HS-PRX-1.2.2-macos-arm64.dmg`** directly for peak efficiency — pure native single-arch `arm64` Mach-O binary, half the footprint, zero x86_64 slice overhead, and zero Rosetta 2.
 
 | Platform & CPU | Recommended Package | Details |
 |---|---|---|
-| **macOS · Apple Silicon M-Series (Best Efficiency)** | **`HS-PRX-1.2.1-macos-arm64.dmg`** | Pure native `arm64` `.app` for M1–M4+ Macs — smallest footprint, fastest launch — drag to `/Applications` |
-| **macOS · Intel (x86_64)** | `HS-PRX-1.2.1-macos-amd64.dmg` | Pure native Intel `.app` — drag to `/Applications` |
-| **macOS · Universal / App + CLI `.pkg`** | `HS-PRX-1.2.1-macos-universal.dmg` / `.pkg` | Multi-arch universal image or `.pkg` installer that also symlinks `/usr/local/bin/hs-prx` |
-| **Debian / Ubuntu Desktop** | `hs-prx-desktop_1.2.1_amd64.deb` / `arm64.deb` | Native GTK3 + WebKitGTK tray app + desktop icon + CLI + systemd units |
-| **Debian / Ubuntu Server** | `hs-prx_1.2.1_amd64.deb` / `arm64.deb` | Zero-GUI-dependency static binary + systemd units for headless servers |
-| **Fedora / RHEL / openSUSE Desktop** | `hs-prx-desktop-1.2.1-1.x86_64.rpm` / `aarch64.rpm` | Native RPM desktop package with app launcher, icon & systemd units |
-| **Fedora / RHEL / openSUSE Server** | `hs-prx-1.2.1-1.x86_64.rpm` / `aarch64.rpm` | Static headless RPM package with zero GUI dependencies |
+| **macOS · Apple Silicon M-Series (Best Efficiency)** | **`HS-PRX-1.2.2-macos-arm64.dmg`** | Pure native `arm64` `.app` for M1–M4+ Macs — smallest footprint, fastest launch — drag to `/Applications` |
+| **macOS · Intel (x86_64)** | `HS-PRX-1.2.2-macos-amd64.dmg` | Pure native Intel `.app` — drag to `/Applications` |
+| **macOS · Universal / App + CLI `.pkg`** | `HS-PRX-1.2.2-macos-universal.dmg` / `.pkg` | Multi-arch universal image or `.pkg` installer that also symlinks `/usr/local/bin/hs-prx` |
+| **Debian / Ubuntu Desktop** | `hs-prx-desktop_1.2.2_amd64.deb` / `arm64.deb` | Native GTK3 + WebKitGTK tray app + desktop icon + CLI + systemd units |
+| **Debian / Ubuntu Server** | `hs-prx_1.2.2_amd64.deb` / `arm64.deb` | Zero-GUI-dependency static binary + systemd units for headless servers |
+| **Fedora / RHEL / openSUSE Desktop** | `hs-prx-desktop-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | Native RPM desktop package with app launcher, icon & systemd units |
+| **Fedora / RHEL / openSUSE Server** | `hs-prx-1.2.2-1.x86_64.rpm` / `aarch64.rpm` | Static headless RPM package with zero GUI dependencies |
 
 Or install via one-line shell script (automatically downloads pure native `arm64` on M-series Macs):
 

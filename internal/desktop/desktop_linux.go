@@ -28,6 +28,12 @@ var (
 	linuxOpts Options
 )
 
+func init() {
+	// Keep the main goroutine pinned to OS Thread 0 from startup so GTK3 / WebKitGTK
+	// initialization and gtk_main() always run on the process main thread.
+	runtime.LockOSThread()
+}
+
 func Supported() bool {
 	return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
 }

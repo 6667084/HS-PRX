@@ -1,7 +1,7 @@
-VERSION ?= 1.1.0
+VERSION ?= 1.2.0
 LDFLAGS := -s -w -X github.com/6667084/HS-PRX/internal/app.Version=$(VERSION)
 
-.PHONY: all build build-desktop build-headless build-linux-desktop build-linux-headless app-macos package-macos package-linux-headless package-linux test vet clean
+.PHONY: all build build-desktop build-headless build-linux-desktop build-linux-headless app-macos package-macos package-macos-arm64 package-linux-headless package-linux test vet clean
 
 all: build
 
@@ -25,6 +25,9 @@ app-macos:
 
 package-macos:
 	VERSION=$(VERSION) ./scripts/package-macos.sh
+
+package-macos-arm64:
+	VERSION=$(VERSION) ARCH_ONLY=arm64 ./scripts/package-macos.sh
 
 package-linux-headless:
 	VERSION=$(VERSION) MODE=headless PACKAGE=1 GOARCH=amd64 ./scripts/build-linux.sh

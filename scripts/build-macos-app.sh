@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.2.0}"
 GOARCH="${GOARCH:-$(go env GOARCH)}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_DIR="${APP_DIR:-$DIST_DIR/HS-PRX.app}"
@@ -50,10 +50,10 @@ if [ "$GOARCH" = "universal" ]; then
   trap 'rm -rf "$TMP_BIN"' EXIT
   (
     cd "$ROOT_DIR"
-    CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 CGO_CFLAGS="-arch arm64" CGO_LDFLAGS="-arch arm64" \
-      go build -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-arm64" ./cmd/hs-prx
-    CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64" CGO_LDFLAGS="-arch x86_64" \
-      go build -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-amd64" ./cmd/hs-prx
+    CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 CGO_CFLAGS="-arch arm64 -O2" CGO_LDFLAGS="-arch arm64" \
+      go build -trimpath -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-arm64" ./cmd/hs-prx
+    CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 CGO_CFLAGS="-arch x86_64 -O2" CGO_LDFLAGS="-arch x86_64" \
+      go build -trimpath -tags desktop -ldflags "$LDFLAGS" -o "$TMP_BIN/hs-prx-amd64" ./cmd/hs-prx
   )
   lipo -create -output "$APP_DIR/Contents/MacOS/hs-prx" "$TMP_BIN/hs-prx-arm64" "$TMP_BIN/hs-prx-amd64"
 else
@@ -64,8 +64,8 @@ else
   fi
   (
     cd "$ROOT_DIR"
-    CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" CGO_CFLAGS="-arch ${C_ARCH}" CGO_LDFLAGS="-arch ${C_ARCH}" \
-      go build -tags desktop -ldflags "$LDFLAGS" -o "$APP_DIR/Contents/MacOS/hs-prx" ./cmd/hs-prx
+    CGO_ENABLED=1 GOOS=darwin GOARCH="$GOARCH" CGO_CFLAGS="-arch ${C_ARCH} -O2" CGO_LDFLAGS="-arch ${C_ARCH}" \
+      go build -trimpath -tags desktop -ldflags "$LDFLAGS" -o "$APP_DIR/Contents/MacOS/hs-prx" ./cmd/hs-prx
   )
 fi
 

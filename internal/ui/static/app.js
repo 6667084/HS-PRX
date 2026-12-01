@@ -2,8 +2,8 @@ const I18N = {
   zh: {
     'tab.ports': '端口',
     'tab.nodes': '节点',
-    'tab.routing': '路由',
-    'tab.system': '系统',
+    'tab.routing': '分流',
+    'tab.system': '设置',
     'action.probe': '立即检测',
     'action.probeAll': '全部检测',
     'action.save': '保存',
@@ -11,42 +11,57 @@ const I18N = {
     'action.edit': '编辑',
     'action.delete': '删除',
     'action.copy': '复制',
-    'ports.title': '代理端口',
-    'ports.add': '+ 端口',
+    'ports.topology': '实时故障转移',
+    'ports.section': '代理端口',
+    'ports.add': '+ 添加端口',
     'ports.empty': '暂无代理端口',
     'ports.noNodes': '未绑定节点',
-    'ports.bindAdd': '+ 绑定节点',
+    'ports.bindAdd': '+ 绑定备用节点',
     'ports.lan': '局域网',
     'ports.local': '本机',
     'ports.authOn': '已认证',
     'ports.allDown': '全部节点故障',
-    'nodes.title': 'AnyTLS 节点',
+    'ports.disabled': '已停用',
+    'ports.serving': '当前出口',
+    'ports.standby': '备用',
+    'ports.down': '故障',
+    'ports.inOrder': '按序转移',
+    'ports.live': '按优先级热切',
+    'ports.metricPorts': '代理端口',
+    'ports.metricHealthy': '在线节点',
+    'ports.metricDown': '故障端口',
+    'ports.headSub': '按序故障转移 · 异常自动切至下一节点 · 恢复自动切回',
+    'nodes.section': 'ANYTLS 节点',
     'nodes.import': '导入链接 / 订阅',
-    'nodes.add': '+ 节点',
-    'nodes.colName': '节点',
-    'nodes.colAddr': '地址',
-    'nodes.colTLS': 'TLS',
-    'nodes.colLatency': '延迟',
+    'nodes.add': '+ 添加节点',
     'nodes.empty': '暂无节点',
     'nodes.copyUri': '链接',
-    'routing.title': '路由规则',
+    'nodes.probe': '测速',
+    'routing.section': '分流规则',
+    'routing.modeLabel': '分流模式',
     'routing.bypass_cn': '绕过中国大陆',
     'routing.whitelist': '白名单',
     'routing.blacklist': '黑名单',
-    'routing.bypassPrivate': '局域网直连',
+    'routing.sub.bypass_cn': 'CN / LAN → 直连 · 其他 → 代理',
+    'routing.sub.whitelist': '白名单 / LAN → 直连 · 其他 → 代理',
+    'routing.sub.blacklist': '黑名单 → 规则动作 · 其他 → 代理',
+    'routing.bypassPrivate': '局域网与私有地址直连',
     'routing.blAction': '黑名单动作',
     'routing.proxy': '代理',
     'routing.block': '拦截',
     'routing.whiteListTitle': '白名单 · 直连',
     'routing.blackListTitle': '黑名单 · 代理 / 拦截',
     'routing.blockListTitle': '拦截 · 拒绝',
+    'sys.secUpdates': '内核与规则更新',
+    'sys.secFailover': '故障转移与提醒',
+    'sys.secInfra': 'DNS 防泄露与开机自启',
     'sys.core': 'sing-box 内核',
     'sys.rules': '路由规则集',
     'sys.autoUpdate': '自动更新',
     'sys.updateNow': '立即更新',
     'sys.updating': '更新中…',
     'sys.restart': '重启内核',
-    'sys.health': '故障转移与健康检测',
+    'sys.health': '健康检测与故障转移',
     'sys.interval': '间隔 (s)',
     'sys.timeout': '超时 (ms)',
     'sys.failThr': '故障阈值',
@@ -66,20 +81,18 @@ const I18N = {
     'sys.dnsHijack': '劫持代理端口 DNS 请求',
     'sys.dnsResolveIP': 'IP / GeoIP 规则前走加密分流解析',
     'sys.autostart': '系统重启自启服务',
-    'sys.installServe': '安装后台自启',
+    'sys.installServe': '后台自启',
     'sys.installApp': '托盘自启',
     'sys.uninstallDaemon': '卸载自启',
-    'sys.events': '事件',
+    'sys.events': '事件流',
     'core.running': '运行中',
     'core.stopped': '已停止',
-    'core.start': '启动',
-    'core.stop': '停止',
     'msg.saved': '已保存',
     'msg.copied': '已复制',
     'msg.probed': '检测完成',
     'msg.criticalPrefix': '全部节点故障：',
-    'modal.addPort': '添加端口',
-    'modal.editPort': '编辑端口',
+    'modal.addPort': '添加代理端口',
+    'modal.editPort': '编辑代理端口',
     'modal.addNode': '添加 AnyTLS 节点',
     'modal.editNode': '编辑 AnyTLS 节点',
     'modal.importNode': '导入 AnyTLS 链接或订阅',
@@ -92,7 +105,7 @@ const I18N = {
     'form.password': '密码',
     'form.passwordKeep': '密码（留空不修改）',
     'form.enabled': '启用',
-    'form.bindNodes': '故障转移队列（按添加顺序）',
+    'form.bindNodes': '故障转移队列（按顺序）',
     'form.server': '服务器地址',
     'form.sni': 'SNI',
     'form.insecure': '跳过证书校验 (insecure)',
@@ -107,50 +120,65 @@ const I18N = {
     'tab.ports': 'Ports',
     'tab.nodes': 'Nodes',
     'tab.routing': 'Routing',
-    'tab.system': 'System',
+    'tab.system': 'Settings',
     'action.probe': 'Probe',
-    'action.probeAll': 'Probe All',
+    'action.probeAll': 'Probe all',
     'action.save': 'Save',
     'action.cancel': 'Cancel',
     'action.edit': 'Edit',
     'action.delete': 'Delete',
     'action.copy': 'Copy',
-    'ports.title': 'Proxy Endpoints',
-    'ports.add': '+ Port',
+    'ports.topology': 'LIVE FAILOVER',
+    'ports.section': 'PROXY ENDPOINTS',
+    'ports.add': '+ Add endpoint',
     'ports.empty': 'No endpoints',
     'ports.noNodes': 'No nodes bound',
-    'ports.bindAdd': '+ Bind node',
+    'ports.bindAdd': '+ Bind fallback node',
     'ports.lan': 'LAN',
     'ports.local': 'Local',
     'ports.authOn': 'Auth',
     'ports.allDown': 'All nodes down',
-    'nodes.title': 'AnyTLS Nodes',
+    'ports.disabled': 'Disabled',
+    'ports.serving': 'serving',
+    'ports.standby': 'standby',
+    'ports.down': 'down',
+    'ports.inOrder': 'In order',
+    'ports.live': 'ordered failover',
+    'ports.metricPorts': 'endpoints',
+    'ports.metricHealthy': 'healthy nodes',
+    'ports.metricDown': 'down ports',
+    'ports.headSub': 'In order: primary node until it fails, automatic recovery when healthy.',
+    'nodes.section': 'ANYTLS NODES',
     'nodes.import': 'Import URI / Sub',
-    'nodes.add': '+ Node',
-    'nodes.colName': 'Node',
-    'nodes.colAddr': 'Address',
-    'nodes.colTLS': 'TLS',
-    'nodes.colLatency': 'Latency',
+    'nodes.add': '+ Add node',
     'nodes.empty': 'No nodes',
     'nodes.copyUri': 'URI',
-    'routing.title': 'Routing',
+    'nodes.probe': 'Probe',
+    'routing.section': 'ROUTING',
+    'routing.modeLabel': 'Routing mode',
     'routing.bypass_cn': 'Bypass CN',
     'routing.whitelist': 'Whitelist',
     'routing.blacklist': 'Blacklist',
-    'routing.bypassPrivate': 'Bypass LAN',
+    'routing.sub.bypass_cn': 'CN / LAN → Direct · Unmatched → Proxy',
+    'routing.sub.whitelist': 'Whitelist / LAN → Direct · Unmatched → Proxy',
+    'routing.sub.blacklist': 'Blacklist → Action · Unmatched → Proxy',
+    'routing.bypassPrivate': 'Bypass LAN & private networks',
     'routing.blAction': 'Blacklist action',
     'routing.proxy': 'Proxy',
     'routing.block': 'Block',
     'routing.whiteListTitle': 'Whitelist · Direct',
     'routing.blackListTitle': 'Blacklist · Proxy / Block',
     'routing.blockListTitle': 'Block · Reject',
+    'sys.secUpdates': 'CORE & RULES UPDATES',
+    'sys.secFailover': 'FAILOVER & ALERTS',
+    'sys.secInfra': 'DNS LEAK PROTECTION & AUTO-START',
     'sys.core': 'sing-box Core',
     'sys.rules': 'Rule Sets',
     'sys.autoUpdate': 'Auto update',
     'sys.updateNow': 'Update now',
     'sys.updating': 'Updating…',
     'sys.restart': 'Restart',
-    'sys.health': 'Failover & Health',
+    'sys.health': 'Health & Failover',
     'sys.interval': 'Interval (s)',
     'sys.timeout': 'Timeout (ms)',
     'sys.failThr': 'Fail threshold',
@@ -165,19 +193,17 @@ const I18N = {
     'sys.testCritical': 'Test popup',
     'sys.dns': 'DNS Leak Protection',
     'sys.remoteDns': 'Remote encrypted DNS (via proxy)',
-    'sys.directDns': 'Direct DNS (CN / LAN / bootstrap only)',
+    'sys.directDns': 'Direct DNS (CN / LAN / bootstrap)',
     'sys.dnsStrategy': 'Resolve strategy',
     'sys.dnsHijack': 'Hijack DNS queries on proxy ports',
     'sys.dnsResolveIP': 'Split-resolve before IP / GeoIP rules',
     'sys.autostart': 'Auto-Start on Reboot',
-    'sys.installServe': 'Install Daemon',
+    'sys.installServe': 'Daemon',
     'sys.installApp': 'Tray Login',
     'sys.uninstallDaemon': 'Uninstall',
-    'sys.events': 'Events',
+    'sys.events': 'ACTIVITY',
     'core.running': 'Running',
     'core.stopped': 'Stopped',
-    'core.start': 'Start',
-    'core.stop': 'Stop',
     'msg.saved': 'Saved',
     'msg.copied': 'Copied',
     'msg.probed': 'Probe complete',
@@ -212,9 +238,38 @@ const I18N = {
 let status = null;
 let lang = 'zh';
 let activeTab = 'ports';
+let focusedEndpointId = '';
 let routingDirty = false;
 let sysDirty = false;
 let toastTimer = null;
+
+function initTheme() {
+  const qp = new URLSearchParams(window.location.search).get('theme');
+  if (qp === 'dark' || qp === 'light') {
+    document.documentElement.setAttribute('data-theme', qp);
+    return;
+  }
+  const saved = localStorage.getItem('hs-prx-theme');
+  if (saved === 'dark' || saved === 'light') {
+    document.documentElement.setAttribute('data-theme', saved);
+  }
+}
+
+function isDarkMode() {
+  const attr = document.documentElement.getAttribute('data-theme');
+  if (attr === 'dark') return true;
+  if (attr === 'light') return false;
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+}
+
+function toggleTheme() {
+  const next = isDarkMode() ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('hs-prx-theme', next); } catch {}
+  requestAnimationFrame(drawFlowLines);
+}
+
+initTheme();
 
 function t(key) {
   return (I18N[lang] && I18N[lang][key]) || key;
@@ -272,8 +327,7 @@ function dotClass(st) {
 
 function fmtTime(iso) {
   if (!iso || iso.startsWith('0001-')) return '—';
-  const d = new Date(iso);
-  return d.toLocaleTimeString([], { hour12: false });
+  return new Date(iso).toLocaleTimeString([], { hour12: false });
 }
 
 function fmtDateTime(iso) {
@@ -281,21 +335,28 @@ function fmtDateTime(iso) {
   return new Date(iso).toLocaleString([], { hour12: false });
 }
 
+function countNonEmptyLines(text) {
+  return String(text || '').split('\n').map(s => s.trim()).filter(s => s && !s.startsWith('#')).length;
+}
+
 function renderAll() {
   if (!status) return;
   lang = status.language === 'en' ? 'en' : 'zh';
   applyI18n();
 
-  // Topbar
+  const hasCrit = !!(status.critical_down && status.critical_down.length > 0);
   const coreDot = document.getElementById('coreDot');
-  coreDot.className = 'dot ' + (status.core.running ? (status.critical_down?.length ? 'down' : 'ok') : '');
+  coreDot.className = 'dot ' + (status.core.running ? (hasCrit ? 'down' : 'ok') : '');
   document.getElementById('coreVer').textContent = status.core.version ? `sing-box ${status.core.version}` : t('core.stopped');
+  document.getElementById('corePowerSwitch').checked = !!status.core.running;
   document.getElementById('routeQuickBtn').textContent = t('routing.' + status.routing.mode);
-  document.getElementById('coreToggleBtn').textContent = status.core.running ? t('core.stop') : t('core.start');
 
-  // Critical banner
+  const flowLiveDot = document.getElementById('flowLiveDot');
+  flowLiveDot.className = 'dot ' + (status.core.running ? (hasCrit ? 'down' : 'ok') : '');
+  document.getElementById('flowLiveSub').textContent = status.core.running ? t('ports.live') : t('core.stopped');
+
   const critBar = document.getElementById('criticalBar');
-  if (status.critical_down && status.critical_down.length > 0) {
+  if (hasCrit) {
     critBar.classList.remove('hidden');
     document.getElementById('criticalText').textContent = t('msg.criticalPrefix') + status.critical_down.join(', ');
   } else {
@@ -310,117 +371,317 @@ function renderAll() {
 }
 
 function renderPorts() {
-  const wrap = document.getElementById('portsList');
+  const eps = status.endpoints || [];
+  const nodes = status.nodes || [];
   const nodeById = {};
-  (status.nodes || []).forEach(n => { nodeById[n.node.id] = n; });
+  nodes.forEach(n => { nodeById[n.node.id] = n; });
 
-  if (!status.endpoints || status.endpoints.length === 0) {
-    wrap.innerHTML = `<div class="card empty">${esc(t('ports.empty'))}</div>`;
+  if (!eps.length) {
+    document.getElementById('flowCard').classList.add('hidden');
+    document.getElementById('portsList').innerHTML = `<div class="empty">${esc(t('ports.empty'))}</div>`;
     return;
   }
+  document.getElementById('flowCard').classList.remove('hidden');
 
-  wrap.innerHTML = status.endpoints.map(item => {
+  if (!focusedEndpointId || !eps.some(e => e.endpoint.id === focusedEndpointId)) {
+    const critEp = eps.find(e => e.all_down);
+    focusedEndpointId = (critEp || eps[0]).endpoint.id;
+  }
+  const focused = eps.find(e => e.endpoint.id === focusedEndpointId) || eps[0];
+  const fep = focused.endpoint;
+  const boundIds = fep.node_ids || [];
+  const unboundNodes = nodes.filter(nr => nr.node.enabled && !boundIds.includes(nr.node.id));
+
+  // Topology header
+  document.getElementById('flowHead').innerHTML = `
+    <div class="flow-head-title">
+      <span>${esc(fep.name)}</span>
+      <span class="mono muted small">${esc(fep.listen)}:${fep.port} · ${esc(fep.protocol)} · ${boundIds.length} ${lang === 'en' ? 'nodes' : '节点'}</span>
+    </div>`;
+
+  // Left column: endpoints
+  document.getElementById('flowEndpoints').innerHTML = eps.map(item => {
+    const ep = item.endpoint;
+    const isSel = ep.id === focused.endpoint.id;
+    const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
+    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
+    const tags = [ep.protocol, isLan ? t('ports.lan') : t('ports.local'), ep.auth?.enabled ? t('ports.authOn') : ''].filter(Boolean).join(' · ');
+    return `
+      <div class="flow-ep-box ${isSel ? 'selected' : ''} ${item.all_down ? 'all-down' : ''}" data-focus-ep="${esc(ep.id)}">
+        <div class="flow-ep-top">
+          <span class="dot ${dCls}"></span>
+          <span>${esc(ep.name)}</span>
+        </div>
+        <div class="flow-ep-addr mono">${esc(ep.listen)}:${ep.port}</div>
+        <div class="flow-ep-addr">${esc(tags)}</div>
+      </div>`;
+  }).join('');
+
+  // Center column: HS-PRX hub
+  document.getElementById('flowCenter').innerHTML = `
+    <div class="flow-hub" id="flowHub">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+        <rect width="24" height="24" rx="6" fill="currentColor"/>
+        <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
+        <circle cx="16.4" cy="12" r="2.2" fill="${focused.all_down ? '#ef4444' : '#22c55e'}"/>
+      </svg>
+      <div class="flow-hub-title">HS-PRX</div>
+      <div class="flow-hub-addr mono">${esc(fep.listen)}:${fep.port}</div>
+      <span class="flow-hub-pill">${esc(t('ports.inOrder'))}</span>
+    </div>`;
+
+  // Right column: ordered failover stack for focused endpoint
+  const nodeRowsHtml = boundIds.map((nid, idx) => {
+    const nr = nodeById[nid];
+    if (!nr) return '';
+    const isActive = focused.active_node_id === nid && !focused.all_down;
+    const isDown = nr.health.status === 'down';
+    const lat = nr.health.latency_ms > 0 ? `${nr.health.latency_ms} ms` : '';
+    let stateText = t('ports.standby');
+    if (isActive) {
+      stateText = lat ? `${t('ports.serving')} · ${lat}` : t('ports.serving');
+    } else if (isDown) {
+      stateText = nr.health.last_error ? `${t('ports.down')} · ${nr.health.last_error}` : t('ports.down');
+    } else if (lat) {
+      stateText = `${t('ports.standby')} · ${lat}`;
+    }
+    const leadDot = isActive ? 'dot ink' : (isDown ? 'dot down' : 'dot ring');
+    return `
+      <div class="flow-node-row ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}" data-select-ep="${esc(fep.id)}" data-select-node="${esc(nid)}" data-flow-node="${esc(nid)}" data-flow-state="${isActive ? 'active' : (isDown ? 'down' : 'idle')}">
+        <div class="flow-node-left">
+          <span class="${leadDot}"></span>
+          <span class="flow-node-rank mono">#${idx + 1}</span>
+          <span class="flow-node-name">${esc(nr.node.name)}</span>
+          <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
+        </div>
+        <div class="flow-node-right">
+          <span class="flow-node-state mono">${esc(stateText)}</span>
+          <span class="node-ops">
+            ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="Move up">↑</button>` : ''}
+            ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="1" title="Move down">↓</button>` : ''}
+            <button class="chip-op" data-unbind-ep="${esc(fep.id)}" data-unbind-node="${esc(nid)}" title="Unbind">×</button>
+          </span>
+        </div>
+      </div>`;
+  }).join('');
+
+  const bindSelect = unboundNodes.length > 0 ? `
+    <select class="flow-bind-select" data-bind-select="${esc(fep.id)}">
+      <option value="">${esc(t('ports.bindAdd'))}</option>
+      ${unboundNodes.map(nr => `<option value="${esc(nr.node.id)}">${esc(nr.node.name)}</option>`).join('')}
+    </select>` : '';
+
+  document.getElementById('flowNodes').innerHTML =
+    (nodeRowsHtml || `<div class="empty">${esc(t('ports.noNodes'))}</div>`) + bindSelect;
+
+  // Footer trace + KPIs
+  const activeNr = focused.active_node_id ? nodeById[focused.active_node_id] : null;
+  let leadLine = t('ports.noNodes');
+  if (focused.all_down) {
+    leadLine = `${fep.name} (:${fep.port}) · ${t('ports.allDown')}`;
+  } else if (activeNr) {
+    const l = activeNr.health.latency_ms > 0 ? ` (${activeNr.health.latency_ms} ms)` : '';
+    leadLine = lang === 'en'
+      ? `${activeNr.node.name}${l} is serving ${fep.name} (:${fep.port}).`
+      : `${fep.name} (:${fep.port}) 当前由 ${activeNr.node.name}${l} 承载流量`;
+  }
+  const evs = (status.recent_events || []).slice(0, 3);
+  const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
+  const downPorts = eps.filter(e => e.all_down).length;
+
+  document.getElementById('flowFoot').innerHTML = `
+    <div class="flow-trace">
+      <div class="flow-trace-lead">${esc(leadLine)}</div>
+      <div class="flow-trace-list">
+        ${evs.map(ev => {
+          const dc = ev.severity === 'critical' ? 'down' : (ev.severity === 'warning' ? 'warn' : 'ok');
+          return `<div class="flow-trace-item"><span class="dot ${dc}"></span><span class="mono">${esc(fmtTime(ev.timestamp))}</span><span>${esc(ev.message || ev.title)}</span></div>`;
+        }).join('')}
+      </div>
+    </div>
+    <div class="flow-metrics">
+      <div>
+        <div class="metric-val mono">${eps.length}</div>
+        <div class="metric-lbl">${esc(t('ports.metricPorts'))}</div>
+      </div>
+      <div>
+        <div class="metric-val mono">${healthyNodes}/${nodes.length}</div>
+        <div class="metric-lbl">${esc(t('ports.metricHealthy'))}</div>
+      </div>
+      <div>
+        <div class="metric-val mono ${downPorts > 0 ? 'down' : ''}">${downPorts}</div>
+        <div class="metric-lbl">${esc(t('ports.metricDown'))}</div>
+      </div>
+    </div>`;
+
+  // Inset Grouped Endpoints List
+  document.getElementById('portsList').innerHTML = eps.map(item => {
     const ep = item.endpoint;
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
     const rawHost = isLan ? '127.0.0.1' : ep.listen;
     const hostForCopy = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
     const authPrefix = ep.auth?.enabled ? `${encodeURIComponent(ep.auth.username)}:<password>@` : '';
     const httpUrl = `http://${authPrefix}${hostForCopy}:${ep.port}`;
-    // Use socks5h:// so clients send hostnames to HS-PRX instead of leaking DNS locally!
     const socksUrl = `socks5h://${authPrefix}${hostForCopy}:${ep.port}`;
 
-    const boundIds = ep.node_ids || [];
-    const unboundNodes = (status.nodes || []).filter(nr => nr.node.enabled && !boundIds.includes(nr.node.id));
-
-    const chips = boundIds.map((nid, idx) => {
-      const nr = nodeById[nid];
-      if (!nr) return '';
-      const active = item.active_node_id === nid;
-      const lat = nr.health.latency_ms > 0 ? `${nr.health.latency_ms}ms` : (nr.health.status === 'down' ? 'DOWN' : '—');
-      return `${idx > 0 ? '<span class="arrow">→</span>' : ''}
-        <div class="node-chip ${active ? 'active' : ''}" data-select-ep="${esc(ep.id)}" data-select-node="${esc(nid)}">
-          <span class="dot ${dotClass(nr.health.status)}"></span>
-          <span class="mono small muted">#${idx + 1}</span>
-          <span>${esc(nr.node.name)}</span>
-          <span class="mono small muted">${esc(lat)}</span>
-          <span class="chip-ops">
-            ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(ep.id)}" data-move-idx="${idx}" data-move-dir="-1">←</button>` : ''}
-            ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(ep.id)}" data-move-idx="${idx}" data-move-dir="1">→</button>` : ''}
-            <button class="chip-op" data-unbind-ep="${esc(ep.id)}" data-unbind-node="${esc(nid)}">×</button>
-          </span>
-        </div>`;
-    }).join('');
-
-    const bindSelect = unboundNodes.length > 0 ? `
-      <select class="btn sm" data-bind-select="${esc(ep.id)}">
-        <option value="">${esc(t('ports.bindAdd'))}</option>
-        ${unboundNodes.map(nr => `<option value="${esc(nr.node.id)}">${esc(nr.node.name)}</option>`).join('')}
-      </select>` : '';
+    const protoIcon = ep.protocol === 'http' ? 'HTTP' : (ep.protocol === 'socks5' ? 'S5' : 'MIX');
+    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
+    const activeName = item.active_node_name || (item.all_down ? t('ports.allDown') : t('ports.noNodes'));
+    const subParts = [
+      ep.protocol,
+      isLan ? t('ports.lan') : t('ports.local'),
+      ep.auth?.enabled ? t('ports.authOn') : '',
+      ep.enabled ? activeName : t('ports.disabled')
+    ].filter(Boolean).join(' · ');
 
     return `
-      <div class="card ${item.all_down ? 'all-down' : ''}">
-        <div class="ep-top">
-          <div class="ep-meta">
-            <span class="dot ${!ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'))}"></span>
-            <span class="ep-port mono">${esc(ep.listen)}:${ep.port}</span>
-            <span class="tag mono">${esc(ep.protocol)}</span>
-            <span class="tag">${esc(ep.name)}</span>
-            <span class="tag">${esc(isLan ? t('ports.lan') : t('ports.local'))}</span>
-            ${ep.auth?.enabled ? `<span class="tag ok">${esc(t('ports.authOn'))}</span>` : ''}
-            ${item.all_down ? `<span class="tag down">${esc(t('ports.allDown'))}</span>` : ''}
-          </div>
-          <div class="row-actions">
-            ${ep.protocol !== 'socks5' ? `<button class="btn sm mono" data-copy="${esc(httpUrl)}">HTTP</button>` : ''}
-            ${ep.protocol !== 'http' ? `<button class="btn sm mono" data-copy="${esc(socksUrl)}">SOCKS5</button>` : ''}
-            <button class="btn sm" data-edit-ep="${esc(ep.id)}">${esc(t('action.edit'))}</button>
-            <button class="btn sm danger-outline" data-del-ep="${esc(ep.id)}">${esc(t('action.delete'))}</button>
+      <div class="group-row clickable ${item.all_down ? 'all-down' : ''}" data-focus-ep="${esc(ep.id)}">
+        <div class="row-leading">
+          <span class="row-icon ${item.all_down ? 'down' : ''}">${protoIcon}</span>
+          <div class="row-main">
+            <div class="row-title">
+              <span class="mono">${esc(ep.listen)}:${ep.port}</span>
+              <span>${esc(ep.name)}</span>
+              ${ep.auth?.enabled ? `<span class="pill-badge ok">${esc(t('ports.authOn'))}</span>` : ''}
+              ${item.all_down ? `<span class="pill-badge down">${esc(t('ports.allDown'))}</span>` : ''}
+            </div>
+            <div class="row-sub">
+              <span class="dot ${dCls}"></span>
+              <span>${esc(subParts)}</span>
+            </div>
           </div>
         </div>
-        <div class="chain">
-          ${chips || `<span class="muted small">${esc(t('ports.noNodes'))}</span>`}
-          ${bindSelect}
+        <div class="row-trailing">
+          ${ep.protocol !== 'socks5' ? `<button class="copy-pill" data-copy="${esc(httpUrl)}">HTTP</button>` : ''}
+          ${ep.protocol !== 'http' ? `<button class="copy-pill" data-copy="${esc(socksUrl)}">SOCKS5</button>` : ''}
+          <button class="ghost-text" data-edit-ep="${esc(ep.id)}">${esc(t('action.edit'))}</button>
+          <button class="ghost-text danger" data-del-ep="${esc(ep.id)}">${esc(t('action.delete'))}</button>
+          <label class="switch" data-stop-prop="1">
+            <input type="checkbox" data-toggle-ep="${esc(ep.id)}" ${ep.enabled ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+      </div>`;
+  }).join('');
+
+  requestAnimationFrame(drawFlowLines);
+}
+
+function drawFlowLines() {
+  const stage = document.getElementById('flowStage');
+  const svg = document.getElementById('flowSvg');
+  const hub = document.getElementById('flowHub');
+  if (!stage || !svg || !hub || stage.offsetParent === null) return;
+
+  const sRect = stage.getBoundingClientRect();
+  if (sRect.width === 0 || sRect.height === 0) return;
+
+  const hRect = hub.getBoundingClientRect();
+  const hubL = { x: hRect.left - sRect.left, y: hRect.top - sRect.top + hRect.height / 2 };
+  const hubR = { x: hRect.right - sRect.left, y: hRect.top - sRect.top + hRect.height / 2 };
+
+  const cs = getComputedStyle(document.documentElement);
+  const cIdle = cs.getPropertyValue('--line-idle').trim() || '#d4d4d8';
+  const cActive = cs.getPropertyValue('--line-active').trim() || '#18181b';
+  const cDown = cs.getPropertyValue('--line-down').trim() || '#ef4444';
+  const cOk = cs.getPropertyValue('--ok').trim() || '#16a34a';
+
+  const paths = [];
+  const curve = (x1, y1, x2, y2, stroke, width, dash) => {
+    const dx = Math.abs(x2 - x1) * 0.5;
+    const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    return `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash ? `stroke-dasharray="${dash}"` : ''} stroke-linecap="round"/>`;
+  };
+
+  stage.querySelectorAll('.flow-ep-box').forEach(el => {
+    const r = el.getBoundingClientRect();
+    const x1 = r.right - sRect.left;
+    const y1 = r.top - sRect.top + r.height / 2;
+    const selected = el.classList.contains('selected');
+    const down = el.classList.contains('all-down');
+    const color = down ? cDown : (selected ? cActive : cIdle);
+    paths.push(curve(x1, y1, hubL.x, hubL.y, color, selected ? 1.6 : 1.15, selected ? '4 4' : ''));
+  });
+
+  stage.querySelectorAll('.flow-node-row').forEach(el => {
+    const r = el.getBoundingClientRect();
+    const x2 = r.left - sRect.left;
+    const y2 = r.top - sRect.top + r.height / 2;
+    const st = el.dataset.flowState;
+    if (st === 'active') {
+      paths.push(curve(hubR.x, hubR.y, x2, y2, cOk, 1.75, '4 4'));
+    } else if (st === 'down') {
+      paths.push(curve(hubR.x, hubR.y, x2, y2, cDown, 1.25, '3 4'));
+    } else {
+      paths.push(curve(hubR.x, hubR.y, x2, y2, cIdle, 1.15, ''));
+    }
+  });
+
+  svg.setAttribute('viewBox', `0 0 ${sRect.width} ${sRect.height}`);
+  svg.innerHTML = paths.join('');
+}
+
+window.addEventListener('resize', () => requestAnimationFrame(drawFlowLines));
+
+function renderNodes() {
+  const wrap = document.getElementById('nodesList');
+  const list = status.nodes || [];
+  const eps = status.endpoints || [];
+
+  if (!list.length) {
+    wrap.innerHTML = `<div class="empty">${esc(t('nodes.empty'))}</div>`;
+    return;
+  }
+
+  wrap.innerHTML = list.map(nr => {
+    const n = nr.node;
+    const h = nr.health;
+    const isDown = h.status === 'down';
+    const lat = h.latency_ms > 0 ? `${h.latency_ms} ms` : (isDown ? 'DOWN' : '—');
+    const subMeta = [
+      `${n.server}:${n.port}`,
+      n.sni && n.sni !== n.server ? `sni:${n.sni}` : '',
+      n.fingerprint || '',
+      n.insecure ? 'insecure' : '',
+      h.last_error ? h.last_error : ''
+    ].filter(Boolean).join(' · ');
+
+    const boundPorts = eps
+      .filter(e => (e.endpoint.node_ids || []).includes(n.id))
+      .map(e => `<span class="pill-badge mono">:${e.endpoint.port}</span>`)
+      .join('');
+
+    const badgeTxt = (n.name || 'ND').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'ND';
+
+    return `
+      <div class="group-row clickable">
+        <div class="row-leading" data-edit-node="${esc(n.id)}">
+          <span class="row-icon ${isDown ? 'down' : ''}">${esc(badgeTxt)}</span>
+          <div class="row-main">
+            <div class="row-title">
+              <span>${esc(n.name)}</span>
+              ${boundPorts}
+            </div>
+            <div class="row-sub mono">${esc(subMeta)}</div>
+          </div>
+        </div>
+        <div class="row-trailing">
+          <span class="dot ${dotClass(h.status)}"></span>
+          <span class="mono small ${isDown ? 'danger' : ''}" style="min-width:48px;text-align:right;">${esc(lat)}</span>
+          <button class="ghost-text" data-probe-node="${esc(n.id)}">${esc(t('nodes.probe'))}</button>
+          <button class="ghost-text" data-uri-node="${esc(n.id)}">${esc(t('nodes.copyUri'))}</button>
+          <button class="ghost-text" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
+          <button class="ghost-text danger" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
+          <span class="chev" aria-hidden="true">›</span>
         </div>
       </div>`;
   }).join('');
 }
 
-function renderNodes() {
-  const tbody = document.getElementById('nodesTbody');
-  const empty = document.getElementById('nodesEmpty');
-  const list = status.nodes || [];
-  if (list.length === 0) {
-    tbody.innerHTML = '';
-    empty.classList.remove('hidden');
-    return;
-  }
-  empty.classList.add('hidden');
-  tbody.innerHTML = list.map(nr => {
-    const n = nr.node;
-    const h = nr.health;
-    const lat = h.latency_ms > 0 ? `${h.latency_ms} ms` : (h.status === 'down' ? 'DOWN' : '—');
-    const tlsInfo = [n.sni || n.server, n.insecure ? 'insecure' : '', n.fingerprint || ''].filter(Boolean).join(' · ');
-    return `
-      <tr>
-        <td>
-          <div style="display:flex;align-items:center;gap:8px;">
-            <span class="dot ${dotClass(h.status)}"></span>
-            <span>${esc(n.name)}</span>
-          </div>
-          ${h.last_error ? `<div class="small muted mono" style="margin-left:16px;">${esc(h.last_error)}</div>` : ''}
-        </td>
-        <td class="mono">${esc(n.server)}:${n.port}</td>
-        <td class="mono small muted">${esc(tlsInfo)}</td>
-        <td class="mono">${esc(lat)}</td>
-        <td>
-          <div class="row-actions" style="justify-content:flex-end;">
-            <button class="btn sm" data-probe-node="${esc(n.id)}">${esc(t('action.probe'))}</button>
-            <button class="btn sm" data-uri-node="${esc(n.id)}">${esc(t('nodes.copyUri'))}</button>
-            <button class="btn sm" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
-            <button class="btn sm danger-outline" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
-          </div>
-        </td>
-      </tr>`;
-  }).join('');
+function updateRuleCounts() {
+  document.getElementById('wlCount').textContent = countNonEmptyLines(document.getElementById('whitelistArea').value);
+  document.getElementById('blCount').textContent = countNonEmptyLines(document.getElementById('blacklistArea').value);
+  document.getElementById('blkCount').textContent = countNonEmptyLines(document.getElementById('blockArea').value);
 }
 
 function renderRouting() {
@@ -428,12 +689,21 @@ function renderRouting() {
   document.querySelectorAll('#routeModeSeg .seg-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.mode === rt.mode);
   });
+  document.getElementById('routeModeSub').textContent = t('routing.sub.' + rt.mode);
   document.getElementById('bypassPrivateChk').checked = !!rt.bypass_private;
-  document.getElementById('blacklistActionSel').value = rt.blacklist_action || 'proxy';
+
+  const blAct = rt.blacklist_action || 'proxy';
+  document.getElementById('blacklistActionSel').value = blAct;
+  document.querySelectorAll('#blacklistActionSeg .seg-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.bl === blAct);
+  });
   document.getElementById('blacklistActionWrap').classList.toggle('hidden', rt.mode !== 'blacklist');
+
   document.getElementById('whitelistArea').value = (rt.whitelist || []).join('\n');
   document.getElementById('blacklistArea').value = (rt.blacklist || []).join('\n');
   document.getElementById('blockArea').value = (rt.block || []).join('\n');
+  updateRuleCounts();
+
   const loaded = status.core.loaded_rule_sets || [];
   document.getElementById('ruleSetsSummary').textContent = loaded.length ? loaded.join(' · ') : '0 .srs';
 }
@@ -449,7 +719,7 @@ function renderSystem() {
   document.getElementById('coreIntervalNum').value = uc.core_interval_hours || 24;
   document.getElementById('coreMetaLine').textContent = us.core_error || fmtDateTime(us.core_updated_at || us.core_checked_at);
 
-  document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3`;
+  document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3 .srs`;
   document.getElementById('rulesAutoChk').checked = !!uc.rules_auto_update;
   document.getElementById('rulesIntervalNum').value = uc.rules_interval_hours || 24;
   document.getElementById('rulesMetaLine').textContent = us.rules_error || fmtDateTime(us.rules_updated_at || us.rules_checked_at);
@@ -465,6 +735,7 @@ function renderSystem() {
   document.getElementById('aCriticalChk').checked = !!ac.critical_popup;
   document.getElementById('aWebhook').value = ac.webhook_url || '';
   document.getElementById('uMirror').value = uc.github_mirror || '';
+
   const dns = status.dns || {};
   document.getElementById('dnsRemote').value = dns.remote_dns || 'https://1.1.1.1/dns-query';
   document.getElementById('dnsDirect').value = dns.direct_dns || 'local';
@@ -479,15 +750,24 @@ async function refreshDaemonStatus() {
     const info = await api('GET', '/api/daemon/status');
     const badge = document.getElementById('daemonBadge');
     const meta = document.getElementById('daemonMetaLine');
+    const warnRow = document.getElementById('daemonWarnRow');
     const warn = document.getElementById('daemonWarnLine');
     if (info.installed) {
       badge.textContent = info.reboot_ready ? (lang === 'en' ? 'Reboot ready' : '已就绪') : (lang === 'en' ? 'Installed' : '已安装');
+      badge.className = 'pill-badge ' + (info.reboot_ready ? 'ok' : '');
       meta.textContent = `${info.mode || 'serve'} · ${info.running ? 'running' : 'stopped'} · ${info.service_file}`;
     } else {
       badge.textContent = lang === 'en' ? 'Not installed' : '未安装';
+      badge.className = 'pill-badge';
       meta.textContent = info.service_file || '—';
     }
-    warn.textContent = info.warning || '';
+    if (info.warning) {
+      warn.textContent = info.warning;
+      warnRow.classList.remove('hidden');
+    } else {
+      warn.textContent = '';
+      warnRow.classList.add('hidden');
+    }
   } catch {}
 }
 
@@ -495,7 +775,7 @@ function renderEvents() {
   const el = document.getElementById('eventsList');
   const evs = status.recent_events || [];
   if (!evs.length) {
-    el.innerHTML = `<div class="muted small">—</div>`;
+    el.innerHTML = `<div class="empty">—</div>`;
     return;
   }
   el.innerHTML = evs.slice(0, 30).map(ev => {
@@ -549,11 +829,13 @@ function showEndpointModal(ep) {
   };
   const nodes = status.nodes || [];
   const nodeBoxes = nodes.map(nr => `
-    <label class="toggle">
-      <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${(data.node_ids || []).includes(nr.node.id) ? 'checked' : ''} />
-      <span>${esc(nr.node.name)}</span>
-      <span class="mono small muted">${esc(nr.node.server)}:${nr.node.port}</span>
-    </label>`).join('');
+    <div class="switch-row">
+      <span>${esc(nr.node.name)} <span class="mono small muted">${esc(nr.node.server)}:${nr.node.port}</span></span>
+      <label class="switch">
+        <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${(data.node_ids || []).includes(nr.node.id) ? 'checked' : ''} />
+        <span class="switch-track"></span>
+      </label>
+    </div>`).join('');
 
   openModal(isEdit ? t('modal.editPort') : t('modal.addPort'), `
     <form id="epForm" class="stack-sm">
@@ -570,18 +852,24 @@ function showEndpointModal(ep) {
           <input type="text" name="listen" class="mono" value="${esc(data.listen)}" list="listenPresets" required />
           <datalist id="listenPresets"><option value="127.0.0.1"><option value="0.0.0.0"><option value="::"></datalist>
         </label>
-        <label><span>${esc(t('form.port'))}</span><input type="number" name="port" min="1" max="65535" value="${data.port}" required /></label>
+        <label><span>${esc(t('form.port'))}</span><input type="number" name="port" min="1" max="65535" class="mono" value="${data.port}" required /></label>
       </div>
-      <label class="toggle"><input type="checkbox" name="enabled" ${data.enabled ? 'checked' : ''} /><span>${esc(t('form.enabled'))}</span></label>
-      <label class="toggle"><input type="checkbox" name="auth_enabled" id="epAuthChk" ${data.auth?.enabled ? 'checked' : ''} /><span>${esc(t('form.authEnable'))}</span></label>
+      <div class="switch-row">
+        <span>${esc(t('form.enabled'))}</span>
+        <label class="switch"><input type="checkbox" name="enabled" ${data.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
+      </div>
+      <div class="switch-row">
+        <span>${esc(t('form.authEnable'))}</span>
+        <label class="switch"><input type="checkbox" name="auth_enabled" id="epAuthChk" ${data.auth?.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
+      </div>
       <div class="form-grid ${data.auth?.enabled ? '' : 'hidden'}" id="epAuthFields">
         <label><span>${esc(t('form.username'))}</span><input type="text" name="auth_user" value="${esc(data.auth?.username || '')}" /></label>
         <label><span>${esc(isEdit ? t('form.passwordKeep') : t('form.password'))}</span><input type="password" name="auth_pass" value="" /></label>
       </div>
       ${nodes.length ? `<div class="field"><span>${esc(t('form.bindNodes'))}</span><div class="bind-list">${nodeBoxes}</div></div>` : ''}
       <div class="modal-foot">
-        <button type="button" class="btn" onclick="closeModal()">${esc(t('action.cancel'))}</button>
-        <button type="submit" class="btn primary">${esc(t('action.save'))}</button>
+        <button type="button" class="btn sm" onclick="closeModal()">${esc(t('action.cancel'))}</button>
+        <button type="submit" class="btn sm primary">${esc(t('action.save'))}</button>
       </div>
     </form>`);
 
@@ -592,7 +880,6 @@ function showEndpointModal(ep) {
   document.getElementById('epForm').addEventListener('submit', async e => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    // Preserve existing order for previously bound nodes, append newly ticked ones.
     const checked = new Set(fd.getAll('node_ids'));
     const ordered = (data.node_ids || []).filter(id => checked.has(id));
     checked.forEach(id => { if (!ordered.includes(id)) ordered.push(id); });
@@ -645,13 +932,16 @@ function showNodeModal(node) {
       <div class="form-grid">
         <label><span>${esc(t('form.name'))}</span><input type="text" name="name" value="${esc(data.name)}" /></label>
         <label><span>${esc(t('form.server'))}</span><input type="text" name="server" class="mono" value="${esc(data.server)}" required /></label>
-        <label><span>${esc(t('form.port'))}</span><input type="number" name="port" min="1" max="65535" value="${data.port}" required /></label>
+        <label><span>${esc(t('form.port'))}</span><input type="number" name="port" min="1" max="65535" class="mono" value="${data.port}" required /></label>
         <label><span>${esc(isEdit ? t('form.passwordKeep') : t('form.password'))}</span><input type="password" name="password" ${isEdit ? '' : 'required'} /></label>
         <label><span>${esc(t('form.sni'))}</span><input type="text" name="sni" class="mono" value="${esc(data.sni || '')}" /></label>
         <label><span>${esc(t('form.fp'))}</span><input type="text" name="fingerprint" class="mono" value="${esc(data.fingerprint || '')}" placeholder="chrome" /></label>
       </div>
       <label class="field"><span>${esc(t('form.alpn'))}</span><input type="text" name="alpn" class="mono" value="${esc((data.alpn || []).join(','))}" placeholder="h2,http/1.1" /></label>
-      <label class="toggle"><input type="checkbox" name="insecure" ${data.insecure ? 'checked' : ''} /><span>${esc(t('form.insecure'))}</span></label>
+      <div class="switch-row">
+        <span>${esc(t('form.insecure'))}</span>
+        <label class="switch"><input type="checkbox" name="insecure" ${data.insecure ? 'checked' : ''} /><span class="switch-track"></span></label>
+      </div>
       ${!isEdit && eps.length ? `
         <label class="field"><span>${esc(t('form.bindTarget'))}</span>
           <select name="bind_endpoint_id">
@@ -660,8 +950,8 @@ function showNodeModal(node) {
           </select>
         </label>` : ''}
       <div class="modal-foot">
-        <button type="button" class="btn" onclick="closeModal()">${esc(t('action.cancel'))}</button>
-        <button type="submit" class="btn primary">${esc(t('action.save'))}</button>
+        <button type="button" class="btn sm" onclick="closeModal()">${esc(t('action.cancel'))}</button>
+        <button type="submit" class="btn sm primary">${esc(t('action.save'))}</button>
       </div>
     </form>`);
 
@@ -715,8 +1005,8 @@ function showImportModal() {
           </select>
         </label>` : ''}
       <div class="modal-foot">
-        <button type="button" class="btn" onclick="closeModal()">${esc(t('action.cancel'))}</button>
-        <button type="submit" class="btn primary">${esc(t('form.importBtn'))}</button>
+        <button type="button" class="btn sm" onclick="closeModal()">${esc(t('action.cancel'))}</button>
+        <button type="submit" class="btn sm primary">${esc(t('form.importBtn'))}</button>
       </div>
     </form>`);
 
@@ -737,14 +1027,17 @@ function showImportModal() {
   });
 }
 
-// Event delegation
+// Navigation & Topbar events
 document.getElementById('navTabs').addEventListener('click', e => {
   const btn = e.target.closest('.tab');
   if (!btn) return;
   activeTab = btn.dataset.tab;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + activeTab));
+  if (activeTab === 'ports') requestAnimationFrame(drawFlowLines);
 });
+
+document.getElementById('themeBtn').addEventListener('click', toggleTheme);
 
 document.getElementById('langBtn').addEventListener('click', async () => {
   const next = lang === 'zh' ? 'en' : 'zh';
@@ -761,12 +1054,14 @@ document.getElementById('routeQuickBtn').addEventListener('click', async () => {
   await refresh();
 });
 
-document.getElementById('coreToggleBtn').addEventListener('click', async () => {
+document.getElementById('corePowerSwitch').addEventListener('change', async e => {
   if (!status) return;
+  const wantRun = e.target.checked;
   try {
-    await api('POST', status.core.running ? '/api/core/stop' : '/api/core/start');
+    await api('POST', wantRun ? '/api/core/start' : '/api/core/stop');
     await refresh();
   } catch (err) {
+    e.target.checked = !!status.core.running;
     toast(err.message);
   }
 });
@@ -778,7 +1073,9 @@ document.getElementById('modalBackdrop').addEventListener('click', e => {
 
 document.getElementById('addPortBtn').addEventListener('click', () => showEndpointModal(null));
 document.getElementById('addNodeBtn').addEventListener('click', () => showNodeModal(null));
+document.getElementById('addNodeFootBtn').addEventListener('click', () => showNodeModal(null));
 document.getElementById('importNodeBtn').addEventListener('click', () => showImportModal());
+document.getElementById('importNodeFootBtn').addEventListener('click', () => showImportModal());
 
 async function probeAllAction() {
   try {
@@ -789,25 +1086,17 @@ async function probeAllAction() {
     toast(err.message);
   }
 }
+document.getElementById('topProbeBtn').addEventListener('click', probeAllAction);
 document.getElementById('portsProbeBtn').addEventListener('click', probeAllAction);
 document.getElementById('nodesProbeBtn').addEventListener('click', probeAllAction);
 document.getElementById('criticalProbeBtn').addEventListener('click', probeAllAction);
 
-document.getElementById('portsList').addEventListener('click', async e => {
-  const copyBtn = e.target.closest('[data-copy]');
-  if (copyBtn) { copyText(copyBtn.dataset.copy); return; }
-
-  const editBtn = e.target.closest('[data-edit-ep]');
-  if (editBtn) {
-    const item = status.endpoints.find(x => x.endpoint.id === editBtn.dataset.editEp);
-    if (item) showEndpointModal(item.endpoint);
-    return;
-  }
-
-  const delBtn = e.target.closest('[data-del-ep]');
-  if (delBtn) {
-    await api('DELETE', `/api/endpoints/${encodeURIComponent(delBtn.dataset.delEp)}`);
-    await refresh();
+// Topology interactions
+document.getElementById('flowCard').addEventListener('click', async e => {
+  const focusEp = e.target.closest('[data-focus-ep]');
+  if (focusEp) {
+    focusedEndpointId = focusEp.dataset.focusEp;
+    renderPorts();
     return;
   }
 
@@ -837,10 +1126,10 @@ document.getElementById('portsList').addEventListener('click', async e => {
     return;
   }
 
-  const chip = e.target.closest('[data-select-ep]');
-  if (chip) {
+  const nodeRow = e.target.closest('[data-select-ep]');
+  if (nodeRow) {
     try {
-      await api('POST', `/api/endpoints/${encodeURIComponent(chip.dataset.selectEp)}/select`, { node_id: chip.dataset.selectNode });
+      await api('POST', `/api/endpoints/${encodeURIComponent(nodeRow.dataset.selectEp)}/select`, { node_id: nodeRow.dataset.selectNode });
       await refresh();
     } catch (err) {
       toast(err.message);
@@ -848,7 +1137,7 @@ document.getElementById('portsList').addEventListener('click', async e => {
   }
 });
 
-document.getElementById('portsList').addEventListener('change', async e => {
+document.getElementById('flowCard').addEventListener('change', async e => {
   const sel = e.target.closest('[data-bind-select]');
   if (!sel || !sel.value) return;
   const item = status.endpoints.find(x => x.endpoint.id === sel.dataset.bindSelect);
@@ -858,7 +1147,53 @@ document.getElementById('portsList').addEventListener('change', async e => {
   await refresh();
 });
 
-document.getElementById('nodesTbody').addEventListener('click', async e => {
+// Endpoints list interactions
+document.getElementById('portsList').addEventListener('click', async e => {
+  if (e.target.closest('[data-stop-prop]')) return;
+
+  const copyBtn = e.target.closest('[data-copy]');
+  if (copyBtn) { copyText(copyBtn.dataset.copy); return; }
+
+  const editBtn = e.target.closest('[data-edit-ep]');
+  if (editBtn) {
+    const item = status.endpoints.find(x => x.endpoint.id === editBtn.dataset.editEp);
+    if (item) showEndpointModal(item.endpoint);
+    return;
+  }
+
+  const delBtn = e.target.closest('[data-del-ep]');
+  if (delBtn) {
+    await api('DELETE', `/api/endpoints/${encodeURIComponent(delBtn.dataset.delEp)}`);
+    await refresh();
+    return;
+  }
+
+  const focusRow = e.target.closest('[data-focus-ep]');
+  if (focusRow) {
+    focusedEndpointId = focusRow.dataset.focusEp;
+    renderPorts();
+  }
+});
+
+document.getElementById('portsList').addEventListener('change', async e => {
+  const tog = e.target.closest('[data-toggle-ep]');
+  if (!tog) return;
+  const item = status.endpoints.find(x => x.endpoint.id === tog.dataset.toggleEp);
+  if (!item) return;
+  try {
+    await api('PUT', `/api/endpoints/${encodeURIComponent(item.endpoint.id)}`, {
+      ...item.endpoint,
+      enabled: tog.checked
+    });
+    await refresh();
+  } catch (err) {
+    tog.checked = !!item.endpoint.enabled;
+    toast(err.message);
+  }
+});
+
+// Nodes list interactions
+document.getElementById('nodesList').addEventListener('click', async e => {
   const probeBtn = e.target.closest('[data-probe-node]');
   if (probeBtn) {
     await api('POST', '/api/nodes/probe', { node_id: probeBtn.dataset.probeNode });
@@ -872,16 +1207,16 @@ document.getElementById('nodesTbody').addEventListener('click', async e => {
     copyText(res.uri);
     return;
   }
-  const editBtn = e.target.closest('[data-edit-node]');
-  if (editBtn) {
-    const nr = status.nodes.find(x => x.node.id === editBtn.dataset.editNode);
-    if (nr) showNodeModal(nr.node);
-    return;
-  }
   const delBtn = e.target.closest('[data-del-node]');
   if (delBtn) {
     await api('DELETE', `/api/nodes/${encodeURIComponent(delBtn.dataset.delNode)}`);
     await refresh();
+    return;
+  }
+  const editBtn = e.target.closest('[data-edit-node]');
+  if (editBtn) {
+    const nr = status.nodes.find(x => x.node.id === editBtn.dataset.editNode);
+    if (nr) showNodeModal(nr.node);
   }
 });
 
@@ -890,14 +1225,26 @@ document.getElementById('routeModeSeg').addEventListener('click', async e => {
   const btn = e.target.closest('.seg-btn');
   if (!btn) return;
   document.querySelectorAll('#routeModeSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+  document.getElementById('routeModeSub').textContent = t('routing.sub.' + btn.dataset.mode);
   document.getElementById('blacklistActionWrap').classList.toggle('hidden', btn.dataset.mode !== 'blacklist');
   await saveRouting();
 });
+
+document.getElementById('blacklistActionSeg').addEventListener('click', async e => {
+  const btn = e.target.closest('.seg-btn');
+  if (!btn) return;
+  document.getElementById('blacklistActionSel').value = btn.dataset.bl;
+  document.querySelectorAll('#blacklistActionSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+  await saveRouting();
+});
+
 ['whitelistArea', 'blacklistArea', 'blockArea'].forEach(id => {
-  document.getElementById(id).addEventListener('input', () => { routingDirty = true; });
+  document.getElementById(id).addEventListener('input', () => {
+    routingDirty = true;
+    updateRuleCounts();
+  });
 });
 document.getElementById('bypassPrivateChk').addEventListener('change', saveRouting);
-document.getElementById('blacklistActionSel').addEventListener('change', saveRouting);
 document.getElementById('saveRoutingBtn').addEventListener('click', saveRouting);
 
 async function saveRouting() {
@@ -920,7 +1267,7 @@ async function saveRouting() {
   }
 }
 
-// System / Update handlers (independent core & rules auto-update)
+// Settings / Update handlers (independent core & rules auto-update)
 async function saveUpdatesConfig() {
   const next = {
     ...status.update_config,

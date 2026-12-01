@@ -14,12 +14,18 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
 
 ### 1. macOS 安装
 
-系统要求：**macOS 12.0（Monterey）及以上**，原生支持 Apple Silicon（M1 / M2 / M3 / M4）与 Intel 芯片。
+系统要求：**macOS 12.0（Monterey）及以上**，原生支持 Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）与 Intel 芯片。
 
-#### 方式 1：`.dmg` 磁盘映像（推荐桌面用户）
+#### 方式 1（首选 · M 系列芯片最高效率）：单架构原生 `.dmg`
 
-1. 下载 `HS-PRX-<版本>-macos-universal.dmg`（或按需选择 `arm64.dmg` / `amd64.dmg`）。
-2. 双击打开 `.dmg`，将 **HS-PRX.app** 拖入右侧 **Applications（应用程序）** 文件夹。
+- **Apple Silicon（M1 / M2 / M3 / M4+）**：直接下载 **`HS-PRX-<版本>-macos-arm64.dmg`**。
+  - 纯原生单架构 `arm64` Mach-O 二进制，不含 `x86_64` 胖二进制冗余切片，零 Rosetta 2、体积减半、加载与运行效率最高。
+  - 可在终端执行 `uname -m` 确认架构：输出 `arm64` 即为 M 系列芯片。
+- **Intel Mac（`x86_64`）**：下载 **`HS-PRX-<版本>-macos-amd64.dmg`**。
+
+安装步骤：
+1. 双击打开对应的 `.dmg`（M 系列芯片认准 `arm64.dmg`）。
+2. 将 **HS-PRX.app** 拖入右侧 **Applications（应用程序）** 文件夹。
 3. 在「应用程序」或聚焦搜索（Spotlight）中打开 **HS-PRX**。
 4. （可选）如需同时在终端使用 `hs-prx` 命令，创建软链接：
    ```bash
@@ -28,13 +34,10 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
    hs-prx version
    ```
 
-#### 方式 2：`.pkg` 原生安装向导（推荐同时需要 App + CLI）
+#### 方式 2（跨芯片分发 / 一键含 CLI）：Universal `.dmg` 或 `.pkg`
 
-1. 下载 `HS-PRX-<版本>-macos-universal.pkg`。
-2. 双击运行安装向导（无需 Rosetta 2），自动完成：
-   - 安装桌面应用至 `/Applications/HS-PRX.app`
-   - 自动链接命令行工具 `/usr/local/bin/hs-prx`
-3. 安装后既可从「应用程序」打开桌面托盘应用，也可直接在终端执行 `hs-prx status` 等命令。
+- 如需在同时存在 Apple Silicon 与 Intel 的多台 Mac 上统一分发，可选择 `HS-PRX-<版本>-macos-universal.dmg`。
+- 如希望通过向导一步同时安装 `/Applications/HS-PRX.app` 与 `/usr/local/bin/hs-prx` 命令，可双击安装 `HS-PRX-<版本>-macos-universal.pkg`（原生声明 `hostArchitectures="arm64,x86_64"`，无需 Rosetta 2）。
 
 #### 首次打开提示「无法验证开发者 / 已损坏」如何放行？
 
@@ -84,7 +87,7 @@ rm -rf ~/.config/hs-prx "$HOME/Library/Application Support/hs-prx"
 
 HS-PRX 为 Linux 提供两种发行变体（同一台机器二选一，包管理器自动互斥替换）：
 
-- **桌面版（`hs-prx-desktop`）**：内置 GTK3 + WebKitGTK 4.1 独立窗口、系统托盘、桌面快捷方式、应用图标、CLI 与 systemd 服务单元。
+- **桌面版（`hs-prx-desktop`）**：内置 GTK3 + WebKitGTK 4.1 独立窗口（Magpie 风格浅色/深色界面）、系统托盘、桌面快捷方式、应用图标、CLI 与 systemd 服务单元。
 - **服务器 / 无头版（`hs-prx`）**：纯静态编译（`CGO_ENABLED=0`），**零图形库依赖**，适合云服务器、软路由、Docker 宿主机与树莓派，内置 Web UI（`127.0.0.1:23330`）、CLI 与 systemd 服务单元。
 
 #### Debian / Ubuntu / Linux Mint / Pop!_OS（`.deb`）
@@ -92,23 +95,23 @@ HS-PRX 为 Linux 提供两种发行变体（同一台机器二选一，包管理
 ```bash
 # 桌面环境（自动安装 libgtk-3 与 libwebkit2gtk-4.1 依赖）
 sudo apt update
-sudo apt install ./hs-prx-desktop_1.1.0_amd64.deb    # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx-desktop_1.2.0_amd64.deb    # ARM64 请换为 arm64.deb
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo apt install ./hs-prx_1.1.0_amd64.deb            # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx_1.2.0_amd64.deb            # ARM64 请换为 arm64.deb
 ```
 
 #### Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE（`.rpm`）
 
 ```bash
 # 桌面环境（Fedora / RHEL / Rocky）
-sudo dnf install ./hs-prx-desktop-1.1.0-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-desktop-1.2.0-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo dnf install ./hs-prx-1.1.0-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-1.2.0-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
 
 # openSUSE 用户可使用 zypper
-sudo zypper install --allow-unsigned-rpm ./hs-prx-1.1.0-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./hs-prx-1.2.0-1.x86_64.rpm
 ```
 
 #### Linux 配置系统重启自动启动
@@ -146,7 +149,7 @@ rm -rf ~/.config/hs-prx ~/.local/share/hs-prx
 
 ---
 
-### 3. 一键安装脚本（快速部署）
+### 3. 一键安装脚本（自动识别架构，M 系列 Mac 自动装纯原生 `arm64`）
 
 适合 CI、远程 SSH 或个人快速安装最新稳定版（自动校验 `SHA256SUMS.txt`）：
 
@@ -181,14 +184,17 @@ shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 需要 Go 1.24+；构建 Linux `.deb` / `.rpm` 需安装 [`nfpm`](https://nfpm.goreleaser.com/)（macOS 可执行 `brew install nfpm`）：
 
 ```bash
-# macOS：一键产出 Universal/arm64/amd64 .dmg、Universal .pkg 与 .tar.gz
-VERSION=1.1.0 make package-macos
+# Apple Silicon M 系列 Mac：仅快速产出纯原生 arm64.dmg 与 tar.gz
+VERSION=1.2.0 make package-macos-arm64
+
+# macOS 全量：产出 arm64/amd64/universal .dmg、universal .pkg 与 .tar.gz
+VERSION=1.2.0 make package-macos
 
 # macOS 或 Linux：交叉编译并打包 Linux 无头版 .deb / .rpm / .tar.gz（amd64 + arm64）
-VERSION=1.1.0 make package-linux-headless
+VERSION=1.2.0 make package-linux-headless
 
 # Linux（需 libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config + nfpm）：产出桌面版 + 无头版 .deb / .rpm
-VERSION=1.1.0 make package-linux
+VERSION=1.2.0 make package-linux
 ```
 
 所有生成的安装包均输出至项目根目录的 `dist/` 文件夹。
@@ -203,10 +209,11 @@ HS-PRX provides native OS installers for **macOS** (`.dmg`, `.pkg`) and **Linux*
 
 ### 1. macOS
 
-Requires **macOS 12.0+** (Apple Silicon & Intel natively supported).
+Requires **macOS 12.0+**.
 
-- **`.dmg` Disk Image (Recommended for desktop)**: Download `HS-PRX-<ver>-macos-universal.dmg`, open it, and drag **HS-PRX.app** into **Applications**.
-- **`.pkg` Installer (App + CLI)**: Download `HS-PRX-<ver>-macos-universal.pkg` and double-click to install `/Applications/HS-PRX.app` and symlink `/usr/local/bin/hs-prx` natively (no Rosetta 2 required).
+- **Apple Silicon M-Series (M1 / M2 / M3 / M4+ · Best Efficiency)**: Download **`HS-PRX-<ver>-macos-arm64.dmg`**, open it, and drag **HS-PRX.app** into **Applications**. This pure single-arch `arm64` Mach-O binary has half the footprint, zero `x86_64` slice overhead, zero Rosetta 2, and fastest launch/runtime efficiency.
+- **Intel Mac (`x86_64`)**: Download **`HS-PRX-<ver>-macos-amd64.dmg`** and drag **HS-PRX.app** into **Applications**.
+- **Universal / Guided App + CLI (`.pkg`)**: Use `HS-PRX-<ver>-macos-universal.dmg` for mixed-architecture distribution, or `HS-PRX-<ver>-macos-universal.pkg` to install `/Applications/HS-PRX.app` and symlink `/usr/local/bin/hs-prx` automatically (native `arm64,x86_64`, no Rosetta 2).
 - **Gatekeeper (unsigned open-source build)**: If macOS warns on first launch, allow it in **System Settings → Privacy & Security → Open Anyway**, or run:
   ```bash
   xattr -dr com.apple.quarantine /Applications/HS-PRX.app
@@ -225,13 +232,13 @@ Choose either **`hs-prx-desktop`** (GTK3 + WebKitGTK 4.1 tray app, desktop entry
 
 - **Debian / Ubuntu (`.deb`)**:
   ```bash
-  sudo apt install ./hs-prx-desktop_1.1.0_amd64.deb   # Desktop
-  sudo apt install ./hs-prx_1.1.0_amd64.deb           # Headless server
+  sudo apt install ./hs-prx-desktop_1.2.0_amd64.deb   # Desktop
+  sudo apt install ./hs-prx_1.2.0_amd64.deb           # Headless server
   ```
 - **Fedora / RHEL / Rocky / openSUSE (`.rpm`)**:
   ```bash
-  sudo dnf install ./hs-prx-desktop-1.1.0-1.x86_64.rpm   # Desktop
-  sudo dnf install ./hs-prx-1.1.0-1.x86_64.rpm           # Headless server
+  sudo dnf install ./hs-prx-desktop-1.2.0-1.x86_64.rpm   # Desktop
+  sudo dnf install ./hs-prx-1.2.0-1.x86_64.rpm           # Headless server
   ```
 - **Auto-Start on Reboot**:
   ```bash
@@ -243,4 +250,4 @@ Choose either **`hs-prx-desktop`** (GTK3 + WebKitGTK 4.1 tray app, desktop entry
 
 ### 3. Checksums & Building From Source
 
-Verify downloads with `sha256sum -c --ignore-missing SHA256SUMS.txt` (Linux) or `shasum -a 256 -c --ignore-missing SHA256SUMS.txt` (macOS). Build locally via `make package-macos`, `make package-linux-headless`, or `make package-linux` (requires Go 1.24+ and `nfpm`). Output artifacts appear in `dist/`.
+Verify downloads with `sha256sum -c --ignore-missing SHA256SUMS.txt` (Linux) or `shasum -a 256 -c --ignore-missing SHA256SUMS.txt` (macOS). Build locally via `make package-macos-arm64`, `make package-macos`, `make package-linux-headless`, or `make package-linux` (requires Go 1.24+ and `nfpm`). Output artifacts appear in `dist/`.

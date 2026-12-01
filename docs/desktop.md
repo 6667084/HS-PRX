@@ -10,8 +10,11 @@
 
 ### 1. macOS 桌面应用与菜单栏托盘
 
-- **系统安装包**：提供 Universal `.dmg`（Apple Silicon + Intel 通用，拖入「应用程序」）与 Universal `.pkg`（一键安装 `/Applications/HS-PRX.app` 并自动链接 `/usr/local/bin/hs-prx`），完整安装与 Gatekeeper 说明见 [安装指南](install.md)。
-- **应用包**：`HS-PRX.app` 内置完整 `hs-prx` 通用二进制与高清 `AppIcon.icns`。启动后常驻 macOS 顶部菜单栏，展示实时状态点与各端口激活节点。
+- **系统安装包**：
+  - **Apple Silicon M 系列芯片（M1–M4+ · 首选最高效率）**：直接安装纯原生单架构 `HS-PRX-<ver>-macos-arm64.dmg`（无 x86_64 切片冗余，体积减半、启动与运行效率最高）；
+  - **Intel Mac**：安装纯原生 `HS-PRX-<ver>-macos-amd64.dmg`；
+  - **跨架构 / 一键含 CLI**：另提供 Universal `.dmg` 与 `.pkg`（一键安装 `/Applications/HS-PRX.app` 并自动链接 `/usr/local/bin/hs-prx`），完整安装与 Gatekeeper 说明见 [安装指南](install.md)。
+- **应用包**：`HS-PRX.app` 内置原生 `hs-prx` 二进制与高清 `AppIcon.icns`，采用 Magpie 风格无缝透明标题栏与浅色 / 深色自适应界面；启动后常驻 macOS 顶部菜单栏，展示实时状态点与各端口激活节点。
 - **独立窗口**：原生 `NSWindow` + `WKWebView` 渲染内嵌极简控制面板；关闭窗口仅隐藏至托盘，代理服务持续在后台运行。
 - **提醒机制**：
   - 节点切换 / 自动恢复：发送 macOS 系统通知。
@@ -60,8 +63,8 @@
 
 ### 1. macOS Desktop App & Menu Bar Tray
 
-- **Native Installers**: Distributed as Universal `.dmg` (Apple Silicon + Intel) and Universal `.pkg` (installs `/Applications/HS-PRX.app` + `/usr/local/bin/hs-prx` CLI). See [Installation Guide](install.md).
-- **App Bundle**: `HS-PRX.app` wraps the native universal `hs-prx` binary and `AppIcon.icns` with a macOS menu bar icon showing live core status, per-endpoint active nodes, and quick routing-mode switching.
+- **Native Installers**: Apple Silicon M-series Macs should install the pure native single-arch `HS-PRX-<ver>-macos-arm64.dmg` for peak efficiency (half the footprint, zero x86_64 overhead); Intel Macs use `amd64.dmg`; Universal `.dmg` and `.pkg` (which also symlinks `/usr/local/bin/hs-prx`) are also provided. See [Installation Guide](install.md).
+- **App Bundle**: `HS-PRX.app` wraps the native `hs-prx` binary and `AppIcon.icns` with a clean Magpie-inspired Light/Dark transparent-titlebar window and a macOS menu bar tray icon showing live core status, per-endpoint active nodes, and quick routing-mode switching.
 - **Window**: Native `NSWindow` + `WKWebView` displaying the embedded UI. Closing the window hides it to the menu bar while proxy ports stay active.
 - **Alerts**: macOS system notifications on failover/recovery; native `NSAlert` critical dialog (or `osascript display alert` in headless daemon mode) when all nodes on an endpoint fail.
 - **LaunchAgent**: `hs-prx daemon install|status|logs|uninstall` manages `~/Library/LaunchAgents/io.hsprx.daemon.plist`.

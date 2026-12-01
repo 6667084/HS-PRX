@@ -1,13 +1,13 @@
 <div align="center">
   <img src="assets/icon.svg" alt="HS-PRX Logo" width="84" height="84" />
   <h1>HS-PRX</h1>
-  <p><strong>macOS & Linux 原生 AnyTLS 代理网关与桌面应用 · 故障转移 · 自动恢复 · v2rayN 路由 · DNS 防泄露</strong></p>
-  <p>Minimal AnyTLS Proxy Gateway & Desktop App for macOS and Linux — Ordered Failover, Auto-Recovery, v2rayN Routing & DNS Leak Protection</p>
+  <p><strong>macOS & Linux 原生 AnyTLS 代理网关与 Magpie 风格桌面应用 · 故障转移 · 自动恢复 · 智能分流 · DNS 防泄露</strong></p>
+  <p>Minimal AnyTLS Proxy Gateway & Magpie-Inspired Native Desktop App for macOS and Linux — Ordered Failover, Auto-Recovery, Smart Routing & DNS Leak Protection</p>
 
   <p>
     <a href="https://github.com/6667084/HS-PRX/releases/latest"><img src="https://img.shields.io/github/v/release/6667084/HS-PRX?style=flat-square&color=18181b" alt="Latest Release" /></a>
     <a href="https://github.com/6667084/HS-PRX/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/6667084/HS-PRX/ci.yml?branch=main&style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-18181b?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/platform-macOS%20(M--Series%20arm64%20%7C%20Intel)%20%7C%20Linux-18181b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Go%20deps-0%20third--party-16a34a?style=flat-square" alt="Zero Third-Party Go Deps" />
     <a href="LICENSE"><img src="https://img.shields.io/github/license/6667084/HS-PRX?style=flat-square&color=52525b" alt="MIT License" /></a>
   </p>
@@ -27,35 +27,45 @@
 
 ## 中文
 
-**HS-PRX** 是一个基于 `sing-box` 内核的极简 **AnyTLS 代理网关与原生桌面应用**（零第三方 Go 依赖，单二进制同时驱动桌面端、Web UI、CLI 与系统守护服务）。接入一个或多个 AnyTLS 节点后，即可在本机或局域网提供稳定的 HTTP / SOCKS5（含混合端口）代理服务，并内置多节点热切换故障转移、主节点自动恢复、分级异常弹窗、v2rayN 风格分流路由、DNS 防泄露以及内核与规则的独立自动更新。
+**HS-PRX** 是一个基于 `sing-box` 内核的极简 **AnyTLS 代理网关与原生桌面应用**（零第三方 Go 依赖，单二进制同时驱动桌面端、Web UI、CLI 与系统守护服务）。
+
+- **界面设计参考 [Magpie](https://usemagpie.ai/docs/start)**：极简浅色 / 深色自适应界面、居中分段导航、实时故障转移拓扑流图、分组列表与单色切换开关，砍掉多余标语和冗杂面板，让状态一眼看清。
+- **路由能力借鉴 v2rayN 并取长补短**：吸收其高效的「绕过中国大陆 / 白名单 / 黑名单」三模式与 `domain:` / `full:` / `keyword:` / `regexp:` / CIDR 规则语法，同时不做传统繁琐界面，改为**未匹配流量默认走代理**、**内置分流加密 DoH 防 DNS 泄露**与 **`.srs` 二进制规则自动热更新**。
 
 <p align="center">
-  <img src="docs/images/01-ports-overview-zh.png" alt="HS-PRX 代理端口与故障转移队列主界面" width="920" />
+  <img src="docs/images/01-ports-overview-zh.png" alt="HS-PRX Magpie 风格主界面与实时故障转移拓扑（浅色模式）" width="920" />
+</p>
+<p align="center">
+  <img src="docs/images/08-ports-dark-zh.png" alt="HS-PRX Magpie 风格主界面与实时故障转移拓扑（深色模式）" width="920" />
 </p>
 
 ---
 
 ### 下载系统安装包（推荐）
 
-前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 直接下载对应系统的原生安装包（所有产物均附带 `SHA256SUMS.txt` 校验文件）：
+前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 直接下载原生系统安装包（所有产物均附带 `SHA256SUMS.txt` 校验文件）：
 
-| 系统与场景 | 推荐安装包 | 说明 |
+> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.2.0-macos-arm64.dmg`** —— 纯原生 `arm64` 单架构 Mach-O 二进制，不含 x86_64 冗余切片、零 Rosetta 2、安装包体积减半，冷启动与常驻运行效率最高。
+
+| 系统与硬件 | 推荐安装包 | 说明 |
 |---|---|---|
-| **macOS（通用 · 推荐）** | `HS-PRX-1.1.0-macos-universal.dmg` | Apple Silicon（M1–M4）+ Intel 通用磁盘映像，拖入「应用程序」即可使用 |
-| **macOS（一键安装 App + CLI）** | `HS-PRX-1.1.0-macos-universal.pkg` | 原生安装向导：自动安装 `/Applications/HS-PRX.app` 并创建 `/usr/local/bin/hs-prx` 命令 |
-| **macOS（单架构）** | `HS-PRX-1.1.0-macos-arm64.dmg` / `amd64.dmg` | 体积更小的单架构 Apple Silicon / Intel `.dmg` |
-| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.1.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 桌面图标 + CLI + systemd 服务 |
-| **Debian / Ubuntu 服务器版** | `hs-prx_1.1.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖，内置 systemd 系统/用户服务，适合无头服务器 |
-| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.1.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含菜单快捷方式、图标与 systemd 服务） |
-| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.1.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，零图形库依赖 |
+| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.2.0-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，体积减半、启动与运行效率最高，拖入「应用程序」即用 |
+| **macOS · Intel 芯片** | `HS-PRX-1.2.0-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，拖入「应用程序」即用 |
+| **macOS · 通用版 / 一键含 CLI** | `HS-PRX-1.2.0-macos-universal.dmg` / `.pkg` | 跨架构分发用 Universal 包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
+| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.2.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 桌面图标 + CLI + systemd 服务 |
+| **Debian / Ubuntu 服务器版** | `hs-prx_1.2.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖，内置 systemd 系统/用户服务，适合无头服务器 |
+| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.2.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含菜单快捷方式、图标与 systemd 服务） |
+| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.2.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，零图形库依赖 |
 
 > 完整安装、macOS Gatekeeper 放行、校验与卸载步骤见 **[安装与卸载指南](docs/install.md)**。
 
-#### 一键脚本安装（macOS / Linux 命令行）
+#### 一键脚本安装（自动按芯片架构下载纯原生包）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.sh | sh
 ```
+
+> 在 M 系列 Mac 上，脚本会自动匹配并安装纯原生 `darwin-arm64` 应用包（非通用胖二进制），同时链接 `hs-prx` 命令行。
 
 ---
 
@@ -63,10 +73,11 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 
 | 模块 | 能力说明 |
 |---|---|
+| **Magpie 风格原生桌面端** | 极简浅色 / 深色自适应界面（macOS Cocoa/WKWebView、Linux GTK3/WebKitGTK）、实时故障转移拓扑流图、Inset Grouped 列表与单色开关；关闭窗口自动常驻托盘。 |
 | **AnyTLS 协议接入** | 支持 `anytls://` 链接批量粘贴、Base64 / Clash YAML / 订阅 URL 导入及手动配置（SNI、ALPN、uTLS 指纹、不安全 TLS、会话复用参数）。 |
-| **多端口独立代理与认证** | 开箱自带 `127.0.0.1:23333` 混合端口（同时支持 HTTP 与 SOCKS5），可任意新增多端口（`mixed` / `http` / `socks5`）、切换本机或 `0.0.0.0` 局域网监听、开启独立账号密码认证。 |
+| **多端口独立代理与认证** | 开箱自带 `127.0.0.1:23333` 混合端口（同时支持 HTTP 与 SOCKS5），可任意新增多端口（`mixed` / `http` / `socks5`）、切换本机或 `0.0.0.0` 局域网监听、开启独立账号密码认证与一键启停。 |
 | **故障转移 + 自动恢复 + 强弹窗** | 每个端口绑定有序节点队列（如 `#1 HK → #2 JP → #3 SG`）：主节点异常时毫秒级热切至下一节点、端口不中断；主节点恢复后自动切回；切换/恢复发系统通知，**全部节点故障时触发置顶强提醒弹窗**（无桌面自动降级为 Web 告警、日志与 Webhook）。 |
-| **v2rayN 风格三模式路由** | 支持 **绕过中国大陆（默认）**、**白名单**、**黑名单** 三模式一键切换，且**未匹配规则一律默认走代理**；支持 `domain:`、`full:`、`keyword:`、`regexp:` 与 IP/CIDR 规则。 |
+| **智能三模式分流（借鉴 v2rayN 取长补短）** | 保留 **绕过中国大陆（默认）**、**白名单**、**黑名单** 三模式与 `domain:`、`full:`、`keyword:`、`regexp:`、IP/CIDR 语法，改进为**未匹配规则一律默认走代理**、零冗杂配置面板与 `.srs` 二进制规则热更新。 |
 | **DNS 防泄露** | 分流加密解析：非直连与未知域名强制经当前活跃代理池走加密 DoH（默认 `https://1.1.1.1/dns-query`），绝不泄露至本地 ISP DNS；自动劫持代理端口 DNS 请求，复制链接默认 `socks5h://`，未绑定节点端口默认 `reject`（Fail-Closed）。 |
 | **内核与规则独立自动更新** | `sing-box` 内核（SHA-256 强制校验）与 `.srs` 规则集（`geosite-cn`、`geoip-cn`、`geosite-private`）拥有各自独立的自动更新开关、周期与手动触发入口，支持配置 GitHub 镜像前缀。 |
 | **系统重启自动启动** | 内置 `hs-prx daemon install` 一键配置 macOS `launchd`（LaunchAgent / LaunchDaemon）与 Linux `systemd`（自动启用 `loginctl enable-linger` 或系统级 `--system`），重启即用、无端口冲突。 |
@@ -77,7 +88,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 ### 界面与功能预览
 
 #### 1. 节点管理与批量导入
-支持批量粘贴多行 `anytls://` 链接、订阅地址或 Clash YAML，导入时即可直接绑定到默认 `23333` 端口并立即并发测速：
+Magpie 风格分组节点列表：一眼查看各 AnyTLS 节点健康状态、延迟、TLS 参数与已绑定端口；支持批量粘贴 `anytls://` 链接、订阅 URL 或 Clash YAML 并一步绑定到默认 `23333` 端口：
 
 <p align="center">
   <img src="docs/images/02-nodes-list-zh.png" alt="AnyTLS 节点列表与延迟检测" width="920" />
@@ -86,22 +97,22 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
   <img src="docs/images/03-import-modal-zh.png" alt="批量导入 AnyTLS 链接或订阅" width="920" />
 </p>
 
-#### 2. 实时故障转移与全节点故障强提醒
-如下示意：`23333` 端口主节点 `#1 HK-01` 故障后已自动热切至 `#2 JP-02`（保持绿点在线）；`23334` 端口下全部绑定节点故障时，顶部出现红色告警栏并同步弹出系统置顶强提醒对话框：
+#### 2. 实时故障转移拓扑与全节点故障强提醒
+如下示意：顶部拓扑流图实时连接左侧端口与右侧有序节点栈 —— 活跃出口以实线黑框标注、故障节点以虚线红框标注；当 `23334` 端口下全部绑定节点故障时，顶部出现红色告警栏并同步弹出系统置顶强提醒对话框：
 
 <p align="center">
-  <img src="docs/images/04-failover-alert-zh.png" alt="故障转移与全部节点故障告警" width="920" />
+  <img src="docs/images/04-failover-alert-zh.png" alt="实时故障转移拓扑与全部节点故障告警" width="920" />
 </p>
 
-#### 3. v2rayN 风格路由规则
-默认「绕过中国大陆」（`geosite-cn.srs` + `geoip-cn.srs` + `geosite-private.srs`），可随时切换至「白名单」或「黑名单」模式，自定义规则即时热重载：
+#### 3. 智能分流路由（借鉴 v2rayN 路由能力，极简重构）
+默认「绕过中国大陆」（`geosite-cn.srs` + `geoip-cn.srs` + `geosite-private.srs`），一键切换「白名单」或「黑名单」模式，未匹配流量始终默认走代理，自定义规则即时热重载：
 
 <p align="center">
-  <img src="docs/images/05-routing-rules-zh.png" alt="v2rayN 风格分流路由配置" width="920" />
+  <img src="docs/images/05-routing-rules-zh.png" alt="智能三模式分流路由配置" width="920" />
 </p>
 
 #### 4. 内核/规则独立自动更新、DNS 防泄露与开机自启
-一屏掌握 `sing-box` 内核与规则集独立自动更新、探针阈值、异常弹窗与 Webhook、分流防泄露 DNS、重启自启守护状态及实时切换事件流：
+统一分组设置页，配合单色开关管理 `sing-box` 内核与规则集独立自动更新、健康探针阈值、系统通知与强弹窗、分流防泄露 DNS、重启自启守护状态及实时事件流：
 
 <p align="center">
   <img src="docs/images/06-system-settings-zh.png" alt="系统设置、自动更新、DNS 防泄露与事件流" width="920" />
@@ -114,9 +125,9 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 #### 方式 A：图形界面（推荐日常桌面用户）
 
 1. **安装并启动**：
-   - macOS：打开 `.dmg` 拖入「应用程序」（或双击 `.pkg` 安装），启动 **HS-PRX**（常驻顶部菜单栏）。
-   - Linux：安装 `.deb` 或 `.rpm` 桌面包，从应用菜单启动 **HS-PRX**（或终端运行 `hs-prx`）。
-2. **首次初始化内核与规则**：进入「系统」页点击 `sing-box 内核` 与 `路由规则集` 的 **立即更新**（网络直连 GitHub 受限时可先填写 GitHub 镜像前缀，再勾选两项「自动更新」）。
+   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.2.0-macos-arm64.dmg`**，拖入「应用程序」以纯原生 `arm64` 最高效率运行（Intel Mac 下载 `amd64.dmg`）。
+   - **Linux**：安装 `.deb` 或 `.rpm` 桌面包，从应用菜单启动 **HS-PRX**（或终端运行 `hs-prx`）。
+2. **首次初始化内核与规则**：进入「设置」页点击 `sing-box 内核` 与 `路由规则集` 的 **立即更新**，并分别开启各自的 **自动更新** 开关（访问 GitHub 受限时可先填写 GitHub 镜像前缀）。
 3. **导入 AnyTLS 节点**：切到「节点」页 → 点击 **导入链接 / 订阅** → 粘贴一个或多个 `anytls://...` 链接 → 选择绑定到 `Default (:23333)` → 点击 **导入**。
 4. **使用代理**：切回「端口」页，点击 `HTTP` 或 `SOCKS5` 一键复制代理地址（默认 `http://127.0.0.1:23333` / `socks5h://127.0.0.1:23333`）填入浏览器、系统代理或终端即可。
 
@@ -166,8 +177,8 @@ export ALL_PROXY="socks5h://team:strongpass@192.168.1.10:23334"
 
 | 文档 | 内容说明 |
 |---|---|
-| **[安装与卸载指南 / Installation Guide](docs/install.md)** | macOS `.dmg`/`.pkg`、Linux `.deb`/`.rpm`/无头部署、Gatekeeper 放行、SHA-256 校验与从源码打包 |
-| **[图文使用手册 / Illustrated User Guide](docs/user-guide.md)** | 含全套截图的从零上手教程：节点导入、多端口认证、故障转移与告警、路由规则、客户端配置与常见排错 |
+| **[安装与卸载指南 / Installation Guide](docs/install.md)** | macOS M 系列 `arm64.dmg` / Intel `amd64.dmg` / `.pkg`、Linux `.deb`/`.rpm`/无头部署、Gatekeeper 放行、SHA-256 校验与从源码打包 |
+| **[图文使用手册 / Illustrated User Guide](docs/user-guide.md)** | 含浅色/深色全套截图的从零上手教程：节点导入、实时故障转移拓扑、多端口认证、智能分流、客户端配置与常见排错 |
 | **[架构、故障转移与 DNS 防泄露 / Architecture & Failover](docs/architecture.md)** | 内部架构、认证探针与状态机原理、三模式路由表与 DNS 防泄露机制 |
 | **[CLI、REST API 与智能体指南 / CLI, API & Agent Guide](docs/cli-api.md)** | 全量 CLI 命令速查、本地 HTTP REST / SSE 接口表与退出码约定 |
 | **[桌面应用、开机自启与自动更新 / Desktop, Daemon & Updates](docs/desktop.md)** | macOS 托盘与 `launchd`、Linux GTK3 与 `systemd`、配置文件路径与镜像加速 |
@@ -179,27 +190,32 @@ export ALL_PROXY="socks5h://team:strongpass@192.168.1.10:23334"
 
 ## English
 
-**HS-PRX** is a minimal, zero-third-party-Go-dependency **AnyTLS proxy gateway and native desktop app** for macOS and Linux, powered by `sing-box`. Connect your AnyTLS upstream nodes to expose local or LAN HTTP / SOCKS5 (and mixed) proxy endpoints with optional authentication, ordered failover, automatic recovery, tiered desktop alerts, v2rayN-style routing, split-DNS leak protection, and independent core/rules auto-updates.
+**HS-PRX** is a minimal, zero-third-party-Go-dependency **AnyTLS proxy gateway and native desktop app** for macOS and Linux, powered by `sing-box`.
+
+- **Magpie-inspired UI**: Clean Light & Dark native interface inspired by [Magpie](https://usemagpie.ai/docs/start) — centered pill navigation, live failover topology flow diagram, inset grouped lists, and monochrome toggle switches with zero marketing clutter.
+- **Pragmatic smart routing (taking the best of v2rayN's routing model, without v2rayN's UI bloat)**: Supports **Bypass China (default)**, **Whitelist**, and **Blacklist** modes with familiar `domain:` / `full:` / `keyword:` / `regexp:` / CIDR rules, enhanced with unmatched-always-proxied semantics, built-in split encrypted DoH DNS leak protection, and automatic `.srs` binary rule-set updates.
 
 <p align="center">
-  <img src="docs/images/07-ports-overview-en.png" alt="HS-PRX Proxy Endpoints and Failover Queues (English UI)" width="920" />
+  <img src="docs/images/07-ports-overview-en.png" alt="HS-PRX Magpie-Inspired Live Failover Topology & Endpoints (English UI)" width="920" />
 </p>
 
 ### Download Native System Installers
 
 Download ready-to-install packages from **[GitHub Releases (Latest)](https://github.com/6667084/HS-PRX/releases/latest)** (all assets verified via `SHA256SUMS.txt`):
 
-| Platform | Recommended Package | Details |
-|---|---|---|
-| **macOS (Universal · Recommended)** | `HS-PRX-1.1.0-macos-universal.dmg` | Apple Silicon + Intel universal `.app` — drag to `/Applications` |
-| **macOS (App + CLI Installer)** | `HS-PRX-1.1.0-macos-universal.pkg` | Native `.pkg` installing `/Applications/HS-PRX.app` + `/usr/local/bin/hs-prx` |
-| **macOS (Single-Arch)** | `HS-PRX-1.1.0-macos-arm64.dmg` / `amd64.dmg` | Smaller Apple Silicon or Intel disk images |
-| **Debian / Ubuntu Desktop** | `hs-prx-desktop_1.1.0_amd64.deb` / `arm64.deb` | Native GTK3 + WebKitGTK tray app + desktop icon + CLI + systemd units |
-| **Debian / Ubuntu Server** | `hs-prx_1.1.0_amd64.deb` / `arm64.deb` | Zero-GUI-dependency static binary + systemd units for headless servers |
-| **Fedora / RHEL / openSUSE Desktop** | `hs-prx-desktop-1.1.0-1.x86_64.rpm` / `aarch64.rpm` | Native RPM desktop package with app launcher, icon & systemd units |
-| **Fedora / RHEL / openSUSE Server** | `hs-prx-1.1.0-1.x86_64.rpm` / `aarch64.rpm` | Static headless RPM package with zero GUI dependencies |
+> **Apple Silicon (M1 / M2 / M3 / M4+) Macs**: Install **`HS-PRX-1.2.0-macos-arm64.dmg`** directly for peak efficiency — pure native single-arch `arm64` Mach-O binary, half the footprint, zero x86_64 slice overhead, and zero Rosetta 2.
 
-Or install via one-line shell script (macOS & Linux):
+| Platform & CPU | Recommended Package | Details |
+|---|---|---|
+| **macOS · Apple Silicon M-Series (Best Efficiency)** | **`HS-PRX-1.2.0-macos-arm64.dmg`** | Pure native `arm64` `.app` for M1–M4+ Macs — smallest footprint, fastest launch — drag to `/Applications` |
+| **macOS · Intel (x86_64)** | `HS-PRX-1.2.0-macos-amd64.dmg` | Pure native Intel `.app` — drag to `/Applications` |
+| **macOS · Universal / App + CLI `.pkg`** | `HS-PRX-1.2.0-macos-universal.dmg` / `.pkg` | Multi-arch universal image or `.pkg` installer that also symlinks `/usr/local/bin/hs-prx` |
+| **Debian / Ubuntu Desktop** | `hs-prx-desktop_1.2.0_amd64.deb` / `arm64.deb` | Native GTK3 + WebKitGTK tray app + desktop icon + CLI + systemd units |
+| **Debian / Ubuntu Server** | `hs-prx_1.2.0_amd64.deb` / `arm64.deb` | Zero-GUI-dependency static binary + systemd units for headless servers |
+| **Fedora / RHEL / openSUSE Desktop** | `hs-prx-desktop-1.2.0-1.x86_64.rpm` / `aarch64.rpm` | Native RPM desktop package with app launcher, icon & systemd units |
+| **Fedora / RHEL / openSUSE Server** | `hs-prx-1.2.0-1.x86_64.rpm` / `aarch64.rpm` | Static headless RPM package with zero GUI dependencies |
+
+Or install via one-line shell script (automatically downloads pure native `arm64` on M-series Macs):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.sh | sh
@@ -207,12 +223,13 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 
 ### Highlights
 
+- **Magpie-Inspired Native UI**: Light & Dark theme support, live failover topology flow diagram, inset grouped endpoint & node lists, and crisp monochrome macOS pill switches.
 - **AnyTLS Upstream Support**: Batch `anytls://` URI import, Base64/Clash YAML/subscription fetching, and manual TLS configuration (SNI, ALPN, uTLS fingerprint, insecure toggle, idle session tuning).
-- **Multi-Port Proxy & Auth**: Default `127.0.0.1:23333` mixed port (HTTP + SOCKS5), plus unlimited custom `mixed` / `http` / `socks5` endpoints on loopback or LAN (`0.0.0.0`) with optional username/password authentication.
+- **Multi-Port Proxy & Auth**: Default `127.0.0.1:23333` mixed port (HTTP + SOCKS5), plus unlimited custom `mixed` / `http` / `socks5` endpoints on loopback or LAN (`0.0.0.0`) with optional username/password authentication and one-click enable switches.
 - **Ordered Failover, Auto-Recovery & Alerts**: Each port binds an ordered queue (`#1 → #2 → #3`). Real end-to-end probes hot-switch via `sing-box` selector API without dropping listeners, auto-recover when higher-priority nodes return, send desktop notifications on switch/recovery, and trigger a prominent modal popup when all nodes on a port fail (gracefully degrading to Web banner, logs, SSE & Webhook on headless servers).
-- **v2rayN-Style 3-Mode Routing**: Switch between **Bypass China (`bypass_cn`, default)**, **Whitelist**, and **Blacklist** — unmatched traffic always routes through the endpoint's proxy pool.
+- **Smart 3-Mode Routing**: Drawing selectively from practical routing modes (`bypass_cn` default, `whitelist`, `blacklist`) and concise rule prefixes while eliminating bloated UIs — unmatched traffic always routes through the endpoint's proxy pool.
 - **Built-In DNS Leak Protection**: Split encrypted DoH (`https://1.1.1.1/dns-query` detoured through each endpoint's active proxy pool) for all non-direct/unknown domains, raw DNS hijacking on proxy ports, `socks5h://` clipboard URLs, and fail-closed `reject` fallback.
-- **Independent Core & Rules Auto-Updates**: Separate auto-update toggles, schedules, SHA-256 verification, and manual triggers for `sing-box` and `.srs` binary rule-sets.
+- **Independent Core & Rules Auto-Updates**: Separate auto-update switches, schedules, SHA-256 verification, and manual triggers for `sing-box` and `.srs` binary rule-sets.
 - **Reboot Auto-Start**: Built-in `hs-prx daemon install` (`launchd` on macOS, `systemd --user` with `loginctl enable-linger` or `--system` on Linux).
 - **UX + DX + AX**: Native desktop tray window, `--json` CLI, local REST + SSE API (`127.0.0.1:23330`), and `AGENTS.md`.
 
@@ -231,7 +248,8 @@ hs-prx status --json
 
 ```bash
 make test                         # Run full test suite with -race
-make package-macos                # Build macOS .dmg (universal/arm64/amd64) & .pkg
+make package-macos-arm64          # Fast Apple Silicon native arm64 .dmg build
+make package-macos                # Build all macOS .dmg (arm64/amd64/universal) & .pkg
 make package-linux-headless       # Build Linux headless .deb & .rpm (requires nfpm)
 make package-linux                # On Linux with GTK3/WebKitGTK headers + nfpm
 ```

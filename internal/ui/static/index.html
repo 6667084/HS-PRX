@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>HS-PRX</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%2316a34a'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/app.css" />
@@ -11,199 +12,309 @@
   <div class="shell">
     <header class="topbar">
       <div class="brand">
-        <span class="dot" id="coreDot"></span>
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
+            <rect width="24" height="24" rx="6" fill="currentColor"/>
+            <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
+            <circle cx="16.4" cy="12" r="2.2" fill="#22c55e"/>
+          </svg>
+        </span>
         <span class="brand-name">HS-PRX</span>
-        <span class="mono muted" id="coreVer">—</span>
+        <span class="dot" id="coreDot"></span>
+        <span class="mono muted small" id="coreVer">—</span>
       </div>
-      <nav class="tabs" id="navTabs">
-        <button class="tab active" data-tab="ports" data-i18n="tab.ports">端口</button>
-        <button class="tab" data-tab="nodes" data-i18n="tab.nodes">节点</button>
-        <button class="tab" data-tab="routing" data-i18n="tab.routing">路由</button>
-        <button class="tab" data-tab="system" data-i18n="tab.system">系统</button>
+
+      <nav class="tabs" id="navTabs" role="tablist">
+        <button class="tab active" data-tab="ports" data-i18n="tab.ports" role="tab">端口</button>
+        <button class="tab" data-tab="nodes" data-i18n="tab.nodes" role="tab">节点</button>
+        <button class="tab" data-tab="routing" data-i18n="tab.routing" role="tab">分流</button>
+        <button class="tab" data-tab="system" data-i18n="tab.system" role="tab">设置</button>
       </nav>
+
       <div class="top-actions">
-        <button class="pill mono" id="routeQuickBtn">—</button>
-        <button class="pill" id="coreToggleBtn">—</button>
-        <button class="pill mono" id="langBtn">EN</button>
+        <button class="ghost-icon" id="topProbeBtn" title="Probe All" aria-label="Probe All">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.15"/>
+            <path d="M16.5 3.8v2.8h-2.8"/>
+          </svg>
+        </button>
+        <button class="ghost-icon" id="themeBtn" title="Theme" aria-label="Theme">
+          <svg class="icon-sun" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <circle cx="10" cy="10" r="3.4"/>
+            <path d="M10 2.5v1.7M10 15.8v1.7M2.5 10h1.7M15.8 10h1.7M4.7 4.7l1.2 1.2M14.1 14.1l1.2 1.2M15.3 4.7l-1.2 1.2M5.9 14.1l-1.2 1.2"/>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15.9 12.6A6.5 6.5 0 0 1 7.4 4.1a6.5 6.5 0 1 0 8.5 8.5Z"/>
+          </svg>
+        </button>
+        <button class="ghost-text mono" id="langBtn">EN</button>
+        <label class="switch core-switch" title="Core Power">
+          <input type="checkbox" id="corePowerSwitch" />
+          <span class="switch-track"></span>
+        </label>
       </div>
     </header>
 
     <div class="critical-bar hidden" id="criticalBar">
       <div class="critical-left">
-        <span class="dot down"></span>
+        <span class="dot down pulse"></span>
         <span id="criticalText"></span>
       </div>
-      <button class="btn danger-outline" id="criticalProbeBtn" data-i18n="action.probe">立即检测</button>
+      <button class="btn sm danger-outline" id="criticalProbeBtn" data-i18n="action.probe">立即检测</button>
     </div>
 
     <main class="content">
-      <!-- Ports Tab -->
+      <!-- Ports & Live Failover Tab -->
       <section class="view active" id="view-ports">
-        <div class="view-head">
-          <div class="view-title" data-i18n="ports.title">代理端口</div>
-          <div class="row-actions">
-            <button class="btn" id="portsProbeBtn" data-i18n="action.probeAll">全部检测</button>
-            <button class="btn primary" id="addPortBtn" data-i18n="ports.add">+ 端口</button>
+        <div class="section-bar">
+          <div class="section-kicker">
+            <span data-i18n="ports.topology">LIVE FAILOVER</span>
+            <span class="dot ok" id="flowLiveDot"></span>
+            <span class="kicker-sub" id="flowLiveSub">—</span>
+          </div>
+          <div class="section-tools">
+            <button class="mode-chip" id="routeQuickBtn">—</button>
+            <button class="ghost-text" id="portsProbeBtn" data-i18n="action.probeAll">全部检测</button>
           </div>
         </div>
-        <div id="portsList" class="stack"></div>
+
+        <div class="surface flow-card" id="flowCard">
+          <div class="flow-head" id="flowHead"></div>
+          <div class="flow-stage" id="flowStage">
+            <svg class="flow-svg" id="flowSvg" aria-hidden="true"></svg>
+            <div class="flow-grid">
+              <div class="flow-col flow-endpoints" id="flowEndpoints"></div>
+              <div class="flow-col flow-center" id="flowCenter"></div>
+              <div class="flow-col flow-nodes" id="flowNodes"></div>
+            </div>
+          </div>
+          <div class="flow-foot" id="flowFoot"></div>
+        </div>
+
+        <div class="section-bar top-gap-lg">
+          <div class="section-kicker" data-i18n="ports.section">代理端口</div>
+          <div class="section-tools">
+            <button class="ghost-text strong" id="addPortBtn" data-i18n="ports.add">+ 添加端口</button>
+          </div>
+        </div>
+
+        <div class="surface group-list" id="portsList"></div>
       </section>
 
       <!-- Nodes Tab -->
       <section class="view" id="view-nodes">
-        <div class="view-head">
-          <div class="view-title" data-i18n="nodes.title">AnyTLS 节点</div>
-          <div class="row-actions">
-            <button class="btn" id="nodesProbeBtn" data-i18n="action.probeAll">全部检测</button>
-            <button class="btn" id="importNodeBtn" data-i18n="nodes.import">导入链接 / 订阅</button>
-            <button class="btn primary" id="addNodeBtn" data-i18n="nodes.add">+ 节点</button>
+        <div class="section-bar">
+          <div class="section-kicker" data-i18n="nodes.section">ANYTLS 节点</div>
+          <div class="section-tools">
+            <button class="ghost-text" id="nodesProbeBtn" data-i18n="action.probeAll">全部检测</button>
+            <button class="ghost-text" id="importNodeBtn" data-i18n="nodes.import">导入链接 / 订阅</button>
+            <button class="ghost-text strong" id="addNodeBtn" data-i18n="nodes.add">+ 添加节点</button>
           </div>
         </div>
-        <div class="card table-card">
-          <table class="tbl">
-            <thead>
-              <tr>
-                <th data-i18n="nodes.colName">节点</th>
-                <th data-i18n="nodes.colAddr">地址</th>
-                <th data-i18n="nodes.colTLS">TLS</th>
-                <th data-i18n="nodes.colLatency">延迟</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody id="nodesTbody"></tbody>
-          </table>
-          <div class="empty hidden" id="nodesEmpty" data-i18n="nodes.empty">暂无节点</div>
+
+        <div class="surface group-list" id="nodesList"></div>
+
+        <div class="list-footer">
+          <button class="ghost-text" id="addNodeFootBtn" data-i18n="nodes.add">+ 添加节点</button>
+          <button class="ghost-text" id="importNodeFootBtn" data-i18n="nodes.import">导入链接 / 订阅</button>
         </div>
       </section>
 
       <!-- Routing Tab -->
       <section class="view" id="view-routing">
-        <div class="view-head">
-          <div class="view-title" data-i18n="routing.title">路由规则</div>
-          <div class="row-actions">
-            <button class="btn primary" id="saveRoutingBtn" data-i18n="action.save">保存</button>
+        <div class="section-bar">
+          <div class="section-kicker" data-i18n="routing.section">分流规则</div>
+          <div class="section-tools">
+            <span class="mono muted small" id="ruleSetsSummary"></span>
+            <button class="btn sm primary" id="saveRoutingBtn" data-i18n="action.save">保存</button>
           </div>
         </div>
-        <div class="card routing-bar">
-          <div class="seg" id="routeModeSeg">
-            <button type="button" class="seg-btn" data-mode="bypass_cn" data-i18n="routing.bypass_cn">绕过中国大陆</button>
-            <button type="button" class="seg-btn" data-mode="whitelist" data-i18n="routing.whitelist">白名单</button>
-            <button type="button" class="seg-btn" data-mode="blacklist" data-i18n="routing.blacklist">黑名单</button>
+
+        <div class="surface group-list">
+          <div class="group-row">
+            <div class="row-main">
+              <div class="row-title" data-i18n="routing.modeLabel">分流模式</div>
+              <div class="row-sub" id="routeModeSub">—</div>
+            </div>
+            <div class="seg" id="routeModeSeg">
+              <button type="button" class="seg-btn" data-mode="bypass_cn" data-i18n="routing.bypass_cn">绕过中国大陆</button>
+              <button type="button" class="seg-btn" data-mode="whitelist" data-i18n="routing.whitelist">白名单</button>
+              <button type="button" class="seg-btn" data-mode="blacklist" data-i18n="routing.blacklist">黑名单</button>
+            </div>
           </div>
-          <div class="inline-opts">
-            <label class="toggle">
+
+          <div class="group-row">
+            <div class="row-main">
+              <div class="row-title" data-i18n="routing.bypassPrivate">局域网与私有地址直连</div>
+            </div>
+            <label class="switch">
               <input type="checkbox" id="bypassPrivateChk" />
-              <span data-i18n="routing.bypassPrivate">局域网直连</span>
+              <span class="switch-track"></span>
             </label>
-            <label class="inline-select" id="blacklistActionWrap">
-              <span data-i18n="routing.blAction">黑名单动作</span>
-              <select id="blacklistActionSel">
-                <option value="proxy" data-i18n="routing.proxy">代理</option>
-                <option value="block" data-i18n="routing.block">拦截</option>
-              </select>
-            </label>
-            <span class="mono muted" id="ruleSetsSummary"></span>
+          </div>
+
+          <div class="group-row hidden" id="blacklistActionWrap">
+            <div class="row-main">
+              <div class="row-title" data-i18n="routing.blAction">黑名单动作</div>
+            </div>
+            <div class="seg" id="blacklistActionSeg">
+              <button type="button" class="seg-btn" data-bl="proxy" data-i18n="routing.proxy">代理</button>
+              <button type="button" class="seg-btn" data-bl="block" data-i18n="routing.block">拦截</button>
+            </div>
+            <select id="blacklistActionSel" class="hidden">
+              <option value="proxy">proxy</option>
+              <option value="block">block</option>
+            </select>
           </div>
         </div>
-        <div class="grid-3">
-          <div class="card">
-            <div class="card-head" data-i18n="routing.whiteListTitle">白名单 · 直连</div>
+
+        <div class="grid-3 top-gap">
+          <div class="surface pad">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="routing.whiteListTitle">白名单 · 直连</span>
+              <span class="count-pill mono" id="wlCount">0</span>
+            </div>
             <textarea id="whitelistArea" class="code-area" spellcheck="false" placeholder="domain:example.cn&#10;full:api.local&#10;192.168.0.0/16"></textarea>
           </div>
-          <div class="card">
-            <div class="card-head" data-i18n="routing.blackListTitle">黑名单 · 代理 / 拦截</div>
+          <div class="surface pad">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="routing.blackListTitle">黑名单 · 代理 / 拦截</span>
+              <span class="count-pill mono" id="blCount">0</span>
+            </div>
             <textarea id="blacklistArea" class="code-area" spellcheck="false" placeholder="domain:openai.com&#10;keyword:github&#10;1.1.1.1"></textarea>
           </div>
-          <div class="card">
-            <div class="card-head" data-i18n="routing.blockListTitle">拦截 · 拒绝</div>
+          <div class="surface pad">
+            <div class="card-head-row">
+              <span class="card-head" data-i18n="routing.blockListTitle">拦截 · 拒绝</span>
+              <span class="count-pill mono" id="blkCount">0</span>
+            </div>
             <textarea id="blockArea" class="code-area" spellcheck="false" placeholder="domain:ads.example.com"></textarea>
           </div>
         </div>
+
+        <div class="syntax-strip mono small muted">
+          <span>domain:</span>
+          <span>full:</span>
+          <span>keyword:</span>
+          <span>regexp:</span>
+          <span>IP / CIDR</span>
+        </div>
       </section>
 
-      <!-- System Tab -->
+      <!-- Settings / System Tab -->
       <section class="view" id="view-system">
+        <div class="section-bar">
+          <div class="section-kicker" data-i18n="sys.secUpdates">内核与规则更新</div>
+        </div>
+
         <div class="grid-2">
-          <div class="card">
-            <div class="card-head-row">
-              <span class="card-head" data-i18n="sys.core">sing-box 内核</span>
-              <span class="mono muted" id="sysCoreVer">—</span>
+          <div class="surface group-list">
+            <div class="group-row">
+              <div class="row-main">
+                <div class="row-title" data-i18n="sys.core">sing-box 内核</div>
+                <div class="row-sub mono" id="coreMetaLine">—</div>
+              </div>
+              <span class="pill-badge mono" id="sysCoreVer">—</span>
             </div>
-            <div class="kv-row">
-              <label class="toggle">
-                <input type="checkbox" id="coreAutoChk" />
-                <span data-i18n="sys.autoUpdate">自动更新</span>
-              </label>
-              <div class="input-inline">
-                <input type="number" id="coreIntervalNum" min="1" max="720" class="num-sm" />
-                <span class="muted">h</span>
+            <div class="group-row compact">
+              <span class="row-label" data-i18n="sys.autoUpdate">自动更新</span>
+              <div class="inline-controls">
+                <div class="input-inline">
+                  <input type="number" id="coreIntervalNum" min="1" max="720" class="num-sm mono" />
+                  <span class="muted small">h</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="coreAutoChk" />
+                  <span class="switch-track"></span>
+                </label>
               </div>
             </div>
-            <div class="kv-row muted mono small" id="coreMetaLine">—</div>
-            <div class="row-actions top-gap">
-              <button class="btn primary" id="updateCoreBtn" data-i18n="sys.updateNow">立即更新</button>
-              <button class="btn" id="restartCoreBtn" data-i18n="sys.restart">重启内核</button>
+            <div class="group-row compact">
+              <div class="row-actions">
+                <button class="btn sm primary" id="updateCoreBtn" data-i18n="sys.updateNow">立即更新</button>
+                <button class="btn sm" id="restartCoreBtn" data-i18n="sys.restart">重启内核</button>
+              </div>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-head-row">
-              <span class="card-head" data-i18n="sys.rules">路由规则集</span>
-              <span class="mono muted" id="sysRulesCount">—</span>
+          <div class="surface group-list">
+            <div class="group-row">
+              <div class="row-main">
+                <div class="row-title" data-i18n="sys.rules">路由规则集</div>
+                <div class="row-sub mono" id="rulesMetaLine">—</div>
+              </div>
+              <span class="pill-badge mono" id="sysRulesCount">—</span>
             </div>
-            <div class="kv-row">
-              <label class="toggle">
-                <input type="checkbox" id="rulesAutoChk" />
-                <span data-i18n="sys.autoUpdate">自动更新</span>
-              </label>
-              <div class="input-inline">
-                <input type="number" id="rulesIntervalNum" min="1" max="720" class="num-sm" />
-                <span class="muted">h</span>
+            <div class="group-row compact">
+              <span class="row-label" data-i18n="sys.autoUpdate">自动更新</span>
+              <div class="inline-controls">
+                <div class="input-inline">
+                  <input type="number" id="rulesIntervalNum" min="1" max="720" class="num-sm mono" />
+                  <span class="muted small">h</span>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="rulesAutoChk" />
+                  <span class="switch-track"></span>
+                </label>
               </div>
             </div>
-            <div class="kv-row muted mono small" id="rulesMetaLine">—</div>
-            <div class="row-actions top-gap">
-              <button class="btn primary" id="updateRulesBtn" data-i18n="sys.updateNow">立即更新</button>
+            <div class="group-row compact">
+              <div class="row-actions">
+                <button class="btn sm primary" id="updateRulesBtn" data-i18n="sys.updateNow">立即更新</button>
+              </div>
             </div>
           </div>
         </div>
 
-        <div class="grid-2 top-gap">
-          <div class="card">
+        <div class="section-bar top-gap-lg">
+          <div class="section-kicker" data-i18n="sys.secFailover">故障转移与提醒</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="surface pad">
             <div class="card-head-row">
-              <span class="card-head" data-i18n="sys.health">故障转移与健康检测</span>
-              <button class="btn" id="saveHealthBtn" data-i18n="action.save">保存</button>
+              <span class="card-head" data-i18n="sys.health">健康检测与故障转移</span>
+              <button class="btn sm" id="saveHealthBtn" data-i18n="action.save">保存</button>
             </div>
             <div class="form-grid">
-              <label><span data-i18n="sys.interval">间隔 (s)</span><input type="number" id="hInterval" min="1" max="3600" /></label>
-              <label><span data-i18n="sys.timeout">超时 (ms)</span><input type="number" id="hTimeout" min="200" max="60000" /></label>
-              <label><span data-i18n="sys.failThr">故障阈值</span><input type="number" id="hFailThr" min="1" max="20" /></label>
-              <label><span data-i18n="sys.recThr">恢复阈值</span><input type="number" id="hRecThr" min="1" max="20" /></label>
+              <label><span data-i18n="sys.interval">间隔 (s)</span><input type="number" id="hInterval" min="1" max="3600" class="mono" /></label>
+              <label><span data-i18n="sys.timeout">超时 (ms)</span><input type="number" id="hTimeout" min="200" max="60000" class="mono" /></label>
+              <label><span data-i18n="sys.failThr">故障阈值</span><input type="number" id="hFailThr" min="1" max="20" class="mono" /></label>
+              <label><span data-i18n="sys.recThr">恢复阈值</span><input type="number" id="hRecThr" min="1" max="20" class="mono" /></label>
             </div>
             <label class="field top-gap-sm">
               <span data-i18n="sys.probeUrl">探测 URL</span>
               <input type="text" id="hProbeUrl" class="mono" />
             </label>
-            <label class="toggle top-gap-sm">
-              <input type="checkbox" id="hAutoRecover" />
+            <div class="switch-row top-gap-sm">
               <span data-i18n="sys.autoRecover">高优先级节点恢复时自动切回</span>
-            </label>
+              <label class="switch">
+                <input type="checkbox" id="hAutoRecover" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
           </div>
 
-          <div class="card">
+          <div class="surface pad">
             <div class="card-head-row">
               <span class="card-head" data-i18n="sys.alerts">异常提醒与镜像</span>
-              <button class="btn" id="saveAlertsBtn" data-i18n="action.save">保存</button>
+              <button class="btn sm" id="saveAlertsBtn" data-i18n="action.save">保存</button>
             </div>
             <div class="stack-sm">
-              <label class="toggle">
-                <input type="checkbox" id="aDesktopChk" />
+              <div class="switch-row">
                 <span data-i18n="sys.desktopNotify">切换 / 恢复系统通知</span>
-              </label>
-              <label class="toggle">
-                <input type="checkbox" id="aCriticalChk" />
+                <label class="switch">
+                  <input type="checkbox" id="aDesktopChk" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="switch-row">
                 <span data-i18n="sys.criticalPopup">全部节点故障强提醒弹窗</span>
-              </label>
+                <label class="switch">
+                  <input type="checkbox" id="aCriticalChk" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
               <label class="field">
                 <span>Webhook URL</span>
                 <input type="text" id="aWebhook" class="mono" placeholder="https://..." />
@@ -213,18 +324,22 @@
                 <input type="text" id="uMirror" class="mono" placeholder="https://gh-proxy.com/" />
               </label>
               <div class="row-actions">
-                <button class="btn" id="testNotifyBtn" data-i18n="sys.testNotify">测试通知</button>
-                <button class="btn danger-outline" id="testCriticalBtn" data-i18n="sys.testCritical">测试强弹窗</button>
+                <button class="btn sm" id="testNotifyBtn" data-i18n="sys.testNotify">测试通知</button>
+                <button class="btn sm danger-outline" id="testCriticalBtn" data-i18n="sys.testCritical">测试强弹窗</button>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="grid-2 top-gap">
-          <div class="card">
+        <div class="section-bar top-gap-lg">
+          <div class="section-kicker" data-i18n="sys.secInfra">DNS 防泄露与开机自启</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="surface pad">
             <div class="card-head-row">
               <span class="card-head" data-i18n="sys.dns">DNS 防泄露</span>
-              <button class="btn" id="saveDnsBtn" data-i18n="action.save">保存</button>
+              <button class="btn sm" id="saveDnsBtn" data-i18n="action.save">保存</button>
             </div>
             <div class="stack-sm">
               <label class="field">
@@ -244,51 +359,60 @@
                   <option value="">auto</option>
                 </select>
               </label>
-              <label class="toggle">
-                <input type="checkbox" id="dnsHijackChk" />
+              <div class="switch-row">
                 <span data-i18n="sys.dnsHijack">劫持代理端口 DNS 请求</span>
-              </label>
-              <label class="toggle">
-                <input type="checkbox" id="dnsResolveIPChk" />
+                <label class="switch">
+                  <input type="checkbox" id="dnsHijackChk" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+              <div class="switch-row">
                 <span data-i18n="sys.dnsResolveIP">IP / GeoIP 规则前走加密分流解析</span>
-              </label>
+                <label class="switch">
+                  <input type="checkbox" id="dnsResolveIPChk" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-head-row">
-              <span class="card-head" data-i18n="sys.autostart">系统重启自启服务</span>
-              <span class="mono muted small" id="daemonBadge">—</span>
+          <div class="surface group-list">
+            <div class="group-row">
+              <div class="row-main">
+                <div class="row-title" data-i18n="sys.autostart">系统重启自启服务</div>
+                <div class="row-sub mono" id="daemonMetaLine">—</div>
+              </div>
+              <span class="pill-badge" id="daemonBadge">—</span>
             </div>
-            <div class="stack-sm">
-              <div class="mono small muted" id="daemonMetaLine">—</div>
-              <div class="small" style="color:#b45309;" id="daemonWarnLine"></div>
-              <div class="row-actions top-gap-sm">
-                <button class="btn primary" id="daemonInstallServeBtn" data-i18n="sys.installServe">安装后台自启</button>
-                <button class="btn" id="daemonInstallAppBtn" data-i18n="sys.installApp">托盘自启</button>
-                <button class="btn danger-outline" id="daemonUninstallBtn" data-i18n="sys.uninstallDaemon">卸载自启</button>
+            <div class="group-row compact hidden" id="daemonWarnRow">
+              <div class="small warn-text" id="daemonWarnLine"></div>
+            </div>
+            <div class="group-row compact">
+              <div class="row-actions">
+                <button class="btn sm primary" id="daemonInstallServeBtn" data-i18n="sys.installServe">后台自启</button>
+                <button class="btn sm" id="daemonInstallAppBtn" data-i18n="sys.installApp">托盘自启</button>
+                <button class="btn sm danger-outline" id="daemonUninstallBtn" data-i18n="sys.uninstallDaemon">卸载自启</button>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="card top-gap">
-          <div class="card-head-row">
-            <span class="card-head" data-i18n="sys.events">事件</span>
-            <span class="mono muted small" id="sysPlatform">—</span>
-          </div>
-          <div id="eventsList" class="events"></div>
+        <div class="section-bar top-gap-lg">
+          <div class="section-kicker" data-i18n="sys.events">事件流</div>
+          <span class="mono muted small" id="sysPlatform">—</span>
         </div>
+
+        <div class="surface group-list events" id="eventsList"></div>
       </section>
     </main>
   </div>
 
-  <!-- Modal -->
+  <!-- Modal Sheet -->
   <div class="modal-backdrop hidden" id="modalBackdrop">
     <div class="modal" id="modalBox">
       <div class="modal-head">
         <span id="modalTitle"></span>
-        <button class="icon-btn" id="modalCloseBtn">×</button>
+        <button class="ghost-icon" id="modalCloseBtn" aria-label="Close">×</button>
       </div>
       <div class="modal-body" id="modalBody"></div>
     </div>

@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// ParsedRules holds v2rayN-compatible routing entries categorized for sing-box route rules.
+// ParsedRules holds categorized routing entries compiled into sing-box route rules.
 type ParsedRules struct {
 	Domains        []string
 	DomainSuffixes []string
@@ -25,7 +25,7 @@ func (p ParsedRules) Empty() bool {
 		len(p.IPCIDRs) == 0
 }
 
-// ParseRuleLines parses v2rayN-style rule patterns:
+// ParseRuleLines parses concise domain & IP rule patterns (compatible with common v2rayN rule prefixes):
 //   - full:example.com      -> exact domain match
 //   - domain:example.com    -> domain suffix match
 //   - keyword:google        -> domain keyword match

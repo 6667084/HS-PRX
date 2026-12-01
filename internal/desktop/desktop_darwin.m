@@ -59,7 +59,7 @@ static HSPrxAppDelegate *gDelegate = nil;
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self setupMainMenu];
 
-    NSRect frame = NSMakeRect(0, 0, 1040, 700);
+    NSRect frame = NSMakeRect(0, 0, 1060, 720);
     NSWindowStyleMask style = NSWindowStyleMaskTitled |
                               NSWindowStyleMaskClosable |
                               NSWindowStyleMaskMiniaturizable |
@@ -70,7 +70,9 @@ static HSPrxAppDelegate *gDelegate = nil;
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
     self.window.title = self.windowTitle ?: @"HS-PRX";
-    self.window.minSize = NSMakeSize(760, 520);
+    self.window.titleVisibility = NSWindowTitleHidden;
+    self.window.titlebarAppearsTransparent = YES;
+    self.window.minSize = NSMakeSize(780, 540);
     self.window.delegate = self;
     [self.window center];
 

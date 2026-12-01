@@ -2,8 +2,9 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.2.0}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
+ARCH_ONLY="${ARCH_ONLY:-}" # Optional: arm64 | amd64 to build only a single-arch .dmg + .tar.gz
 
 mkdir -p "$DIST_DIR"
 WORK="$(mktemp -d)"
@@ -89,10 +90,22 @@ EOF
   echo "PKG: $pkg_path"
 }
 
-# 1. Build arm64 and amd64 .app bundles + .tar.gz archives (used by install.sh).
+# 1. Build arm64 and/or amd64 .app bundles + .tar.gz archives (used by install.sh).
 ARM_APP="$WORK/arm64/HS-PRX.app"
 AMD_APP="$WORK/amd64/HS-PRX.app"
 UNI_APP="$DIST_DIR/HS-PRX.app"
+
+if [ "$ARCH_ONLY" = "arm64" ]; then
+  VERSION="$VERSION" GOARCH=arm64 DIST_DIR="$DIST_DIR" APP_DIR="$ARM_APP" CREATE_TARBALL=1 \
+    "$ROOT_DIR/scripts/build-macos-app.sh"
+  create_dmg "$ARM_APP" "$DIST_DIR/HS-PRX-${VERSION}-macos-arm64.dmg"
+  exit 0
+elif [ "$ARCH_ONLY" = "amd64" ]; then
+  VERSION="$VERSION" GOARCH=amd64 DIST_DIR="$DIST_DIR" APP_DIR="$AMD_APP" CREATE_TARBALL=1 \
+    "$ROOT_DIR/scripts/build-macos-app.sh"
+  create_dmg "$AMD_APP" "$DIST_DIR/HS-PRX-${VERSION}-macos-amd64.dmg"
+  exit 0
+fi
 
 VERSION="$VERSION" GOARCH=arm64 DIST_DIR="$DIST_DIR" APP_DIR="$ARM_APP" CREATE_TARBALL=1 \
   "$ROOT_DIR/scripts/build-macos-app.sh"
@@ -110,8 +123,8 @@ if command -v codesign >/dev/null 2>&1; then
 fi
 echo "Built Universal App: $UNI_APP"
 
-# 3. Create native macOS .dmg disk images (universal, arm64, amd64) and .pkg installer (universal).
-create_dmg "$UNI_APP" "$DIST_DIR/HS-PRX-${VERSION}-macos-universal.dmg"
+# 3. Create native macOS .dmg disk images (arm64 first for Apple Silicon efficiency, amd64, universal) and .pkg installer.
 create_dmg "$ARM_APP" "$DIST_DIR/HS-PRX-${VERSION}-macos-arm64.dmg"
 create_dmg "$AMD_APP" "$DIST_DIR/HS-PRX-${VERSION}-macos-amd64.dmg"
+create_dmg "$UNI_APP" "$DIST_DIR/HS-PRX-${VERSION}-macos-universal.dmg"
 create_pkg "$UNI_APP" "$DIST_DIR/HS-PRX-${VERSION}-macos-universal.pkg"

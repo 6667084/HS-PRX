@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.1.0}"
+VERSION="${VERSION:-1.2.0}"
 GOARCH="${GOARCH:-amd64}"
 VARIANT="${VARIANT:-headless}" # headless | desktop
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -29,7 +29,7 @@ trap 'rm -f "$TMP_CFG"' EXIT
 
 if [ "$VARIANT" = "desktop" ]; then
   PKG_NAME="hs-prx-desktop"
-  DESC="HS-PRX AnyTLS proxy gateway and GTK3/WebKitGTK desktop tray application with ordered failover, auto-recovery, v2rayN-style routing, and independent core/rules auto-updates."
+  DESC="HS-PRX AnyTLS proxy gateway and Magpie-inspired GTK3/WebKitGTK desktop tray app with ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and independent core/rules auto-updates."
   cat > "$TMP_CFG" <<EOF
 name: "${PKG_NAME}"
 arch: "${GOARCH}"
@@ -88,7 +88,7 @@ scripts:
 EOF
 else
   PKG_NAME="hs-prx"
-  DESC="HS-PRX AnyTLS proxy gateway (CLI, local Web UI, REST/SSE API, and systemd daemon) with ordered failover, auto-recovery, v2rayN-style routing, and independent core/rules auto-updates."
+  DESC="HS-PRX AnyTLS proxy gateway (CLI, Magpie-inspired local Web UI, REST/SSE API, and systemd daemon) with ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and independent core/rules auto-updates."
   cat > "$TMP_CFG" <<EOF
 name: "${PKG_NAME}"
 arch: "${GOARCH}"

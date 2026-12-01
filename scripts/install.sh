@@ -66,6 +66,28 @@ if [ "$OS" = "darwin" ]; then
     APP_DEST="$HOME/Applications/HS-PRX.app"
     mkdir -p "$HOME/Applications"
   fi
+  WAS_RUNNING=0
+  APP_BIN="${APP_DEST}/Contents/MacOS/hs-prx"
+  RUNNING_PIDS="$(ps -eo pid=,command= | awk -v target="$APP_BIN" '$2 == target { print $1 }')"
+  if [ -n "$RUNNING_PIDS" ]; then
+    WAS_RUNNING=1
+    echo "检测到正在运行的旧版 HS-PRX，正在安全停止以便原地升级..."
+    for p in $RUNNING_PIDS; do
+      kill -TERM "$p" 2>/dev/null || true
+    done
+    i=0
+    while [ "$i" -lt 25 ]; do
+      STILL=""
+      for p in $RUNNING_PIDS; do
+        if kill -0 "$p" 2>/dev/null; then
+          STILL="$STILL $p"
+        fi
+      done
+      [ -z "$STILL" ] && break
+      sleep 0.2
+      i=$((i + 1))
+    done
+  fi
   # Atomic stage-then-swap so an interrupted install never leaves the app missing.
   STAGE="${APP_DEST}.new.$$"
   BACKUP="${APP_DEST}.old.$$"
@@ -76,9 +98,19 @@ if [ "$OS" = "darwin" ]; then
   fi
   mv "$STAGE" "$APP_DEST"
   rm -rf "$BACKUP"
+  if command -v xattr >/dev/null 2>&1; then
+    xattr -dr com.apple.quarantine "$APP_DEST" 2>/dev/null || true
+  fi
   ln -sf "$APP_DEST/Contents/MacOS/hs-prx" "$BIN_DIR/hs-prx"
-  echo "已安装应用：$APP_DEST"
+  if [ -L "/usr/local/bin/hs-prx" ] && [ -w "/usr/local/bin" ]; then
+    ln -sf "$APP_DEST/Contents/MacOS/hs-prx" "/usr/local/bin/hs-prx"
+  fi
+  echo "已安装/升级应用至 v${VER}：$APP_DEST"
   echo "已链接命令行：$BIN_DIR/hs-prx"
+  if [ "$WAS_RUNNING" = "1" ]; then
+    echo "正在重新启动最新版 HS-PRX v${VER}..."
+    open -n "$APP_DEST"
+  fi
 elif [ "$OS" = "linux" ]; then
   WANT_DESKTOP=0
   if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then

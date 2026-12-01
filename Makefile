@@ -1,4 +1,4 @@
-VERSION ?= 1.4.0
+VERSION ?= 1.5.0
 MACOSX_DEPLOYMENT_TARGET ?= 12.0
 LDFLAGS := -s -w -X github.com/6667084/HS-PRX/internal/app.Version=$(VERSION)
 

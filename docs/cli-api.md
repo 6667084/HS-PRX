@@ -30,7 +30,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx routing rm <whitelist\|blacklist\|block> <规则>` | 删除分流规则 |
 | `hs-prx dns get\|set [--remote ...] [--fallbacks 列表] [--direct ...] [--optimistic true\|false] [--auto-failover true\|false] [--cache-capacity 8192]` | 读写多厂商加密 DNS、乐观缓存与自动故障切换配置 |
 | `hs-prx dns probe` / `hs-prx dns fastest` | 经当前代理出口并发测速全部候选加密 DNS，或一键优选切换至最快厂商 |
-| `hs-prx update status [--json]` | 查看内核与规则集版本、来源及自动更新配置 |
+| `hs-prx update status [--json]` | 查看应用、内核与规则集版本、来源及自动更新配置 |
+| `hs-prx update app [--check]` | 检查或一键在线升级 HS-PRX 应用本体（SHA-256 校验、原地替换并自动重启） |
 | `hs-prx update core [--auto on\|off] [--interval 24]` | 立即更新 `sing-box` 内核或配置独立自动更新 |
 | `hs-prx update rules [--auto on\|off] [--interval 24]` | 立即更新 `.srs` 规则集或配置独立自动更新 |
 | `hs-prx alerts test [--critical]` | 发送测试提醒（普通系统通知或全节点故障置顶强弹窗） |
@@ -61,7 +62,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `GET /api/health-config` / `PUT /api/health-config` | 读写健康检测与故障转移阈值参数 |
 | `GET /api/alerts` / `PUT /api/alerts` / `POST /api/alerts/test` | 读写告警配置或触发测试通知/弹窗 |
 | `GET /api/alerts/permission` / `POST /api/alerts/request-permission` | 查询原生系统通知权限状态，或弹出 macOS 授权请求 / 直达系统通知设置 |
-| `GET /api/updates` / `PUT /api/updates` | 读写内核与规则独立自动更新开关与周期 |
+| `GET /api/updates` / `PUT /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期 |
+| `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用 |
 | `POST /api/updates/core` / `POST /api/updates/rules` | 立即检查并更新内核或规则集 |
 | `GET /api/daemon/status` | 查询系统级与用户级开机自启综合状态 |
 | `POST /api/daemon/install` / `POST /api/daemon/uninstall` | 安装或卸载开机自启（系统级操作自动弹出原生管理员授权窗口） |

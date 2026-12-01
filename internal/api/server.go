@@ -245,6 +245,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/updates", s.handleGetUpdates)
 	mux.HandleFunc("PUT /api/updates", s.handlePutUpdates)
+	mux.HandleFunc("GET /api/updates/app/check", s.handleCheckAppUpdate)
+	mux.HandleFunc("POST /api/updates/app/check", s.handleCheckAppUpdate)
+	mux.HandleFunc("POST /api/updates/app", s.handleRunAppUpdate)
 	mux.HandleFunc("POST /api/updates/core", s.handleRunCoreUpdate)
 	mux.HandleFunc("POST /api/updates/rules", s.handleRunRulesUpdate)
 
@@ -875,6 +878,50 @@ func (s *Server) handlePutUpdates(w http.ResponseWriter, r *http.Request) {
 		"config": saved.Updates,
 		"state":  s.engine.Updater().State(),
 	})
+}
+
+func (s *Server) handleCheckAppUpdate(w http.ResponseWriter, r *http.Request) {
+	res, err := s.engine.Updater().CheckAppUpdate(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.engine.NotifyChange()
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunAppUpdate(w http.ResponseWriter, r *http.Request) {
+	res, err := s.engine.Updater().UpdateApp(r.Context())
+	if err != nil {
+		s.engine.NotifyChange()
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	willRestart := res.Updated && s.engine.HasRestartHandler()
+	if willRestart {
+		res.Restarting = true
+		res.Message = fmt.Sprintf("HS-PRX 已升级至 v%s，正在自动重启应用…", res.Version)
+	}
+	if res.Updated {
+		c := s.engine.Config()
+		s.engine.Notifier().Emit(notify.Event{
+			Type:     notify.TypeSystem,
+			Severity: notify.SeverityInfo,
+			Title:    "HS-PRX 应用已升级",
+			Message:  res.Message,
+		}, c.Alerts)
+	}
+	s.engine.NotifyChange()
+	writeJSON(w, http.StatusOK, res)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	if willRestart {
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			s.engine.TriggerAppRestart(res)
+		}()
+	}
 }
 
 func (s *Server) handleRunCoreUpdate(w http.ResponseWriter, r *http.Request) {

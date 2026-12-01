@@ -543,6 +543,15 @@ body {
   border-color: color-mix(in srgb, var(--warn) 32%, transparent);
   color: var(--warn);
 }
+.tab-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+  margin-left: 5px;
+  vertical-align: middle;
+}
 
 /* Notification permission status banner */
 .perm-box {

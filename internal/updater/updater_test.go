@@ -240,7 +240,9 @@ func TestBundledCoreAndProxyReadyAutoUpdate(t *testing.T) {
 		func(ch []string) { rulesUpdatedCh <- ch },
 	)
 
-	mgr.NotifyProxyReady(context.Background())
+	notifyCtx, notifyCancel := context.WithCancel(context.Background())
+	defer notifyCancel()
+	mgr.NotifyProxyReady(notifyCtx)
 
 	select {
 	case v := <-coreUpdatedCh:
@@ -258,6 +260,12 @@ func TestBundledCoreAndProxyReadyAutoUpdate(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for auto rules update on proxy ready; state=%+v", mgr.State())
+	}
+
+	// Wait for the NotifyProxyReady goroutine's deferred saveState() to finish cleanly before TempDir cleanup.
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for mgr.proxyTriggerBusy.Load() && time.Now().Before(waitDeadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	st = mgr.State()

@@ -251,10 +251,15 @@ function renderAll() {
     critBar.classList.add('hidden');
   }
 
+  const us = status.update_state || {};
+  const tabDot = document.getElementById('tabSystemDot');
+  if (tabDot) tabDot.classList.toggle('hidden', !us.app_has_update);
+
   renderPorts();
   renderNodes();
   if (!routingDirty) renderRouting();
   if (!sysDirty) renderSystem();
+  renderAppUpdateCard();
   renderDNSProviders();
   if (status.notification_permission) renderNotifyPermission(status.notification_permission);
   renderEvents();
@@ -656,6 +661,42 @@ function renderSystem() {
   document.getElementById('dnsHijackChk').checked = !!dns.hijack_dns;
   document.getElementById('dnsResolveIPChk').checked = !!dns.resolve_for_ip_rules;
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${buildModeLabel(status.build_mode)}`;
+}
+
+function renderAppUpdateCard() {
+  if (!status) return;
+  const us = status.update_state || {};
+  const badge = document.getElementById('appUpdateBadge');
+  const meta = document.getElementById('appUpdateMetaLine');
+  const upgradeBtn = document.getElementById('upgradeAppBtn');
+  if (!badge || !meta || !upgradeBtn) return;
+
+  const curVer = status.version || us.app_version || '—';
+  const archNote = status.os === 'darwin' && status.arch === 'arm64' ? '纯原生 M 系列 arm64' : `${status.os}/${status.arch}`;
+
+  if (us.app_updating) {
+    badge.textContent = '正在升级…';
+    badge.className = 'pill-badge warn';
+  } else if (us.app_has_update && us.app_latest) {
+    badge.textContent = `发现新版 v${us.app_latest}`;
+    badge.className = 'pill-badge warn';
+    upgradeBtn.textContent = `一键升级至 v${us.app_latest}`;
+  } else {
+    badge.textContent = `当前 v${curVer}`;
+    badge.className = 'pill-badge ok';
+    upgradeBtn.textContent = '一键升级';
+  }
+
+  if (us.app_error) {
+    meta.textContent = `检查/升级异常：${us.app_error}`;
+  } else if (us.app_has_update && us.app_latest) {
+    meta.textContent = `当前 v${curVer}（${archNote}）→ 最新 v${us.app_latest}；点击一键升级将经 SHA-256 校验后原地替换并自动重启，配置全保留`;
+  } else {
+    const chkTime = fmtDateTime(us.app_updated_at || us.app_checked_at);
+    meta.textContent = chkTime !== '—'
+      ? `已是最新版（${archNote}）· 最近检查：${chkTime}`
+      : `当前 v${curVer}（${archNote}）· 支持经代理通道一键下载、SHA-256 校验并原地重启升级`;
+  }
 }
 
 const DEFAULT_REMOTE_DNS_PRESETS = [
@@ -1608,6 +1649,67 @@ document.getElementById('daemonUninstallBtn').addEventListener('click', async e 
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
+  }
+});
+
+document.getElementById('checkAppUpdateBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '检查中…';
+  try {
+    const res = await api('POST', '/api/updates/app/check', {});
+    toast(res.has_update
+      ? `发现新版本 HS-PRX v${res.latest_version}（当前 v${res.current_version}），点击「一键升级」即可原地升级`
+      : `当前已是最新版 HS-PRX v${res.current_version}`);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+document.getElementById('upgradeAppBtn').addEventListener('click', async e => {
+  const btn = e.target;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '下载校验中…';
+  try {
+    const res = await api('POST', '/api/updates/app', {});
+    toast(res.message || (res.updated ? `已升级至 v${res.version}` : `当前已是最新版 v${res.version}`));
+    if (res.updated && res.restarting) {
+      btn.textContent = '重启中…';
+      // Poll until the newly launched HS-PRX version comes back online, then reload the UI cleanly.
+      const targetVer = res.version;
+      const started = Date.now();
+      const poll = async () => {
+        if (Date.now() - started > 30000) {
+          btn.disabled = false;
+          btn.textContent = orig;
+          return;
+        }
+        try {
+          const st = await api('GET', '/api/status');
+          if (st && st.version === targetVer) {
+            window.location.reload();
+            return;
+          }
+        } catch {}
+        setTimeout(poll, 1000);
+      };
+      setTimeout(poll, 1500);
+      return;
+    }
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn.textContent !== '重启中…') {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
   }
 });
 

@@ -27,7 +27,7 @@
 **HS-PRX** 是一款基于 `sing-box` 内核的极简 **AnyTLS 代理网关与原生菜单栏桌面应用**（零第三方 Go 依赖，单二进制同时驱动桌面端、内嵌 Web 界面、命令行与系统开机自启服务）：
 
 - **Magpie 风格菜单栏吸附体验**：macOS 默认常驻顶部菜单栏并隐藏程序坞（Dock）图标，**点击顶部图标即可直接向下展开完整控制界面**；支持一键切换为独立窗口，也支持按需隐藏程序坞图标、顶部菜单栏图标或界面顶部状态信息。
-- **开箱即用，接入节点后自动更新**：全平台安装包均已**内置对应架构的 `sing-box` 内核与 3 套默认 `.srs` 路由规则集**，首次安装零下载直接可用；接入 AnyTLS 节点连通后，自动经本地代理通道检查并原子升级内核与规则集。
+- **应用本体 + 内核 + 规则三位一体一键升级**：支持在「设置 → HS-PRX 应用程序」中一键检测、经代理通道下载、SHA-256 校验、原地原子替换并自动重启（自动保留全部本地配置）；全平台安装包均已**内置对应架构的 `sing-box` 内核与 3 套默认 `.srs` 路由规则集**，开箱即用。
 - **真实延迟 + TCP Ping 双维测速**：一键测试每个节点的**端到端真实代理延迟**（经 AnyTLS 链路实测目标响应）与**直连服务器 TCP Ping 握手延迟**，一眼分辨网络链路质量与代理认证状态。
 - **多厂商加密 DNS 高可用与高速解析**：内置 Cloudflare / Google / Quad9 / AdGuard 4 家纯 IP DoH 候选池（免引导解析、支持 `https://` / `h3://` / `tls://`），支持经当前代理通道实测各家解析延迟与一键优选最快厂商；主厂商故障自动切换备选，并默认启用 RFC 8767 乐观缓存（8192 条，命中 0ms 瞬回）。
 - **macOS / Linux 原生系统通知与权限引导**：macOS 接入原生 `UserNotifications.framework`，首次启动自动请求系统通知授权、支持前台横幅与高优先级强提醒；Linux 接入 Freedesktop 原生通知中心。
@@ -47,27 +47,27 @@
 
 前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 下载对应系统的原生安装包（所有安装包均附带 `SHA256SUMS.txt` 校验文件，并内置 `sing-box` 内核与默认规则集）：
 
-> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.4.0-macos-arm64.dmg`** —— 主程序与内置 `sing-box` 均为纯原生 `arm64` 单架构二进制，不含 x86_64 冗余切片、零 Rosetta 2、体积减半，冷启动与常驻运行效率最高。
+> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.5.0-macos-arm64.dmg`** —— 主程序与内置 `sing-box` 均为纯原生 `arm64` 单架构二进制，不含 x86_64 冗余切片、零 Rosetta 2、体积减半，冷启动与常驻运行效率最高。
 
 | 系统与硬件 | 推荐安装包 | 说明 |
 |---|---|---|
-| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.4.0-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
-| **macOS · Intel 芯片** | `HS-PRX-1.4.0-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
-| **macOS · 通用版 / 一键含命令行** | `HS-PRX-1.4.0-macos-universal.dmg` / `.pkg` | 跨架构分发用通用包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
-| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.4.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 内置内核与规则 + 桌面图标 + 命令行 + systemd 服务 |
-| **Debian / Ubuntu 服务器版** | `hs-prx_1.4.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖 + 内置内核与规则 + systemd 服务，适合云服务器与无头环境 |
-| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.4.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含内置内核与规则、应用菜单入口、图标与 systemd 服务） |
-| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.4.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，含内置内核与规则，零图形库依赖 |
+| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.5.0-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
+| **macOS · Intel 芯片** | `HS-PRX-1.5.0-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
+| **macOS · 通用版 / 一键含命令行** | `HS-PRX-1.5.0-macos-universal.dmg` / `.pkg` | 跨架构分发用通用包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
+| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.5.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 内置内核与规则 + 桌面图标 + 命令行 + systemd 服务 |
+| **Debian / Ubuntu 服务器版** | `hs-prx_1.5.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖 + 内置内核与规则 + systemd 服务，适合云服务器与无头环境 |
+| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.5.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含内置内核与规则、应用菜单入口、图标与 systemd 服务） |
+| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.5.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，含内置内核与规则，零图形库依赖 |
 
-> 详细安装步骤、macOS 首次放行说明、校验与卸载方法请参阅 **[安装与卸载指南](docs/install.md)**。
+> 详细安装步骤、旧版本升级方式、macOS 首次放行说明、校验与卸载方法请参阅 **[安装与卸载指南](docs/install.md)**。
 
-### 一键脚本安装（自动按芯片架构下载纯原生包）
+### 一键安装或从旧版本原地升级（自动按芯片架构下载纯原生包）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.sh | sh
 ```
 
-> 在 M 系列芯片 Mac 上，脚本会自动匹配并安装纯原生 `darwin-arm64` 应用包（非通用胖二进制），同时链接 `hs-prx` 命令行。
+> 在 M 系列芯片 Mac 上，脚本会自动下载纯原生 `darwin-arm64` 应用包并做 SHA-256 校验；如本机正在运行旧版 `HS-PRX.app`，会自动安全停止、原地替换为最新版并重新启动，**所有节点、端口与分流配置 100% 保留**。升级至 `v1.5.0` 后，后续版本可直接在软件 **设置 → HS-PRX 应用程序 → 一键升级** 完成。
 
 ---
 
@@ -133,7 +133,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 ### 方式一：图形桌面端（推荐）
 
 1. **安装并启动（开箱即用）**：
-   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.4.0-macos-arm64.dmg`**，拖入「应用程序」打开（Intel Mac 下载 `amd64.dmg`）。
+   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.5.0-macos-arm64.dmg`**，拖入「应用程序」打开（Intel Mac 下载 `amd64.dmg`）。
    - **Linux**：安装 `.deb` 或 `.rpm` 桌面包，从应用菜单启动 **HS-PRX**（或终端执行 `hs-prx`）。
    - 启动后图标吸附在顶部菜单栏，**点击顶部图标即可直接展开完整界面**；程序已内置 `sing-box` 内核与 3 套 `.srs` 规则集，无需先下载即可直接运行。
 2. **导入节点并测速**：切到 **节点** 页 → 点击 **导入链接 / 订阅** → 粘贴一个或多个 `anytls://...` 链接 → 选择绑定到 `默认端口 (:23333)` → 点击 **立即导入** → 点击 **全部测速** 同时查看每个节点的**真实延迟**与 **TCP Ping**。节点连通后会自动检查并保持内核与规则集最新。

@@ -1,0 +1,804 @@
+package updater
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/6667084/HS-PRX/internal/singbox"
+)
+
+type AppCheckResult struct {
+	CurrentVersion string `json:"current_version"`
+	LatestVersion  string `json:"latest_version"`
+	HasUpdate      bool   `json:"has_update"`
+	AssetName      string `json:"asset_name,omitempty"`
+	ReleaseURL     string `json:"release_url,omitempty"`
+}
+
+type AppResult struct {
+	Updated        bool   `json:"updated"`
+	CurrentVersion string `json:"current_version"`
+	Version        string `json:"version"`
+	TargetKind     string `json:"target_kind,omitempty"`
+	TargetPath     string `json:"target_path,omitempty"`
+	Restarting     bool   `json:"restarting"`
+	Message        string `json:"message"`
+}
+
+type appInstallTarget struct {
+	kind    string // "macos_app" | "binary"
+	path    string // e.g. /Applications/HS-PRX.app or /usr/local/bin/hs-prx
+	exePath string // executable path inside bundle or direct binary path
+}
+
+// SetAppInfo registers the running HS-PRX version and build mode ("desktop" | "headless" | "cli").
+func (m *Manager) SetAppInfo(version, buildMode string) {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	m.mu.Lock()
+	m.appCurrentVersion = v
+	m.appBuildMode = strings.TrimSpace(buildMode)
+	m.state.AppVersion = v
+	if m.state.AppLatest != "" && v != "" {
+		m.state.AppHasUpdate = singbox.CompareVersions(m.state.AppLatest, v) > 0
+	} else {
+		m.state.AppHasUpdate = false
+	}
+	m.mu.Unlock()
+}
+
+// SetAppUpdateFoundCallback registers an optional notification callback invoked once per newly discovered app version.
+func (m *Manager) SetAppUpdateFoundCallback(fn func(latest, releaseURL string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onAppUpdateFound = fn
+}
+
+// SetAppReleaseEndpoint overrides the HS-PRX GitHub release API URL and install target (used in unit tests).
+func (m *Manager) SetAppReleaseEndpoint(apiURL, targetOverride string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if apiURL != "" {
+		m.appReleaseAPIURL = apiURL
+	}
+	if targetOverride != "" {
+		m.appInstallTargetOverride = targetOverride
+	}
+}
+
+func selectAppAssetName(ver, goos, goarch, buildMode string) (string, error) {
+	ver = strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	switch goos {
+	case "darwin":
+		if goarch != "arm64" && goarch != "amd64" {
+			return "", fmt.Errorf("不支持的 macOS 架构：%s", goarch)
+		}
+		return fmt.Sprintf("hs-prx-%s-darwin-%s.tar.gz", ver, goarch), nil
+	case "linux":
+		if goarch != "arm64" && goarch != "amd64" {
+			return "", fmt.Errorf("不支持的 Linux 架构：%s", goarch)
+		}
+		if buildMode == "desktop" {
+			return fmt.Sprintf("hs-prx-%s-linux-%s-desktop.tar.gz", ver, goarch), nil
+		}
+		return fmt.Sprintf("hs-prx-%s-linux-%s.tar.gz", ver, goarch), nil
+	default:
+		return "", fmt.Errorf("当前操作系统 %s 暂不支持在线自更新", goos)
+	}
+}
+
+// CheckAppUpdate queries the latest HS-PRX GitHub Release (routing via active proxy when online)
+// without modifying disk or restarting the application.
+func (m *Manager) CheckAppUpdate(ctx context.Context) (AppCheckResult, error) {
+	m.mu.RLock()
+	apiURL := m.appReleaseAPIURL
+	curVer := m.appCurrentVersion
+	buildMode := m.appBuildMode
+	m.mu.RUnlock()
+
+	rel, err := m.fetchLatestRelease(ctx, apiURL)
+	if err != nil {
+		m.mu.Lock()
+		m.state.AppError = err.Error()
+		m.lastAppFail = time.Now()
+		m.mu.Unlock()
+		m.saveState()
+		return AppCheckResult{}, err
+	}
+
+	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	hasUpdate := curVer != "" && singbox.CompareVersions(latest, curVer) > 0
+	assetName, _ := selectAppAssetName(latest, runtime.GOOS, runtime.GOARCH, buildMode)
+	releaseURL := strings.TrimSpace(rel.HTMLURL)
+	if releaseURL == "" {
+		releaseURL = "https://github.com/6667084/HS-PRX/releases/tag/" + rel.TagName
+	}
+
+	var notifyCB func(string, string)
+	m.mu.Lock()
+	m.state.AppVersion = curVer
+	m.state.AppLatest = latest
+	m.state.AppHasUpdate = hasUpdate
+	m.state.AppReleaseURL = releaseURL
+	m.state.AppCheckedAt = time.Now()
+	m.state.AppError = ""
+	m.lastAppFail = time.Time{}
+	if hasUpdate && m.lastNotifiedAppVer != latest && m.onAppUpdateFound != nil {
+		m.lastNotifiedAppVer = latest
+		notifyCB = m.onAppUpdateFound
+	}
+	m.mu.Unlock()
+	m.saveState()
+
+	if notifyCB != nil {
+		go notifyCB(latest, releaseURL)
+	}
+
+	return AppCheckResult{
+		CurrentVersion: curVer,
+		LatestVersion:  latest,
+		HasUpdate:      hasUpdate,
+		AssetName:      assetName,
+		ReleaseURL:     releaseURL,
+	}, nil
+}
+
+// UpdateApp checks, downloads, SHA-256 verifies, validates, and atomically installs the latest HS-PRX release.
+// Caller is responsible for triggering graceful restart when res.Updated is true.
+func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
+	m.appOpMu.Lock()
+	defer m.appOpMu.Unlock()
+
+	if err := m.paths.Ensure(); err != nil {
+		return AppResult{}, err
+	}
+
+	m.mu.Lock()
+	m.state.AppUpdating = true
+	m.state.AppError = ""
+	apiURL := m.appReleaseAPIURL
+	curVer := m.appCurrentVersion
+	buildMode := m.appBuildMode
+	m.mu.Unlock()
+
+	succeeded := false
+	defer func() {
+		m.mu.Lock()
+		m.state.AppUpdating = false
+		if succeeded {
+			m.state.AppCheckedAt = time.Now()
+			m.lastAppFail = time.Time{}
+		} else {
+			m.lastAppFail = time.Now()
+		}
+		m.mu.Unlock()
+		m.saveState()
+	}()
+
+	rel, err := m.fetchLatestRelease(ctx, apiURL)
+	if err != nil {
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	releaseURL := strings.TrimSpace(rel.HTMLURL)
+	if releaseURL == "" {
+		releaseURL = "https://github.com/6667084/HS-PRX/releases/tag/" + rel.TagName
+	}
+
+	m.mu.Lock()
+	m.state.AppVersion = curVer
+	m.state.AppLatest = latest
+	m.state.AppReleaseURL = releaseURL
+	m.mu.Unlock()
+
+	if curVer != "" && singbox.CompareVersions(curVer, latest) >= 0 {
+		m.mu.Lock()
+		m.state.AppHasUpdate = false
+		m.state.AppError = ""
+		m.mu.Unlock()
+		succeeded = true
+		return AppResult{
+			Updated:        false,
+			CurrentVersion: curVer,
+			Version:        curVer,
+			Message:        fmt.Sprintf("当前已是最新版 HS-PRX v%s", curVer),
+		}, nil
+	}
+
+	assetName, err := selectAppAssetName(latest, runtime.GOOS, runtime.GOARCH, buildMode)
+	if err != nil {
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	var officialURL, expectedDigest, sumsURL string
+	for _, a := range rel.Assets {
+		switch a.Name {
+		case assetName:
+			officialURL = a.BrowserDownloadURL
+			expectedDigest = strings.TrimSpace(a.Digest)
+		case "SHA256SUMS.txt":
+			sumsURL = a.BrowserDownloadURL
+		}
+	}
+	if officialURL == "" {
+		err := fmt.Errorf("发布版本 %s 缺少当前平台安装包 %s", rel.TagName, assetName)
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	wantSHA256, err := m.resolveExpectedSHA256(ctx, assetName, expectedDigest, sumsURL)
+	if err != nil {
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	mirrorPrefix := ""
+	if m.getConfig != nil {
+		mirrorPrefix = strings.TrimSpace(m.getConfig().Updates.GitHubMirror)
+	}
+	if mirrorPrefix != "" && wantSHA256 == "" {
+		err := errors.New("官方未提供 SHA-256 校验摘要，出于安全原因拒绝通过镜像下载应用更新包")
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+	mirrorURL := applyMirrorPrefix(officialURL, mirrorPrefix)
+
+	archiveBytes, err := m.downloadWithFallback(ctx, officialURL, mirrorURL, 160<<20)
+	if err != nil {
+		err = fmt.Errorf("下载 HS-PRX v%s 更新包失败：%w", latest, err)
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	if wantSHA256 != "" {
+		sum := sha256.Sum256(archiveBytes)
+		got := hex.EncodeToString(sum[:])
+		if !strings.EqualFold(got, wantSHA256) {
+			err := fmt.Errorf("HS-PRX 更新包 SHA-256 校验不匹配（实得 %s，期望 %s）", got, wantSHA256)
+			m.setAppErr(err)
+			return AppResult{}, err
+		}
+	}
+
+	stageRoot, err := os.MkdirTemp(m.paths.DataDir, ".app-update-*")
+	if err != nil {
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+	defer os.RemoveAll(stageRoot)
+
+	if err := extractTarGzSafe(archiveBytes, stageRoot); err != nil {
+		err = fmt.Errorf("解压更新包失败：%w", err)
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	target, err := m.resolveAppInstallTarget()
+	if err != nil {
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	if err := verifyStagedApp(ctx, stageRoot, latest); err != nil {
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	if err := installStagedApp(stageRoot, target); err != nil {
+		m.setAppErr(err)
+		return AppResult{}, err
+	}
+
+	m.mu.Lock()
+	m.state.AppVersion = latest
+	m.state.AppLatest = latest
+	m.state.AppHasUpdate = false
+	m.state.AppUpdatedAt = time.Now()
+	m.state.AppError = ""
+	m.mu.Unlock()
+	succeeded = true
+	m.saveState()
+
+	return AppResult{
+		Updated:        true,
+		CurrentVersion: curVer,
+		Version:        latest,
+		TargetKind:     target.kind,
+		TargetPath:     target.path,
+		Message:        fmt.Sprintf("HS-PRX 已升级至 v%s（SHA-256 校验通过）", latest),
+	}, nil
+}
+
+func (m *Manager) resolveExpectedSHA256(ctx context.Context, assetName, digestField, sumsURL string) (string, error) {
+	if strings.HasPrefix(digestField, "sha256:") {
+		h := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(digestField, "sha256:")))
+		if len(h) == 64 {
+			return h, nil
+		}
+	}
+	if sumsURL == "" {
+		return "", nil
+	}
+	data, err := m.downloadWithFallback(ctx, sumsURL, m.applyMirror(sumsURL), 1<<20)
+	if err != nil {
+		return "", fmt.Errorf("下载 SHA256SUMS.txt 校验清单失败：%w", err)
+	}
+	h := parseSHA256Sums(data, assetName)
+	if h == "" {
+		return "", fmt.Errorf("SHA256SUMS.txt 中未找到 %s 的校验记录", assetName)
+	}
+	return h, nil
+}
+
+func parseSHA256Sums(data []byte, assetName string) string {
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if name == assetName && len(fields[0]) == 64 {
+			return strings.ToLower(fields[0])
+		}
+	}
+	return ""
+}
+
+func extractTarGzSafe(archiveBytes []byte, destDir string) error {
+	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+
+	const maxTotal int64 = 256 << 20
+	const maxFile int64 = 160 << 20
+	var totalWritten int64
+
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+
+	tr := tar.NewReader(io.LimitReader(gz, maxTotal))
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+
+		cleanName := filepath.Clean(hdr.Name)
+		if cleanName == "." || cleanName == "" {
+			continue
+		}
+		if filepath.IsAbs(cleanName) || strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) || cleanName == ".." {
+			return fmt.Errorf("更新包包含非法路径：%s", hdr.Name)
+		}
+
+		targetPath := filepath.Join(absDest, cleanName)
+		rel, err := filepath.Rel(absDest, targetPath)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return fmt.Errorf("更新包路径越界：%s", hdr.Name)
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(targetPath, os.FileMode(hdr.Mode)&0o755|0o700); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if hdr.Size > maxFile {
+				return fmt.Errorf("更新包内单文件过大：%s", hdr.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0o755)
+			if err != nil {
+				return err
+			}
+			n, copyErr := io.Copy(f, io.LimitReader(tr, maxFile+1))
+			closeErr := f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			if n > maxFile {
+				return fmt.Errorf("更新包内文件超出大小上限：%s", hdr.Name)
+			}
+			totalWritten += n
+			if totalWritten > maxTotal {
+				return errors.New("更新包解压总大小超出限制")
+			}
+		case tar.TypeSymlink:
+			linkTarget := hdr.Linkname
+			if filepath.IsAbs(linkTarget) {
+				return fmt.Errorf("更新包包含非法绝对符号链接：%s -> %s", hdr.Name, linkTarget)
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(targetPath), linkTarget))
+			relLink, err := filepath.Rel(absDest, resolved)
+			if err != nil || strings.HasPrefix(relLink, "..") {
+				return fmt.Errorf("更新包符号链接越界：%s -> %s", hdr.Name, linkTarget)
+			}
+			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(targetPath)
+			if err := os.Symlink(linkTarget, targetPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) resolveAppInstallTarget() (appInstallTarget, error) {
+	m.mu.RLock()
+	override := strings.TrimSpace(m.appInstallTargetOverride)
+	m.mu.RUnlock()
+
+	if override != "" {
+		if runtime.GOOS == "darwin" && strings.HasSuffix(strings.ToLower(override), ".app") {
+			return appInstallTarget{
+				kind:    "macos_app",
+				path:    override,
+				exePath: filepath.Join(override, "Contents", "MacOS", "hs-prx"),
+			}, nil
+		}
+		return appInstallTarget{
+			kind:    "binary",
+			path:    override,
+			exePath: override,
+		}, nil
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		return appInstallTarget{}, fmt.Errorf("无法定位当前程序路径：%w", err)
+	}
+	if realExe, err := filepath.EvalSymlinks(exe); err == nil && realExe != "" {
+		exe = realExe
+	}
+
+	if runtime.GOOS == "darwin" {
+		const marker = ".app/Contents/MacOS/"
+		if idx := strings.Index(exe, marker); idx > 0 {
+			appBundle := exe[:idx+4] // includes ".app"
+			return appInstallTarget{
+				kind:    "macos_app",
+				path:    appBundle,
+				exePath: filepath.Join(appBundle, "Contents", "MacOS", "hs-prx"),
+			}, nil
+		}
+	}
+
+	return appInstallTarget{
+		kind:    "binary",
+		path:    exe,
+		exePath: exe,
+	}, nil
+}
+
+func verifyStagedApp(ctx context.Context, stageRoot, expectedVer string) error {
+	var binPath string
+	if runtime.GOOS == "darwin" {
+		appPath := filepath.Join(stageRoot, "HS-PRX.app")
+		binPath = filepath.Join(appPath, "Contents", "MacOS", "hs-prx")
+		if _, err := os.Stat(binPath); err != nil {
+			return errors.New("更新包缺少 HS-PRX.app/Contents/MacOS/hs-prx")
+		}
+		if xattrPath, err := exec.LookPath("xattr"); err == nil {
+			_ = exec.Command(xattrPath, "-dr", "com.apple.quarantine", appPath).Run()
+		}
+	} else {
+		binPath = filepath.Join(stageRoot, "hs-prx")
+		if _, err := os.Stat(binPath); err != nil {
+			return errors.New("更新包缺少 hs-prx 主程序")
+		}
+	}
+	_ = os.Chmod(binPath, 0o755)
+
+	vCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(vCtx, binPath, "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("新版本程序预校验失败：%v（%s）", err, strings.TrimSpace(string(out)))
+	}
+	text := strings.TrimSpace(string(out))
+	if expectedVer != "" && !strings.Contains(text, expectedVer) {
+		return fmt.Errorf("新版本程序版本号不匹配：输出 %q，期望包含 %q", text, expectedVer)
+	}
+	return nil
+}
+
+func installStagedApp(stageRoot string, target appInstallTarget) error {
+	if runtime.GOOS == "darwin" && target.kind == "macos_app" {
+		srcApp := filepath.Join(stageRoot, "HS-PRX.app")
+		return installMacOSAppBundle(srcApp, target.path)
+	}
+
+	var srcBin string
+	if runtime.GOOS == "darwin" {
+		srcBin = filepath.Join(stageRoot, "HS-PRX.app", "Contents", "MacOS", "hs-prx")
+	} else {
+		srcBin = filepath.Join(stageRoot, "hs-prx")
+	}
+	if err := installBinaryAtomic(srcBin, target.path); err != nil {
+		return err
+	}
+
+	// On Linux, also refresh sibling bundled sing-box & .srs rules if the install directory is writable.
+	if runtime.GOOS == "linux" {
+		prefixDir := filepath.Dir(filepath.Dir(target.path))
+		stagedCore := filepath.Join(stageRoot, "sing-box")
+		if _, err := os.Stat(stagedCore); err == nil {
+			coreDest := filepath.Join(prefixDir, "lib", "hs-prx", "sing-box")
+			if _, statErr := os.Stat(filepath.Dir(coreDest)); statErr == nil {
+				_ = installBinaryAtomicNoElevate(stagedCore, coreDest)
+			}
+		}
+		stagedRulesDir := filepath.Join(stageRoot, "rules")
+		if entries, err := os.ReadDir(stagedRulesDir); err == nil {
+			rulesDestDir := filepath.Join(prefixDir, "share", "hs-prx", "rules")
+			if _, statErr := os.Stat(rulesDestDir); statErr == nil {
+				for _, e := range entries {
+					if e.IsDir() || !strings.HasSuffix(e.Name(), ".srs") {
+						continue
+					}
+					if b, rerr := os.ReadFile(filepath.Join(stagedRulesDir, e.Name())); rerr == nil {
+						_ = writeAtomicBytes(filepath.Join(rulesDestDir, e.Name()), b, 0o644)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func installMacOSAppBundle(srcApp, destApp string) error {
+	parent := filepath.Dir(destApp)
+	base := filepath.Base(destApp)
+	ts := time.Now().UnixNano()
+	stagedNext := filepath.Join(parent, fmt.Sprintf(".%s.new.%d", base, ts))
+	backupOld := filepath.Join(parent, fmt.Sprintf(".%s.old.%d", base, ts))
+
+	// Attempt direct non-privileged atomic swap first (succeeds when /Applications/HS-PRX.app is user-writable).
+	directErr := func() error {
+		if err := moveOrCopyDir(srcApp, stagedNext); err != nil {
+			return err
+		}
+		hadExisting := false
+		if _, err := os.Stat(destApp); err == nil {
+			hadExisting = true
+			if err := os.Rename(destApp, backupOld); err != nil {
+				_ = os.RemoveAll(stagedNext)
+				return err
+			}
+		}
+		if err := os.Rename(stagedNext, destApp); err != nil {
+			if hadExisting {
+				_ = os.Rename(backupOld, destApp)
+			}
+			_ = os.RemoveAll(stagedNext)
+			return err
+		}
+		if hadExisting {
+			_ = os.RemoveAll(backupOld)
+		}
+		return nil
+	}()
+
+	if directErr != nil {
+		if !isPermissionErr(directErr) {
+			return fmt.Errorf("替换 %s 失败：%w", destApp, directErr)
+		}
+		// Automatically request macOS administrator authorization via native Touch ID / password sheet.
+		if err := runMacOSPrivilegedSwap(srcApp, destApp, stagedNext, backupOld); err != nil {
+			return err
+		}
+	}
+
+	if xattrPath, err := exec.LookPath("xattr"); err == nil {
+		_ = exec.Command(xattrPath, "-dr", "com.apple.quarantine", destApp).Run()
+	}
+	lsreg := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+	if _, err := os.Stat(lsreg); err == nil {
+		_ = exec.Command(lsreg, "-f", destApp).Run()
+	}
+	return nil
+}
+
+func runMacOSPrivilegedSwap(srcApp, destApp, stagedNext, backupOld string) error {
+	shellCmd := fmt.Sprintf(
+		"set -e; rm -rf %s %s; /bin/cp -Rp %s %s; if [ -d %s ]; then /bin/mv %s %s; fi; if ! /bin/mv %s %s; then if [ -d %s ]; then /bin/mv %s %s; fi; rm -rf %s; exit 1; fi; rm -rf %s; /usr/bin/xattr -dr com.apple.quarantine %s 2>/dev/null || true",
+		shellQuote(stagedNext), shellQuote(backupOld),
+		shellQuote(srcApp), shellQuote(stagedNext),
+		shellQuote(destApp), shellQuote(destApp), shellQuote(backupOld),
+		shellQuote(stagedNext), shellQuote(destApp),
+		shellQuote(backupOld), shellQuote(backupOld), shellQuote(destApp),
+		shellQuote(stagedNext), shellQuote(backupOld),
+		shellQuote(destApp),
+	)
+	script := `on run argv
+do shell script (item 1 of argv) with prompt "HS-PRX 需要管理员权限以更新应用程序目录中的最新版本。" with administrator privileges
+end run`
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "osascript", "-e", script, shellCmd).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "-128") || strings.Contains(low, "user canceled") || strings.Contains(msg, "已取消") {
+			return errors.New("已取消管理员授权，本次应用升级未执行")
+		}
+		if msg != "" {
+			return fmt.Errorf("管理员授权更新失败：%s", msg)
+		}
+		return fmt.Errorf("管理员授权更新失败：%w", err)
+	}
+	return nil
+}
+
+func installBinaryAtomic(srcBin, destBin string) error {
+	err := installBinaryAtomicNoElevate(srcBin, destBin)
+	if err == nil {
+		return nil
+	}
+	if !isPermissionErr(err) {
+		return fmt.Errorf("替换程序 %s 失败：%w", destBin, err)
+	}
+	if runtime.GOOS == "linux" && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "") {
+		if pkexecPath, lookErr := exec.LookPath("pkexec"); lookErr == nil {
+			tmpNext := fmt.Sprintf("%s.new.%d", destBin, time.Now().UnixNano())
+			cmdStr := fmt.Sprintf("set -e; install -m 0755 %s %s && mv -f %s %s",
+				shellQuote(srcBin), shellQuote(tmpNext), shellQuote(tmpNext), shellQuote(destBin))
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			out, perr := exec.CommandContext(ctx, pkexecPath, "/bin/sh", "-c", cmdStr).CombinedOutput()
+			if perr == nil {
+				return nil
+			}
+			msg := strings.TrimSpace(string(out))
+			if strings.Contains(strings.ToLower(msg), "dismissed") || strings.Contains(strings.ToLower(msg), "cancel") {
+				return errors.New("已取消管理员授权，本次应用升级未执行")
+			}
+			return fmt.Errorf("管理员授权更新失败：%s", msg)
+		}
+	}
+	return fmt.Errorf("当前用户无权写入 %s，请使用 sudo hs-prx update app 完成升级", destBin)
+}
+
+func installBinaryAtomicNoElevate(srcBin, destBin string) error {
+	data, err := os.ReadFile(srcBin)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomicBytes(destBin, data, 0o755); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(destBin))
+	return nil
+}
+
+func moveOrCopyDir(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	// Cross-filesystem fallback (EXDEV): preserve permissions and symlinks via copy.
+	return copyDirRecursive(src, dst)
+}
+
+func copyDirRecursive(src, dst string) error {
+	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if info.Mode()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(link, target)
+		}
+		if info.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			_ = out.Close()
+			return err
+		}
+		return out.Close()
+	})
+}
+
+func isPermissionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS)
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (m *Manager) setAppErr(err error) {
+	m.mu.Lock()
+	m.state.AppError = err.Error()
+	m.mu.Unlock()
+}
+
+// SpawnRelaunchHelper spawns a detached shell helper that waits for the current PID to exit cleanly
+// and then launches the upgraded HS-PRX app or binary. When running under systemd or a LaunchDaemon
+// (KeepAlive=true), no helper is spawned so the service supervisor restarts the new binary cleanly.
+func SpawnRelaunchHelper(targetKind, targetPath string, origArgs []string) error {
+	// If running under systemd service manager or macOS LaunchDaemon/LaunchAgent, exiting cleanly
+	// causes the OS service manager (KeepAlive/Restart=always) to start the updated binary automatically.
+	if os.Getenv("INVOCATION_ID") != "" {
+		return nil
+	}
+	if svc := os.Getenv("XPC_SERVICE_NAME"); svc != "" && strings.Contains(svc, "io.hsprx.daemon") {
+		return nil
+	}
+
+	pid := os.Getpid()
+	var launchCmd string
+	if runtime.GOOS == "darwin" && targetKind == "macos_app" {
+		launchCmd = fmt.Sprintf("/usr/bin/open -n %s", shellQuote(targetPath))
+	} else {
+		parts := make([]string, 0, 1+len(origArgs))
+		parts = append(parts, shellQuote(targetPath))
+		for _, a := range origArgs {
+			parts = append(parts, shellQuote(a))
+		}
+		launchCmd = "exec " + strings.Join(parts, " ")
+	}
+
+	script := fmt.Sprintf(
+		"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 60 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.3; %s >/dev/null 2>&1 &",
+		pid, launchCmd,
+	)
+	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd.Start()
+}

@@ -48,6 +48,14 @@ var DefaultRuleSources = []RuleSource{
 }
 
 type State struct {
+	AppVersion     string            `json:"app_version,omitempty"`
+	AppLatest      string            `json:"app_latest,omitempty"`
+	AppHasUpdate   bool              `json:"app_has_update"`
+	AppReleaseURL  string            `json:"app_release_url,omitempty"`
+	AppCheckedAt   time.Time         `json:"app_checked_at,omitempty"`
+	AppUpdatedAt   time.Time         `json:"app_updated_at,omitempty"`
+	AppError       string            `json:"app_error,omitempty"`
+	AppUpdating    bool              `json:"app_updating"`
 	CoreVersion    string            `json:"core_version,omitempty"`
 	CoreSource     string            `json:"core_source,omitempty"`
 	CoreLatest     string            `json:"core_latest,omitempty"`
@@ -86,26 +94,34 @@ type RulesResult struct {
 }
 
 type Manager struct {
-	mu                sync.RWMutex
-	saveMu            sync.Mutex
-	paths             config.Paths
-	state             State
-	httpClient        *http.Client
-	getConfig         func() config.Config
-	proxyProvider     func() (*url.URL, bool)
-	onCoreUpdated     func(version string)
-	onRulesUpdated    func(changed []string)
-	ruleSources       []RuleSource
-	releaseAPIURL     string
-	lastCoreFail      time.Time
-	lastRulesFail     time.Time
-	proxyTriggerDelay time.Duration
+	mu                       sync.RWMutex
+	saveMu                   sync.Mutex
+	paths                    config.Paths
+	state                    State
+	httpClient               *http.Client
+	getConfig                func() config.Config
+	proxyProvider            func() (*url.URL, bool)
+	onCoreUpdated            func(version string)
+	onRulesUpdated           func(changed []string)
+	onAppUpdateFound         func(latest, releaseURL string)
+	ruleSources              []RuleSource
+	releaseAPIURL            string
+	appReleaseAPIURL         string
+	appCurrentVersion        string
+	appBuildMode             string
+	appInstallTargetOverride string
+	lastCoreFail             time.Time
+	lastRulesFail            time.Time
+	lastAppFail              time.Time
+	lastNotifiedAppVer       string
+	proxyTriggerDelay        time.Duration
 
 	proxyTriggerBusy atomic.Bool
 	schedMu          sync.Mutex
 	schedCancel      context.CancelFunc
 	coreOpMu         sync.Mutex
 	rulesOpMu        sync.Mutex
+	appOpMu          sync.Mutex
 }
 
 func NewManager(paths config.Paths, getConfig func() config.Config) *Manager {
@@ -115,6 +131,7 @@ func NewManager(paths config.Paths, getConfig func() config.Config) *Manager {
 		httpClient:        &http.Client{Timeout: 90 * time.Second},
 		ruleSources:       DefaultRuleSources,
 		releaseAPIURL:     "https://api.github.com/repos/SagerNet/sing-box/releases/latest",
+		appReleaseAPIURL:  "https://api.github.com/repos/6667084/HS-PRX/releases/latest",
 		proxyTriggerDelay: 1200 * time.Millisecond,
 		state: State{
 			RulesHashes: map[string]string{},
@@ -214,6 +231,7 @@ func (m *Manager) NotifyProxyReady(ctx context.Context) {
 	m.mu.Lock()
 	m.lastCoreFail = time.Time{}
 	m.lastRulesFail = time.Time{}
+	m.lastAppFail = time.Time{}
 	delay := m.proxyTriggerDelay
 	m.mu.Unlock()
 
@@ -262,6 +280,8 @@ func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 	ruleCount := len(m.ruleSources)
 	lastCoreFail := m.lastCoreFail
 	lastRulesFail := m.lastRulesFail
+	lastAppFail := m.lastAppFail
+	hasAppVer := m.appCurrentVersion != ""
 	m.mu.RUnlock()
 
 	// When bundled core & all rule-sets are already installed and no proxy node is online yet
@@ -274,6 +294,12 @@ func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 	}
 
 	const failRetryBackoff = 30 * time.Minute
+
+	if hasAppVer && time.Since(lastAppFail) >= failRetryBackoff {
+		if st.AppCheckedAt.IsZero() || time.Since(st.AppCheckedAt) >= 24*time.Hour {
+			_, _ = m.CheckAppUpdate(ctx)
+		}
+	}
 
 	if cfg.Updates.RulesAutoUpdate && time.Since(lastRulesFail) >= failRetryBackoff {
 		interval := time.Duration(cfg.Updates.RulesIntervalHours) * time.Hour
@@ -572,6 +598,7 @@ func (m *Manager) UpdateRules(ctx context.Context) (RulesResult, error) {
 
 type ghRelease struct {
 	TagName string `json:"tag_name"`
+	HTMLURL string `json:"html_url"`
 	Assets  []struct {
 		Name               string `json:"name"`
 		BrowserDownloadURL string `json:"browser_download_url"`
@@ -582,7 +609,7 @@ type ghRelease struct {
 func (m *Manager) fetchLatestRelease(ctx context.Context, apiURL string) (ghRelease, error) {
 	data, err := m.downloadWithFallback(ctx, apiURL, apiURL, 4<<20)
 	if err != nil {
-		return ghRelease{}, fmt.Errorf("查询 sing-box 最新版本失败：%w", err)
+		return ghRelease{}, fmt.Errorf("查询最新版本失败：%w", err)
 	}
 	var rel ghRelease
 	if err := json.Unmarshal(data, &rel); err != nil {
@@ -685,7 +712,7 @@ func (m *Manager) downloadBytesWithClient(ctx context.Context, cl *http.Client, 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HS-PRX/1.4")
+	req.Header.Set("User-Agent", "HS-PRX/1.5")
 	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, err
@@ -801,6 +828,7 @@ func (m *Manager) loadState() {
 	}
 	var st State
 	if err := json.Unmarshal(data, &st); err == nil {
+		st.AppUpdating = false
 		st.CoreUpdating = false
 		st.RulesUpdating = false
 		if st.RulesHashes == nil {

@@ -199,6 +199,7 @@ func cmdApp(ctx *cliContext, args []string) int {
 		fmt.Fprintln(os.Stderr, "当前环境不支持图形桌面界面，自动切换为后台服务模式...")
 		return cmdServe(ctx, args)
 	}
+	app.BuildMode = "desktop"
 
 	lock, eng, srv, uiURL, attached, err := startOrAttachRuntime(ctx, *listen, true)
 	if err != nil {
@@ -211,6 +212,13 @@ func cmdApp(ctx *cliContext, args []string) int {
 	if !attached && srv != nil {
 		apiBase = srv.URL()
 		apiTok = strings.TrimSpace(eng.Config().API.Token)
+	}
+
+	if !attached && eng != nil {
+		eng.SetRestartHandler(func(res updater.AppResult) {
+			_ = updater.SpawnRelaunchHelper(res.TargetKind, res.TargetPath, os.Args[1:])
+			desktop.Quit()
+		})
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -290,10 +298,22 @@ func cmdServe(ctx *cliContext, args []string) int {
 	}
 	defer lock.Release()
 
+	restartCh := make(chan struct{}, 1)
+	eng.SetRestartHandler(func(res updater.AppResult) {
+		_ = updater.SpawnRelaunchHelper(res.TargetKind, res.TargetPath, os.Args[1:])
+		select {
+		case restartCh <- struct{}{}:
+		default:
+		}
+	})
+
 	// Never log API tokens to stdout/stderr or launchd logs.
 	fmt.Printf("HS-PRX v%s 已启动，管理界面与 API 地址：%s\n", app.Version, srv.URL())
 
-	<-sigCh
+	select {
+	case <-sigCh:
+	case <-restartCh:
+	}
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1279,8 +1299,73 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 	}
 
 	target := args[0]
+	if target == "app" {
+		fs := flag.NewFlagSet("update app", flag.ContinueOnError)
+		checkOnly := fs.Bool("check", false, "仅检查是否有新版本，不执行下载安装")
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"check": true}); err != nil {
+			return 2
+		}
+		if *checkOnly {
+			var chk updater.AppCheckResult
+			err := ctx.apiDo(http.MethodPost, "/api/updates/app/check", map[string]string{}, &chk)
+			if err == nil {
+				msg := fmt.Sprintf("当前已是最新版 HS-PRX v%s", chk.CurrentVersion)
+				if chk.HasUpdate {
+					msg = fmt.Sprintf("发现新版本：HS-PRX v%s（当前 v%s），执行 hs-prx update app 即可一键升级", chk.LatestVersion, chk.CurrentVersion)
+				}
+				return printResult(ctx, chk, msg)
+			}
+			if !isDaemonUnreachable(err) {
+				return fail(err)
+			}
+			cfg, loadErr := ctx.store.Load()
+			if loadErr != nil {
+				return fail(loadErr)
+			}
+			upd := updater.NewManager(ctx.paths, func() config.Config { return cfg })
+			buildMode := "headless"
+			if desktop.Supported() {
+				buildMode = "desktop"
+			}
+			upd.SetAppInfo(app.Version, buildMode)
+			chk, err = upd.CheckAppUpdate(context.Background())
+			if err != nil {
+				return fail(err)
+			}
+			msg := fmt.Sprintf("当前已是最新版 HS-PRX v%s", chk.CurrentVersion)
+			if chk.HasUpdate {
+				msg = fmt.Sprintf("发现新版本：HS-PRX v%s（当前 v%s），执行 hs-prx update app 即可一键升级", chk.LatestVersion, chk.CurrentVersion)
+			}
+			return printResult(ctx, chk, msg)
+		}
+
+		var res updater.AppResult
+		err := ctx.apiDo(http.MethodPost, "/api/updates/app", map[string]string{}, &res)
+		if err == nil {
+			return printResult(ctx, res, res.Message)
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		cfg, loadErr := ctx.store.Load()
+		if loadErr != nil {
+			return fail(loadErr)
+		}
+		upd := updater.NewManager(ctx.paths, func() config.Config { return cfg })
+		buildMode := "headless"
+		if desktop.Supported() {
+			buildMode = "desktop"
+		}
+		upd.SetAppInfo(app.Version, buildMode)
+		res, err = upd.UpdateApp(context.Background())
+		if err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, res, res.Message)
+	}
+
 	if target != "core" && target != "rules" {
-		fmt.Fprintln(os.Stderr, "usage: hs-prx update <status|core|rules> [--auto on|off] [--interval hours]")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx update <status|app|core|rules> [--check] [--auto on|off] [--interval 小时]")
 		return 2
 	}
 
@@ -1744,7 +1829,8 @@ func printHelp() {
                               管理多端口代理监听、认证与故障转移队列
   routing <get|mode|add|rm>   管理绕过中国大陆 / 白名单 / 黑名单分流规则
   dns <get|set|probe|fastest> 配置多厂商加密 DNS、经代理测速优选与 RFC 8767 乐观缓存
-  update <status|core|rules>  管理 sing-box 内核与 .srs 规则集独立自动更新
+  update <status|app|core|rules>
+                              一键在线升级 HS-PRX 应用本身，或管理 sing-box 内核与 .srs 规则集自动更新
   alerts <test|events>        测试通知 / 强提醒弹窗或查看告警事件流
   daemon <install|uninstall|status|logs> [--mode serve|app] [--system]
                               管理系统开机自启（--system 自动弹窗获取管理员权限）

@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	Version   = "1.4.0"
+	Version   = "1.5.0"
 	BuildMode = "cli"
 )
 
@@ -82,6 +82,7 @@ type Engine struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	onChange        func()
+	restartHandler  func(updater.AppResult)
 	changeSubs      map[chan struct{}]struct{}
 	desiredRunning  bool
 	shuttingDown    bool
@@ -139,7 +140,21 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	}
 
 	upd := updater.NewManager(paths, eng.Config)
+	upd.SetAppInfo(Version, BuildMode)
 	upd.SetProxyProvider(eng.updaterProxyURL)
+	upd.SetAppUpdateFoundCallback(func(latest, releaseURL string) {
+		if eng.isShuttingDown() {
+			return
+		}
+		c := eng.Config()
+		notifier.Emit(notify.Event{
+			Type:     notify.TypeSystem,
+			Severity: notify.SeverityInfo,
+			Title:    "HS-PRX 发现新版本",
+			Message:  fmt.Sprintf("检测到新版本 HS-PRX v%s，可在「设置 → HS-PRX 应用更新」中一键升级", latest),
+		}, c.Alerts)
+		eng.notifyChange()
+	})
 	upd.SetCallbacks(
 		func(ver string) {
 			if eng.isShuttingDown() {
@@ -214,6 +229,29 @@ func (e *Engine) SetOnChange(fn func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.onChange = fn
+}
+
+func (e *Engine) SetRestartHandler(fn func(updater.AppResult)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.restartHandler = fn
+}
+
+func (e *Engine) HasRestartHandler() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.restartHandler != nil
+}
+
+func (e *Engine) TriggerAppRestart(res updater.AppResult) bool {
+	e.mu.RLock()
+	fn := e.restartHandler
+	e.mu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	fn(res)
+	return true
 }
 
 func (e *Engine) SubscribeChanges() (<-chan struct{}, func()) {

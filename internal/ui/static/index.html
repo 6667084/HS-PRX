@@ -30,7 +30,7 @@
         <button class="tab active" data-tab="ports" role="tab">端口</button>
         <button class="tab" data-tab="nodes" role="tab">节点</button>
         <button class="tab" data-tab="routing" role="tab">分流</button>
-        <button class="tab" data-tab="system" role="tab">设置</button>
+        <button class="tab" data-tab="system" role="tab">设置<span class="tab-dot hidden" id="tabSystemDot" aria-hidden="true"></span></button>
       </nav>
 
       <div class="top-actions">
@@ -294,7 +294,23 @@
         </div>
 
         <div class="section-bar top-gap-lg">
-          <div class="section-kicker">内核与规则更新</div>
+          <div class="section-kicker">应用、内核与规则更新</div>
+        </div>
+
+        <div class="surface group-list" style="margin-bottom:14px;">
+          <div class="group-row">
+            <div class="row-main">
+              <div class="row-title">
+                <span>HS-PRX 应用程序</span>
+                <span class="pill-badge mono" id="appUpdateBadge">—</span>
+              </div>
+              <div class="row-sub" id="appUpdateMetaLine">自动检测最新版本，下载经 SHA-256 校验后原地替换并重启，保留全部本地配置</div>
+            </div>
+            <div class="row-actions">
+              <button class="btn sm" id="checkAppUpdateBtn">检查更新</button>
+              <button class="btn sm primary" id="upgradeAppBtn">一键升级</button>
+            </div>
+          </div>
         </div>
 
         <div class="grid-2">

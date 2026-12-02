@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.8.1}"
+VERSION="${VERSION:-1.9.0}"
 GOARCH="${GOARCH:-$(go env GOARCH)}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 APP_DIR="${APP_DIR:-$DIST_DIR/HS-PRX.app}"

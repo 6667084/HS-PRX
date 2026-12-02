@@ -15,6 +15,7 @@ int hs_prx_darwin_send_notification(const char *title, const char *message, int 
 int hs_prx_darwin_notification_status(int refresh);
 int hs_prx_darwin_request_notification_permission(int openSettingsIfDenied);
 void hs_prx_darwin_quit(void);
+void hs_prx_darwin_activate_existing(int pid);
 */
 import "C"
 
@@ -97,6 +98,7 @@ func Run(opts Options) error {
 			func(title, message string, urgent bool) {
 				_ = sendDarwinNotification(title, message, urgent)
 			},
+			opts.OnAppRestart,
 		)
 	}
 
@@ -124,6 +126,10 @@ func Run(opts Options) error {
 
 func Quit() {
 	C.hs_prx_darwin_quit()
+}
+
+func ActivateExisting(pid int) {
+	C.hs_prx_darwin_activate_existing(C.int(pid))
 }
 
 func showDarwinCritical(title, message string) {

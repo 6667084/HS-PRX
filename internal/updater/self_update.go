@@ -765,36 +765,75 @@ func (m *Manager) setAppErr(err error) {
 	m.mu.Unlock()
 }
 
+// RestartExitCode is returned by background daemon processes managed by systemd or macOS launchd
+// (where KeepAlive has SuccessfulExit=false) so the OS service manager reliably relaunches the updated binary.
+const RestartExitCode = 75
+
+// IsManagedByServiceManager reports whether the current background service process is supervised by
+// Linux systemd or macOS LaunchDaemon and should delegate restart to the OS service manager.
+func IsManagedByServiceManager() bool {
+	if os.Getenv("INVOCATION_ID") != "" {
+		return true
+	}
+	if svc := strings.TrimSpace(os.Getenv("XPC_SERVICE_NAME")); svc != "" && strings.Contains(svc, "io.hsprx.daemon") {
+		return true
+	}
+	return false
+}
+
 // SpawnRelaunchHelper spawns a detached shell helper that waits for the current PID to exit cleanly
-// and then launches the upgraded HS-PRX app or binary. When running under systemd or a LaunchDaemon
-// (KeepAlive=true), no helper is spawned so the service supervisor restarts the new binary cleanly.
+// and then launches the upgraded HS-PRX app or binary.
+// For headless/background `serve` processes running under systemd or macOS LaunchDaemon, no helper
+// is spawned because the process exits with RestartExitCode (non-zero) so launchd/systemd restarts it.
+// For macOS desktop GUI `.app` processes (even when originally launched by a user LaunchAgent), we
+// always spawn the detached relaunch helper and exit cleanly with code 0 so the upgraded GUI opens
+// immediately without LaunchAgent spawning a duplicate instance.
 func SpawnRelaunchHelper(targetKind, targetPath string, origArgs []string) error {
-	// If running under systemd service manager or macOS LaunchDaemon/LaunchAgent, exiting cleanly
-	// causes the OS service manager (KeepAlive/Restart=always) to start the updated binary automatically.
+	isServeProcess := len(origArgs) > 0 && origArgs[0] == "serve"
 	if os.Getenv("INVOCATION_ID") != "" {
 		return nil
 	}
-	if svc := os.Getenv("XPC_SERVICE_NAME"); svc != "" && strings.Contains(svc, "io.hsprx.daemon") {
+	if isServeProcess && IsManagedByServiceManager() {
 		return nil
 	}
 
 	pid := os.Getpid()
-	var launchCmd string
-	if runtime.GOOS == "darwin" && targetKind == "macos_app" {
-		launchCmd = fmt.Sprintf("/usr/bin/open -n %s", shellQuote(targetPath))
+	var script string
+	if runtime.GOOS == "darwin" && targetKind == "macos_app" && !isServeProcess {
+		quotedApp := shellQuote(targetPath)
+		fallbackBin := shellQuote(filepath.Join(targetPath, "Contents", "MacOS", "hs-prx"))
+		lsreg := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+		// Wait up to 30s for old process to exit and release locks, refresh LaunchServices,
+		// retry `open -n` up to 3 times checking its real exit status, and fall back to direct
+		// binary launch if LaunchServices still refuses to open the newly swapped bundle.
+		script = fmt.Sprintf(
+			"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; "+
+				"sleep 0.4; "+
+				"if [ -x %s ]; then %s -f %s >/dev/null 2>&1 || true; fi; "+
+				"ok=0; for attempt in 1 2 3; do "+
+				"if /usr/bin/open -n %s >/dev/null 2>&1; then ok=1; break; fi; "+
+				"sleep 0.8; "+
+				"done; "+
+				"if [ $ok -eq 0 ] && [ -x %s ]; then nohup %s >/dev/null 2>&1 & fi",
+			pid, shellQuote(lsreg), shellQuote(lsreg), quotedApp, quotedApp, fallbackBin, fallbackBin,
+		)
 	} else {
+		execBin := targetPath
+		if runtime.GOOS == "darwin" && targetKind == "macos_app" {
+			execBin = filepath.Join(targetPath, "Contents", "MacOS", "hs-prx")
+		}
 		parts := make([]string, 0, 1+len(origArgs))
-		parts = append(parts, shellQuote(targetPath))
+		parts = append(parts, shellQuote(execBin))
 		for _, a := range origArgs {
 			parts = append(parts, shellQuote(a))
 		}
-		launchCmd = "exec " + strings.Join(parts, " ")
+		launchCmd := "exec " + strings.Join(parts, " ")
+		script = fmt.Sprintf(
+			"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.4; %s >/dev/null 2>&1 &",
+			pid, launchCmd,
+		)
 	}
 
-	script := fmt.Sprintf(
-		"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 60 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.3; %s >/dev/null 2>&1 &",
-		pid, launchCmd,
-	)
 	cmd := exec.Command("/bin/sh", "-c", script)
 	cmd.Stdin = nil
 	cmd.Stdout = nil

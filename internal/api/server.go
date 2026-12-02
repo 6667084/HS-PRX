@@ -567,6 +567,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
 	mux.HandleFunc("PUT /api/config", s.handlePutConfig)
+	mux.HandleFunc("GET /api/config/export", s.handleExportConfig)
+	mux.HandleFunc("POST /api/config/import", s.handleImportConfig)
 	mux.HandleFunc("PUT /api/language", s.handlePutLanguage)
 	mux.HandleFunc("GET /api/desktop", s.handleGetDesktop)
 	mux.HandleFunc("PUT /api/desktop", s.handlePutDesktop)
@@ -907,6 +909,94 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		s.revokeWebSessions()
 	}
 	writeJSON(w, http.StatusOK, saved.Redacted())
+}
+
+func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
+	scope := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("scope")))
+	if scope == "" {
+		scope = config.BackupScopeAll
+	}
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "json"
+	}
+
+	cfg := s.engine.Config()
+	ts := time.Now().Format("20060102-150405")
+
+	switch scope {
+	case config.BackupScopeAll:
+		if format != "json" {
+			writeError(w, http.StatusBadRequest, "全部配置导出仅支持 json 格式")
+			return
+		}
+		env := config.ExportFullBackup(cfg, app.Version)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"hs-prx-backup-%s.json\"", ts))
+		writeJSON(w, http.StatusOK, env)
+	case config.BackupScopeNodes:
+		switch format {
+		case "json":
+			env := config.ExportNodesBackup(cfg, app.Version)
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"hs-prx-nodes-%s.json\"", ts))
+			writeJSON(w, http.StatusOK, env)
+		case "uris", "uri", "txt":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"scope":  config.BackupScopeNodes,
+				"format": "uris",
+				"count":  len(cfg.Nodes),
+				"uris":   config.ExportNodesURIs(cfg),
+			})
+		default:
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("不支持的节点导出格式 %q（支持 json 或 uris）", format))
+		}
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("不支持的导出范围 %q（支持 all 或 nodes）", scope))
+	}
+}
+
+func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Scope string          `json:"scope"`
+		Mode  string          `json:"mode"`
+		Raw   string          `json:"raw"`
+		Data  json.RawMessage `json:"data"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var payload []byte
+	if strings.TrimSpace(req.Raw) != "" {
+		payload = []byte(req.Raw)
+	} else if len(req.Data) > 0 && strings.TrimSpace(string(req.Data)) != "null" {
+		payload = req.Data
+	}
+	if len(payload) == 0 {
+		writeError(w, http.StatusBadRequest, "导入内容不能为空")
+		return
+	}
+
+	isExtWeb := s.isExternalWebRequest(r)
+	var summary config.ImportSummary
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		next, sum, applyErr := config.ApplyBackupImport(*c, req.Scope, req.Mode, payload, isExtWeb)
+		if applyErr != nil {
+			return applyErr
+		}
+		summary = sum
+		*c = next
+		return nil
+	}, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"summary": summary,
+		"config":  saved.Redacted(),
+	})
 }
 
 func (s *Server) handlePutLanguage(w http.ResponseWriter, r *http.Request) {
@@ -2139,8 +2229,9 @@ func (s *Server) handleRunAppUpdate(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 	if willRestart {
+		s.engine.NotifyAppRestarting(res)
 		go func() {
-			time.Sleep(350 * time.Millisecond)
+			time.Sleep(450 * time.Millisecond)
 			s.engine.TriggerAppRestart(res)
 		}()
 	}
@@ -2297,6 +2388,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		defer unsub()
 		changeCh, unsubChanges := s.engine.SubscribeChanges()
 		defer unsubChanges()
+		restartCh, unsubRestart := s.engine.SubscribeAppRestart()
+		defer unsubRestart()
 
 		writeSSE := func(eventName string, payload []byte) bool {
 			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, payload); err != nil {
@@ -2321,6 +2414,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			case <-s.shutdownCtx.Done():
 				return
+			case res, open := <-restartCh:
+				if !open {
+					return
+				}
+				if b, err := json.Marshal(res); err == nil {
+					if !writeSSE("app_restarting", b) {
+						return
+					}
+				}
 			case ev, open := <-ch:
 				if !open {
 					return

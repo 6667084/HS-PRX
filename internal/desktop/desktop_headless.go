@@ -13,3 +13,5 @@ func Run(opts Options) error {
 }
 
 func Quit() {}
+
+func ActivateExisting(pid int) {}

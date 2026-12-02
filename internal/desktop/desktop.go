@@ -18,14 +18,15 @@ import (
 )
 
 type Options struct {
-	Engine     *app.Engine
-	APIURL     string
-	APIToken   string
-	DesktopKey string
-	URL        string
-	Title      string
-	Minimized  bool
-	OnQuit     func()
+	Engine       *app.Engine
+	APIURL       string
+	APIToken     string
+	DesktopKey   string
+	URL          string
+	Title        string
+	Minimized    bool
+	OnQuit       func()
+	OnAppRestart func(targetKind, targetPath, version string)
 }
 
 type TrayModel struct {
@@ -183,8 +184,8 @@ func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out
 }
 
 // watchAttachedDaemon subscribes to an already-running HS-PRX daemon's SSE stream so that
-// attached desktop instances still get real-time tray updates, desktop visibility sync, native notifications, and critical popups.
-func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool)) {
+// attached desktop instances still get real-time tray updates, desktop visibility sync, native notifications, critical popups, and coordinated self-update restarts.
+func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool), onAppRestart func(targetKind, targetPath, version string)) {
 	if strings.TrimSpace(baseURL) == "" {
 		return
 	}
@@ -223,6 +224,15 @@ func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string,
 					var snap app.StatusSnapshot
 					if json.Unmarshal([]byte(payload), &snap) == nil && onStatus != nil {
 						onStatus(snap)
+					}
+				case "app_restarting":
+					var info struct {
+						TargetKind string `json:"target_kind"`
+						TargetPath string `json:"target_path"`
+						Version    string `json:"version"`
+					}
+					if json.Unmarshal([]byte(payload), &info) == nil && onAppRestart != nil {
+						go onAppRestart(info.TargetKind, info.TargetPath, info.Version)
 					}
 				case "alert":
 					var ev notify.Event

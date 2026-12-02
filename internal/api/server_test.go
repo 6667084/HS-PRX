@@ -1114,3 +1114,163 @@ func TestCodexAuditSecurityAndPersistenceFixes(t *testing.T) {
 		t.Fatalf("expected persisted desktop cookie to succeed after restart, got %d", resp2.StatusCode)
 	}
 }
+
+func TestAPIConfigBackupExportAndImport(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+		LogFile:    filepath.Join(dir, "hs-prx.log"),
+		StateFile:  filepath.Join(dir, "updater-state.json"),
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.API.Token = "backup-test-token"
+	cfg.API.SetWebUIEnabled(true)
+	cfg.Updates.CoreBinaryPath = "/local/custom/sing-box"
+	cfg.Groups = []config.NodeGroup{{ID: "grp-jp", Name: "日本"}}
+	cfg.Nodes = []config.Node{
+		{
+			ID:          "node-jp",
+			Name:        "JP-Main",
+			GroupID:     "grp-jp",
+			CountryCode: "JP",
+			Server:      "198.51.100.88",
+			Port:        443,
+			Password:    "jp-secret",
+			SNI:         "jp.example.com",
+			Enabled:     true,
+		},
+	}
+	cfg.Endpoints[0].NodeIDs = []string{"node-jp"}
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	base := "http://" + addr
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	doAuth := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req, _ := http.NewRequest(method, base+path, r)
+		req.Header.Set("Authorization", "Bearer backup-test-token")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Node share link endpoint must return complete anytls:// URI with explicit port.
+	uriResp := doAuth(http.MethodGet, "/api/nodes/node-jp/uri", nil)
+	var uriRes struct {
+		ID  string `json:"id"`
+		URI string `json:"uri"`
+	}
+	_ = json.NewDecoder(uriResp.Body).Decode(&uriRes)
+	uriResp.Body.Close()
+	if uriResp.StatusCode != http.StatusOK || !strings.HasPrefix(uriRes.URI, "anytls://jp-secret@198.51.100.88:443/") {
+		t.Fatalf("unexpected /api/nodes/{id}/uri response: status=%d body=%+v", uriResp.StatusCode, uriRes)
+	}
+
+	// 2. Export full config backup.
+	expAllResp := doAuth(http.MethodGet, "/api/config/export?scope=all&format=json", nil)
+	expAllRaw, _ := io.ReadAll(expAllResp.Body)
+	expAllResp.Body.Close()
+	if expAllResp.StatusCode != http.StatusOK {
+		t.Fatalf("export all failed: %d %s", expAllResp.StatusCode, string(expAllRaw))
+	}
+	var allEnv config.BackupEnvelope
+	if err := json.Unmarshal(expAllRaw, &allEnv); err != nil || allEnv.Scope != config.BackupScopeAll || allEnv.Config == nil {
+		t.Fatalf("invalid full backup payload: err=%v env=%+v", err, allEnv)
+	}
+	if allEnv.Config.API.Token != "" || allEnv.Config.Updates.CoreBinaryPath != "" {
+		t.Fatalf("full export must omit host API token and CoreBinaryPath")
+	}
+
+	// 3. Export nodes-only JSON and URIs.
+	expNodesResp := doAuth(http.MethodGet, "/api/config/export?scope=nodes&format=json", nil)
+	expNodesRaw, _ := io.ReadAll(expNodesResp.Body)
+	expNodesResp.Body.Close()
+	if expNodesResp.StatusCode != http.StatusOK {
+		t.Fatalf("export nodes json failed: %d", expNodesResp.StatusCode)
+	}
+	expUrisResp := doAuth(http.MethodGet, "/api/config/export?scope=nodes&format=uris", nil)
+	var urisBody struct {
+		Count int    `json:"count"`
+		URIs  string `json:"uris"`
+	}
+	_ = json.NewDecoder(expUrisResp.Body).Decode(&urisBody)
+	expUrisResp.Body.Close()
+	if expUrisResp.StatusCode != http.StatusOK || urisBody.Count != 1 || !strings.Contains(urisBody.URIs, "anytls://jp-secret@198.51.100.88:443/") {
+		t.Fatalf("unexpected export nodes uris: status=%d body=%+v", expUrisResp.StatusCode, urisBody)
+	}
+
+	// 4. Import nodes (merge) with a new anytls:// link + duplicate existing link.
+	mergeResp := doAuth(http.MethodPost, "/api/config/import", map[string]any{
+		"scope": "nodes",
+		"mode":  "merge",
+		"raw":   urisBody.URIs + "\nanytls://sg-secret@203.0.113.55:8443/?sni=sg.example.com#SG-New",
+	})
+	var mergeOut struct {
+		Summary config.ImportSummary `json:"summary"`
+	}
+	_ = json.NewDecoder(mergeResp.Body).Decode(&mergeOut)
+	mergeResp.Body.Close()
+	if mergeResp.StatusCode != http.StatusOK || mergeOut.Summary.ImportedNodes != 1 || mergeOut.Summary.SkippedDuplicates != 1 || mergeOut.Summary.TotalNodes != 2 {
+		t.Fatalf("unexpected nodes merge import response: status=%d out=%+v", mergeResp.StatusCode, mergeOut)
+	}
+
+	// 5. Import full config backup back -> restores 1 node while preserving target API token & CoreBinaryPath.
+	impAllResp := doAuth(http.MethodPost, "/api/config/import", map[string]any{
+		"scope": "all",
+		"raw":   string(expAllRaw),
+	})
+	var allOut struct {
+		Summary config.ImportSummary `json:"summary"`
+	}
+	_ = json.NewDecoder(impAllResp.Body).Decode(&allOut)
+	impAllResp.Body.Close()
+	if impAllResp.StatusCode != http.StatusOK || allOut.Summary.TotalNodes != 1 {
+		t.Fatalf("unexpected full config import response: status=%d out=%+v", impAllResp.StatusCode, allOut)
+	}
+	if cur := eng.Config(); cur.API.Token != "backup-test-token" || cur.Updates.CoreBinaryPath != "/local/custom/sing-box" {
+		t.Fatalf("full import must preserve target host token and core binary path: api=%+v core=%q", cur.API, cur.Updates.CoreBinaryPath)
+	}
+
+	// 6. Nodes replace via exported nodes JSON succeeds cleanly.
+	repResp := doAuth(http.MethodPost, "/api/config/import", map[string]any{
+		"scope": "nodes",
+		"mode":  "replace",
+		"raw":   string(expNodesRaw),
+	})
+	repResp.Body.Close()
+	if repResp.StatusCode != http.StatusOK {
+		t.Fatalf("nodes replace import failed: %d", repResp.StatusCode)
+	}
+}

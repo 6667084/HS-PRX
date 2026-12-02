@@ -79,6 +79,7 @@ func Run(opts Options) error {
 				showLinuxCritical(title, message)
 			},
 			nil,
+			opts.OnAppRestart,
 		)
 	}
 
@@ -106,6 +107,8 @@ func Run(opts Options) error {
 func Quit() {
 	C.hs_prx_linux_quit()
 }
+
+func ActivateExisting(pid int) {}
 
 func showLinuxCritical(title, message string) {
 	cTitle := C.CString(title)

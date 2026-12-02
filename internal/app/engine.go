@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.8.1"
+	Version   = "1.9.0"
 	BuildMode = "cli"
 )
 
@@ -110,6 +110,7 @@ type Engine struct {
 	onChange        func()
 	restartHandler  func(updater.AppResult)
 	changeSubs      map[chan struct{}]struct{}
+	restartSubs     map[chan updater.AppResult]struct{}
 	desiredRunning  bool
 	shuttingDown    bool
 	hadHealthyNodes bool
@@ -163,13 +164,15 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		monitor:    monitor,
 		prober:     prober,
 		notifier:   notifier,
-		logFile:    logFile,
-		changeSubs: map[chan struct{}]struct{}{},
-		dnsStates:  map[string]DNSServerStatus{},
+		logFile:     logFile,
+		changeSubs:  map[chan struct{}]struct{}{},
+		restartSubs: map[chan updater.AppResult]struct{}{},
+		dnsStates:   map[string]DNSServerStatus{},
 	}
 
 	statsCol := stats.NewCollector(paths.DataDir, eng.Config)
 	statsCol.SetProbeBytesConsumer(prober.ConsumeProbeBytes)
+	statsCol.SetActiveNodesProvider(monitor.ActiveMap)
 	statsCol.SetOnTick(func() {
 		if !eng.isShuttingDown() {
 			eng.notifyChange()
@@ -290,6 +293,36 @@ func (e *Engine) TriggerAppRestart(res updater.AppResult) bool {
 	}
 	fn(res)
 	return true
+}
+
+func (e *Engine) SubscribeAppRestart() (<-chan updater.AppResult, func()) {
+	ch := make(chan updater.AppResult, 1)
+	e.mu.Lock()
+	if e.restartSubs == nil {
+		e.restartSubs = map[chan updater.AppResult]struct{}{}
+	}
+	e.restartSubs[ch] = struct{}{}
+	e.mu.Unlock()
+	unsub := func() {
+		e.mu.Lock()
+		if _, ok := e.restartSubs[ch]; ok {
+			delete(e.restartSubs, ch)
+			close(ch)
+		}
+		e.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+func (e *Engine) NotifyAppRestarting(res updater.AppResult) {
+	e.mu.RLock()
+	for ch := range e.restartSubs {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
+	e.mu.RUnlock()
 }
 
 func (e *Engine) SubscribeChanges() (<-chan struct{}, func()) {

@@ -18,9 +18,26 @@ import (
 )
 
 const (
-	macosLabel = "io.hsprx.daemon"
-	linuxUnit  = "hs-prx.service"
+	MacOSSystemLabel = "io.hsprx.daemon"
+	MacOSUserLabel   = "io.hsprx.tray"
+	macosLabel       = MacOSSystemLabel
+	linuxUnit        = "hs-prx.service"
 )
+
+func macosLabelFor(system bool) string {
+	if system {
+		return MacOSSystemLabel
+	}
+	return MacOSUserLabel
+}
+
+func legacyMacOSUserServiceFilePath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", MacOSSystemLabel+".plist"), nil
+}
 
 // ErrAuthCanceled is returned when the user cancels the native OS privilege authorization dialog.
 var ErrAuthCanceled = errors.New("已取消管理员授权，未修改开机自启设置")
@@ -57,13 +74,13 @@ func ServiceFilePath(system bool) (string, error) {
 	switch runtime.GOOS {
 	case "darwin":
 		if system {
-			return filepath.Join("/Library/LaunchDaemons", macosLabel+".plist"), nil
+			return filepath.Join("/Library/LaunchDaemons", MacOSSystemLabel+".plist"), nil
 		}
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
-		return filepath.Join(home, "Library", "LaunchAgents", macosLabel+".plist"), nil
+		return filepath.Join(home, "Library", "LaunchAgents", MacOSUserLabel+".plist"), nil
 	case "linux":
 		if system {
 			return filepath.Join("/etc/systemd/system", linuxUnit), nil
@@ -295,6 +312,20 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 
 	switch runtime.GOOS {
 	case "darwin":
+		label := macosLabelFor(opts.System)
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
+		if opts.System {
+			domain = "system"
+		} else {
+			// Clean up any legacy LaunchAgent sharing the system daemon label (io.hsprx.daemon)
+			// so user tray auto-start never spawns a second LaunchAgent alongside io.hsprx.tray.
+			_ = exec.Command("launchctl", "bootout", domain+"/"+MacOSSystemLabel).Run()
+			if legacyPath, lerr := legacyMacOSUserServiceFilePath(); lerr == nil && legacyPath != svcPath {
+				_ = exec.Command("launchctl", "unload", "-w", legacyPath).Run()
+				_ = os.Remove(legacyPath)
+			}
+		}
+
 		plist := buildMacOSPlist(absBin, paths, opts.Mode, opts.System, targetUser, targetHome)
 		if err := os.WriteFile(svcPath, []byte(plist), 0o644); err != nil {
 			return Info{}, fmt.Errorf("写入自启配置文件失败：%w", err)
@@ -303,11 +334,7 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 			_ = os.Chmod(svcPath, 0o644)
 			_ = os.Chown(svcPath, 0, 0)
 		}
-		domain := fmt.Sprintf("gui/%d", os.Getuid())
-		if opts.System {
-			domain = "system"
-		}
-		_ = exec.Command("launchctl", "bootout", domain+"/"+macosLabel).Run()
+		_ = exec.Command("launchctl", "bootout", domain+"/"+label).Run()
 		if out, err := exec.Command("launchctl", "bootstrap", domain, svcPath).CombinedOutput(); err != nil {
 			_ = exec.Command("launchctl", "unload", svcPath).Run()
 			if out2, err2 := exec.Command("launchctl", "load", "-w", svcPath).CombinedOutput(); err2 != nil {
@@ -315,7 +342,7 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 					strings.TrimSpace(string(out)), err2, strings.TrimSpace(string(out2)))
 			}
 		} else {
-			_ = exec.Command("launchctl", "enable", domain+"/"+macosLabel).Run()
+			_ = exec.Command("launchctl", "enable", domain+"/"+label).Run()
 		}
 		return Status(opts.System)
 
@@ -384,14 +411,25 @@ func Uninstall(system bool) (Info, error) {
 	}
 	switch runtime.GOOS {
 	case "darwin":
+		label := macosLabelFor(system)
 		domain := fmt.Sprintf("gui/%d", os.Getuid())
 		if system {
 			domain = "system"
 		}
-		_ = exec.Command("launchctl", "bootout", domain+"/"+macosLabel).Run()
+		_ = exec.Command("launchctl", "bootout", domain+"/"+label).Run()
 		_ = exec.Command("launchctl", "unload", "-w", svcPath).Run()
 		if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
 			return Info{}, fmt.Errorf("删除自启配置文件失败：%w", err)
+		}
+		if !system {
+			// Also clean up any legacy user LaunchAgent plist using io.hsprx.daemon.
+			_ = exec.Command("launchctl", "bootout", domain+"/"+MacOSSystemLabel).Run()
+			if legacyPath, lerr := legacyMacOSUserServiceFilePath(); lerr == nil && legacyPath != svcPath {
+				_ = exec.Command("launchctl", "unload", "-w", legacyPath).Run()
+				if err := os.Remove(legacyPath); err != nil && !os.IsNotExist(err) {
+					return Info{}, fmt.Errorf("删除旧版自启配置文件失败：%w", err)
+				}
+			}
 		}
 	case "linux":
 		if system {
@@ -444,7 +482,7 @@ func CombinedStatus() (Info, error) {
 			out.PID = usrInfo.PID
 		}
 		out.RebootReady = sysInfo.RebootReady || usrInfo.RebootReady
-		out.Detail = "系统级开机自启 + 登录后菜单栏自启均已开启"
+		out.Detail = "系统级开机后台自启 + 登录后托盘自启均已开启（单实例协同运行，仅显示一个状态栏图标）"
 		if sysInfo.Warning != "" {
 			out.Warning = sysInfo.Warning
 		} else if usrInfo.Warning != "" {
@@ -510,6 +548,7 @@ func Status(system bool) (Info, error) {
 		info.UserFile = svcPath
 	}
 
+	activeLabel := macosLabelFor(system)
 	if data, err := os.ReadFile(svcPath); err == nil {
 		info.Installed = true
 		if bytes.Contains(data, []byte("--minimized")) {
@@ -522,13 +561,29 @@ func Status(system bool) (Info, error) {
 		} else {
 			info.UserInstalled = true
 		}
+	} else if runtime.GOOS == "darwin" && !system {
+		// Detect legacy user LaunchAgent plist (io.hsprx.daemon.plist) for seamless upgrade/uninstall.
+		if legacyPath, lerr := legacyMacOSUserServiceFilePath(); lerr == nil {
+			if ldata, lreadErr := os.ReadFile(legacyPath); lreadErr == nil {
+				info.Installed = true
+				info.UserInstalled = true
+				info.ServiceFile = legacyPath
+				info.UserFile = legacyPath
+				activeLabel = MacOSSystemLabel
+				if bytes.Contains(ldata, []byte("--minimized")) {
+					info.Mode = "app"
+				} else {
+					info.Mode = "serve"
+				}
+			}
+		}
 	}
 
 	switch runtime.GOOS {
 	case "darwin":
-		domain := fmt.Sprintf("gui/%d/%s", os.Getuid(), macosLabel)
+		domain := fmt.Sprintf("gui/%d/%s", os.Getuid(), activeLabel)
 		if system {
-			domain = "system/" + macosLabel
+			domain = "system/" + activeLabel
 		}
 		if out, err := exec.Command("launchctl", "print", domain).CombinedOutput(); err == nil {
 			text := string(out)
@@ -540,7 +595,7 @@ func Status(system bool) (Info, error) {
 			}
 			info.RebootReady = info.Installed
 		} else if !system {
-			if out2, err2 := exec.Command("launchctl", "list", macosLabel).CombinedOutput(); err2 == nil {
+			if out2, err2 := exec.Command("launchctl", "list", activeLabel).CombinedOutput(); err2 == nil {
 				info.Running, info.PID = parseLaunchctlList(string(out2))
 				info.Detail = "已加载"
 				info.RebootReady = info.Installed
@@ -594,6 +649,7 @@ func Status(system bool) (Info, error) {
 }
 
 func buildMacOSPlist(absBin string, paths config.Paths, mode string, system bool, targetUser, targetHome string) string {
+	label := macosLabelFor(system)
 	progArgs := fmt.Sprintf("    <string>%s</string>\n    <string>serve</string>\n    <string>--daemon</string>", xmlEscape(absBin))
 	if mode == "app" && !system {
 		progArgs = fmt.Sprintf("    <string>%s</string>\n    <string>app</string>\n    <string>--minimized</string>", xmlEscape(absBin))
@@ -648,7 +704,7 @@ func buildMacOSPlist(absBin string, paths config.Paths, mode string, system bool
   <string>%s</string>
 </dict>
 </plist>
-`, macosLabel, userBlock, progArgs, xmlEscape(home), xmlEscape(stdPath),
+`, label, userBlock, progArgs, xmlEscape(home), xmlEscape(stdPath),
 		xmlEscape(paths.ConfigDir), xmlEscape(paths.DataDir), xmlEscape(paths.DataDir),
 		xmlEscape(launchdLog), xmlEscape(launchdLog))
 }

@@ -3145,6 +3145,227 @@ body.ui-ready .node-group-body {
   .country-grid { grid-template-columns: 1fr; }
 }
 
+/* ============================================================
+   Dynamic Multi-Port Live Traffic Topology (Magpie Style)
+   ============================================================ */
+.flow-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.flow-overview-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font: 560 11.5px/1.2 inherit;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.flow-overview-btn:hover {
+  border-color: var(--ink);
+  background: var(--surface);
+}
+.flow-ep-top {
+  justify-content: space-between;
+}
+.flow-ep-box.is-flowing {
+  border-color: var(--ep-flow-col, var(--ok));
+  background: color-mix(in srgb, var(--ep-flow-col, var(--ok)) 6%, var(--surface));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ep-flow-col, var(--ok)) 14%, transparent);
+}
+.flow-ep-box.is-flowing.selected {
+  border-width: 1.5px;
+  border-color: var(--ep-flow-col, var(--ok));
+}
+.flow-ep-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 620;
+  color: var(--ep-flow-col, var(--ok));
+  background: color-mix(in srgb, var(--ep-flow-col, var(--ok)) 14%, transparent);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.flow-ep-exit-line {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 540;
+  color: var(--ep-flow-col, var(--ok));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.flow-node-row.is-flowing {
+  border: 1.5px solid var(--node-flow-col, var(--ok));
+  background: color-mix(in srgb, var(--node-flow-col, var(--ok)) 6%, var(--surface));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--node-flow-col, var(--ok)) 13%, transparent);
+}
+.flow-node-row.is-flowing .flow-node-state {
+  color: var(--node-flow-col, var(--ok));
+  font-weight: 620;
+}
+.flow-node-row.is-direct-row {
+  border-style: dashed;
+  cursor: default;
+}
+.flow-port-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+.flow-port-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 560;
+  color: var(--muted);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.flow-port-tag.is-live {
+  color: var(--tag-col, var(--ok));
+  background: color-mix(in srgb, var(--tag-col, var(--ok)) 13%, transparent);
+  border-color: color-mix(in srgb, var(--tag-col, var(--ok)) 38%, transparent);
+  font-weight: 630;
+}
+.flow-port-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 999px;
+  background: var(--tag-col, var(--ok));
+  display: inline-block;
+  flex-shrink: 0;
+}
+.flow-other-divider {
+  margin-top: 4px;
+  padding: 2px 4px 0;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.flow-other-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--divider);
+}
+.flow-hub.is-live .flow-hub-pill {
+  background: var(--ok);
+  color: #fff;
+}
+
+/* Auto-start installed service indicator */
+.btn.is-active-service {
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border-strong));
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok-bg) 55%, var(--surface));
+}
+.btn.primary.is-active-service {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: #fff;
+}
+
+/* Backup / Migration Import Modal */
+.backup-file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.backup-file-input {
+  display: none;
+}
+.backup-file-name {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 120px;
+}
+.backup-preview-box {
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.backup-preview-box.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  color: var(--warn);
+}
+.backup-preview-box.is-ok {
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--border));
+  background: color-mix(in srgb, var(--ok-bg) 45%, var(--surface));
+}
+.backup-mode-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.backup-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+}
+.backup-mode-card:hover {
+  border-color: var(--border-strong);
+}
+.backup-mode-card.is-selected {
+  border-color: var(--ink);
+  box-shadow: 0 0 0 1px var(--ink);
+}
+.backup-mode-card input[type="radio"] {
+  margin: 2px 0 0;
+  accent-color: var(--ink);
+}
+.backup-mode-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.backup-mode-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+@media (max-width: 520px) {
+  .backup-mode-grid { grid-template-columns: 1fr; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .flow-line-moving-in,
   .flow-line-moving-out,

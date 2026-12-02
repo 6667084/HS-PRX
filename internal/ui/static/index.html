@@ -710,6 +710,54 @@
         </div>
 
         <div class="section-bar top-gap-lg">
+          <div class="section-kicker">
+            <span>配置备份与设备迁移</span>
+            <span class="kicker-sub">一键导入或导出全部配置与节点信息，换机快速迁移</span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="surface group-list">
+            <div class="group-row">
+              <div class="row-main">
+                <div class="row-title">完整配置（全部设置）</div>
+                <div class="row-sub">包含全部节点（含密码）、分组、监听端口与认证、分流规则、加密 DNS、健康检测与告警设置</div>
+              </div>
+              <span class="pill-badge mono" id="backupAllSummaryBadge">—</span>
+            </div>
+            <div class="group-row compact">
+              <div class="row-sub">导入时自动保留本机 API 管理地址、登录凭据与内核路径，不会影响当前管理连接</div>
+            </div>
+            <div class="group-row compact">
+              <div class="row-actions">
+                <button type="button" class="btn sm primary" id="exportAllConfigBtn">导出全部配置</button>
+                <button type="button" class="btn sm" id="importAllConfigBtn">导入全部配置</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="surface group-list">
+            <div class="group-row">
+              <div class="row-main">
+                <div class="row-title">节点信息（节点与分组）</div>
+                <div class="row-sub">单独导入或导出所有节点配置、分组归类与国家标记，或导出为通用 anytls:// 分享链接</div>
+              </div>
+              <span class="pill-badge mono" id="backupNodesSummaryBadge">—</span>
+            </div>
+            <div class="group-row compact">
+              <div class="row-sub">支持合并去重或覆盖替换模式，兼容节点备份 JSON、config.json 及 anytls:// 链接</div>
+            </div>
+            <div class="group-row compact">
+              <div class="row-actions">
+                <button type="button" class="btn sm primary" id="exportNodesJsonBtn">导出节点备份</button>
+                <button type="button" class="btn sm" id="exportNodesUriBtn">复制全部链接</button>
+                <button type="button" class="btn sm" id="importNodesBtn">导入节点</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-bar top-gap-lg">
           <div class="section-kicker">故障转移、提醒与 DNS 防泄露</div>
         </div>
 

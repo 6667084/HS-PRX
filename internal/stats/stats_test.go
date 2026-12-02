@@ -110,3 +110,127 @@ func TestCollectorIngestHeatmapPersistenceAndReset(t *testing.T) {
 		t.Fatalf("expected zeroed stats after reset, got %+v", s)
 	}
 }
+
+func TestMultiPortLiveFlowsAndHoldWindowDecay(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "JP-01", Server: "198.51.100.1", Port: 443, Password: "p1", Enabled: true},
+		{ID: "n2", Name: "SG-02", Server: "198.51.100.2", Port: 443, Password: "p2", Enabled: true},
+	}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-1", Name: "主力端口", Protocol: "mixed", Listen: "127.0.0.1", Port: 23333, NodeIDs: []string{"n1"}, Enabled: true},
+		{ID: "ep-2", Name: "备用端口", Protocol: "mixed", Listen: "127.0.0.1", Port: 23334, NodeIDs: []string{"n2"}, Enabled: true},
+	}
+
+	baseTime := time.Date(2026, 12, 2, 10, 0, 0, 0, time.Local)
+	curTime := baseTime
+
+	col := NewCollector(dir, func() config.Config { return cfg })
+	col.nowFunc = func() time.Time { return curTime }
+
+	// Baseline snapshot
+	col.Ingest(1, singbox.ConnectionsSnapshot{}, 0, 0)
+
+	// Simultaneous traffic on BOTH ep-1 -> n1 and ep-2 (matched via pool- fallback) -> n2 + direct route!
+	curTime = baseTime.Add(1 * time.Second)
+	changed := col.Ingest(1, singbox.ConnectionsSnapshot{
+		UploadTotal:   3000,
+		DownloadTotal: 15000,
+		Connections: []singbox.ConnectionEntry{
+			{
+				ID:       "c1",
+				Metadata: singbox.ConnectionMeta{Type: "mixed/ep-ep-1"},
+				Upload:   1000,
+				Download: 10000,
+				Chains:   []string{"node-n1", "pool-ep-1"},
+			},
+			{
+				ID:       "c2",
+				Metadata: singbox.ConnectionMeta{Type: "socks5"},
+				Upload:   1500,
+				Download: 4000,
+				Chains:   []string{"node-n2", "pool-ep-2"},
+			},
+			{
+				ID:       "c3",
+				Metadata: singbox.ConnectionMeta{Type: "http/ep-ep-1"},
+				Upload:   500,
+				Download: 1000,
+				Chains:   []string{singbox.TagDirect},
+			},
+		},
+	}, 0, 0)
+	if !changed {
+		t.Fatal("expected changed=true for simultaneous multi-port live flow")
+	}
+
+	sum := col.Summary()
+	if len(sum.LiveEndpoints) != 2 {
+		t.Fatalf("expected 2 live endpoints simultaneously, got %+v", sum.LiveEndpoints)
+	}
+	if len(sum.LiveNodes) != 2 {
+		t.Fatalf("expected 2 live nodes simultaneously, got %+v", sum.LiveNodes)
+	}
+	if len(sum.LiveRoutes) != 3 {
+		t.Fatalf("expected 3 live routes (ep-1->n1, ep-2->n2, ep-1->direct), got %+v", sum.LiveRoutes)
+	}
+	epMap := map[string]LiveEndpointFlow{}
+	for _, e := range sum.LiveEndpoints {
+		epMap[e.EndpointID] = e
+	}
+	if !epMap["ep-1"].Flowing || !epMap["ep-1"].DirectActive || len(epMap["ep-1"].ActiveNodes) != 1 || epMap["ep-1"].ActiveNodes[0] != "n1" {
+		t.Fatalf("unexpected ep-1 live flow: %+v", epMap["ep-1"])
+	}
+	if !epMap["ep-2"].Flowing || len(epMap["ep-2"].ActiveNodes) != 1 || epMap["ep-2"].ActiveNodes[0] != "n2" {
+		t.Fatalf("unexpected ep-2 live flow (pool- fallback): %+v", epMap["ep-2"])
+	}
+
+	// 1 second later: connections closed, 0 new bytes -> still within liveFlowHoldWindow (3s), so still flowing!
+	curTime = baseTime.Add(2 * time.Second)
+	col.Ingest(1, singbox.ConnectionsSnapshot{UploadTotal: 3000, DownloadTotal: 15000}, 0, 0)
+	sumHold := col.Summary()
+	if len(sumHold.LiveEndpoints) != 2 || !sumHold.LiveEndpoints[0].Flowing {
+		t.Fatalf("expected hold window to keep live endpoints smoothly flowing, got %+v", sumHold.LiveEndpoints)
+	}
+
+	// After hold window expires (>3s since last traffic): must report changed=true and clear flowing endpoints!
+	curTime = baseTime.Add(5 * time.Second)
+	decayed := col.Ingest(1, singbox.ConnectionsSnapshot{UploadTotal: 3000, DownloadTotal: 15000}, 0, 0)
+	if !decayed {
+		t.Fatalf("expected changed=true when live flow hold window decays to idle")
+	}
+	sumIdle := col.Summary()
+	if len(sumIdle.LiveEndpoints) != 0 || len(sumIdle.LiveNodes) != 0 || len(sumIdle.LiveRoutes) != 0 {
+		t.Fatalf("expected empty live flows after hold window expiry, got eps=%+v nodes=%+v routes=%+v",
+			sumIdle.LiveEndpoints, sumIdle.LiveNodes, sumIdle.LiveRoutes)
+	}
+}
+
+func TestSinglePortShortBurstAttribution(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{{ID: "n1", Name: "HK-01", Server: "198.51.100.1", Port: 443, Password: "p1", Enabled: true}}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-only", Name: "默认代理", Protocol: "mixed", Listen: "127.0.0.1", Port: 23333, NodeIDs: []string{"n1"}, Enabled: true},
+	}
+
+	baseTime := time.Date(2026, 12, 2, 11, 0, 0, 0, time.Local)
+	curTime := baseTime
+	col := NewCollector(dir, func() config.Config { return cfg })
+	col.nowFunc = func() time.Time { return curTime }
+	col.SetActiveNodesProvider(func() map[string]string { return map[string]string{"ep-only": "n1"} })
+
+	col.Ingest(1, singbox.ConnectionsSnapshot{}, 0, 0)
+	curTime = baseTime.Add(1 * time.Second)
+	// Short-lived HTTP request finished before /connections poll, so Connections is empty but totals increased.
+	col.Ingest(1, singbox.ConnectionsSnapshot{UploadTotal: 4096, DownloadTotal: 32768}, 0, 0)
+
+	sum := col.Summary()
+	if len(sum.LiveEndpoints) != 1 || sum.LiveEndpoints[0].EndpointID != "ep-only" || !sum.LiveEndpoints[0].Flowing {
+		t.Fatalf("expected short-lived single-port burst attributed to ep-only, got %+v", sum.LiveEndpoints)
+	}
+	if len(sum.LiveNodes) != 1 || sum.LiveNodes[0].NodeID != "n1" || !sum.LiveNodes[0].Flowing {
+		t.Fatalf("expected short-lived burst attributed to active node n1, got %+v", sum.LiveNodes)
+	}
+}

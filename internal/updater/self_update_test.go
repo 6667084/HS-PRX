@@ -168,3 +168,37 @@ func TestAppSelfUpdateCheckVerifyAndAtomicInstall(t *testing.T) {
 		t.Fatalf("expected idempotent no-op on same version, got res=%+v err=%v", res2, err)
 	}
 }
+
+func TestServiceManagerDetectionAndRestartExitCode(t *testing.T) {
+	if RestartExitCode == 0 {
+		t.Fatalf("RestartExitCode must be non-zero so launchd SuccessfulExit=false auto-restarts")
+	}
+
+	t.Setenv("INVOCATION_ID", "")
+	t.Setenv("XPC_SERVICE_NAME", "")
+	if IsManagedByServiceManager() {
+		t.Fatalf("expected IsManagedByServiceManager=false with empty env")
+	}
+
+	t.Setenv("XPC_SERVICE_NAME", "io.hsprx.daemon")
+	if !IsManagedByServiceManager() {
+		t.Fatalf("expected IsManagedByServiceManager=true for LaunchDaemon label")
+	}
+	// Headless serve under LaunchDaemon delegates restart to launchd (returns nil without spawning detached helper).
+	if err := SpawnRelaunchHelper("binary", "/nonexistent/hs-prx", []string{"serve", "--daemon"}); err != nil {
+		t.Fatalf("expected nil when background serve delegates restart to launchd, got %v", err)
+	}
+
+	// User LaunchAgent tray process must NOT be treated as background service manager so desktop GUI
+	// always uses the detached relaunch helper and exits 0 cleanly.
+	t.Setenv("XPC_SERVICE_NAME", "io.hsprx.tray")
+	if IsManagedByServiceManager() {
+		t.Fatalf("expected IsManagedByServiceManager=false for LaunchAgent tray label")
+	}
+
+	t.Setenv("XPC_SERVICE_NAME", "")
+	t.Setenv("INVOCATION_ID", "systemd-unit-123")
+	if !IsManagedByServiceManager() {
+		t.Fatalf("expected IsManagedByServiceManager=true under systemd INVOCATION_ID")
+	}
+}

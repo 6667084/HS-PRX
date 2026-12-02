@@ -120,6 +120,52 @@ function postNative(payload) {
   return false;
 }
 
+const pendingNativeSaves = new Map();
+let nativeSaveSeq = 0;
+
+window.hsprxOnNativeFileSaved = function(reqID, saveStatus, detail) {
+  const resolver = pendingNativeSaves.get(reqID);
+  if (resolver) {
+    pendingNativeSaves.delete(reqID);
+    resolver({ status: saveStatus || 'error', detail: detail || '' });
+  }
+};
+
+function formatExportTimestamp() {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+async function saveTextFile(filename, content, mime = 'application/json;charset=utf-8') {
+  const text = String(content ?? '');
+  if (HAS_NATIVE_BRIDGE) {
+    const reqID = `save_${Date.now()}_${++nativeSaveSeq}`;
+    return new Promise(resolve => {
+      pendingNativeSaves.set(reqID, resolve);
+      const sent = postNative({ action: 'saveFile', requestId: reqID, filename, content: text });
+      if (!sent) {
+        pendingNativeSaves.delete(reqID);
+        resolve({ status: 'error', detail: '原生保存面板不可用' });
+      }
+    });
+  }
+  try {
+    const blob = new Blob([text], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    return { status: 'ok', detail: filename };
+  } catch (err) {
+    return { status: 'error', detail: (err && err.message) || '浏览器导出文件失败' };
+  }
+}
+
 function openStandaloneWindow(tab = '') {
   if (postNative({ action: 'openWindow', tab })) {
     return;
@@ -1159,7 +1205,7 @@ function renderClientCapabilities() {
   }
   if (daemonHelpSub) {
     daemonHelpSub.textContent = deskClient
-      ? '点击「开机后台自启」将自动弹出系统授权窗口，同意后自动完成配置'
+      ? '「开机后台自启」与「登录后托盘自启」可安全同时开启：后台服务免登录运行，托盘进程自动附着且全局仅保留一个状态栏图标'
       : '点击「开机后台自启」将自动配置 systemd 系统服务，服务器重启后自动运行';
   }
 
@@ -1281,10 +1327,18 @@ function renderAll() {
   setSwitch(document.getElementById('corePowerSwitch'), !!status.core.running);
   syncRouteSelectors(status.routing.mode);
 
+  const stLive = status.stats || {};
+  const liveFlowingEpCount = (stLive.live_endpoints || []).filter(e => e.flowing).length;
   const flowLiveDot = document.getElementById('flowLiveDot');
-  flowLiveDot.className = 'dot ' + (status.core.running ? (hostOffline ? 'warn' : (hasCrit ? 'down' : 'ok')) : '');
+  flowLiveDot.className = 'dot ' + (status.core.running
+    ? (hostOffline ? 'warn' : (hasCrit ? 'down' : (liveFlowingEpCount > 0 ? 'ok pulse-ok' : 'ok')))
+    : '');
   document.getElementById('flowLiveSub').textContent = status.core.running
-    ? (hostOffline ? '等待本机联网' : t('ports.live'))
+    ? (hostOffline
+        ? '等待本机联网'
+        : (liveFlowingEpCount > 0
+            ? `实时传输中 · ↓ ${fmtRate(stLive.down_bps || 0)} · ↑ ${fmtRate(stLive.up_bps || 0)}`
+            : '实时监测 · 空闲待命'))
     : t('core.stopped');
 
   const offBar = document.getElementById('offlineBar');
@@ -1323,6 +1377,32 @@ function renderAll() {
   }
 }
 
+const FLOW_PALETTE_LIGHT = ['#16a34a', '#0284c7', '#7c3aed', '#d97706', '#e11d48'];
+const FLOW_PALETTE_DARK = ['#22c55e', '#38bdf8', '#a78bfa', '#fbbf24', '#fb7185'];
+
+function flowAccentColor(idx) {
+  const pal = isDarkMode() ? FLOW_PALETTE_DARK : FLOW_PALETTE_LIGHT;
+  return pal[Math.abs(Number(idx) || 0) % pal.length];
+}
+
+function flowSpeedTier(bps) {
+  const v = Number(bps) || 0;
+  if (v >= 1024 * 1024) return 3;
+  if (v >= 64 * 1024) return 2;
+  if (v > 0) return 1;
+  return 0;
+}
+
+function fmtLiveFlowBadge(flowObj) {
+  if (!flowObj || !flowObj.flowing) return '';
+  const dn = Number(flowObj.down_bps) || 0;
+  const up = Number(flowObj.up_bps) || 0;
+  if (dn > 0) return `↓ ${fmtRate(dn)}`;
+  if (up > 0) return `↑ ${fmtRate(up)}`;
+  const conns = Number(flowObj.active_connections) || 0;
+  return conns > 0 ? `${conns} 连接` : '传输中';
+}
+
 function renderPorts() {
   if (isDraggingUI) return;
   const eps = status.endpoints || [];
@@ -1330,6 +1410,12 @@ function renderPorts() {
   const groups = status.groups || [];
   const nodeById = {};
   nodes.forEach(n => { nodeById[n.node.id] = n; });
+  const epById = {};
+  const epColorById = {};
+  eps.forEach((item, idx) => {
+    epById[item.endpoint.id] = item;
+    epColorById[item.endpoint.id] = flowAccentColor(idx);
+  });
   const groupCountById = {};
   nodes.forEach(nr => {
     if (nr.node.group_id) {
@@ -1344,156 +1430,455 @@ function renderPorts() {
   }
   document.getElementById('flowCard').classList.remove('hidden');
 
-  if (!focusedEndpointId || !eps.some(e => e.endpoint.id === focusedEndpointId)) {
-    const critEp = eps.find(e => e.all_down);
-    focusedEndpointId = (critEp || eps[0]).endpoint.id;
+  if (focusedEndpointId && !epById[focusedEndpointId]) {
+    focusedEndpointId = '';
   }
-  const focused = eps.find(e => e.endpoint.id === focusedEndpointId) || eps[0];
-  const fep = focused.endpoint;
-  const isGroupBound = !!(fep.group_id && focused.group_name);
-  const boundIds = focused.effective_node_ids || fep.node_ids || [];
-  const unboundNodes = nodes.filter(nr => nr.node.enabled && !boundIds.includes(nr.node.id));
+  const isOverviewMode = !focusedEndpointId && eps.length > 1;
+  const focused = focusedEndpointId ? epById[focusedEndpointId] : (eps.length === 1 ? eps[0] : null);
+  const fep = focused ? focused.endpoint : null;
+  const isGroupBound = !!(focused && fep.group_id && focused.group_name);
+  const boundIds = focused ? (focused.effective_node_ids || fep.node_ids || []) : [];
+  const unboundNodes = focused ? nodes.filter(nr => nr.node.enabled && !boundIds.includes(nr.node.id)) : [];
 
-  const targetSelectHtml = `
-    <div class="flow-target-wrap">
-      <span class="flow-target-lbl">路由目标</span>
-      <select class="flow-target-select" data-ep-target-select="${esc(fep.id)}" title="为当前端口指定具体节点队列，或直接指定一个节点分组按组内顺序自动路由">
-        <option value="" ${!isGroupBound ? 'selected' : ''}>指定节点（手动队列）</option>
-        ${groups.length ? `
-          <optgroup label="按分组排序自动路由">
-            ${groups.map(g => `<option value="group:${esc(g.id)}" ${fep.group_id === g.id ? 'selected' : ''}>分组：${esc(g.name)}（${groupCountById[g.id] || 0} 节点）</option>`).join('')}
-          </optgroup>` : ''}
-      </select>
-    </div>`;
+  const running = !!(status.core && status.core.running);
+  const stSummary = status.stats || {};
+  const liveEpById = {};
+  (stSummary.live_endpoints || []).forEach(e => { liveEpById[e.endpoint_id] = e; });
+  const liveNodeById = {};
+  (stSummary.live_nodes || []).forEach(n => { liveNodeById[n.node_id] = n; });
+  const liveRoutes = stSummary.live_routes || [];
 
-  const headSummary = isGroupBound
-    ? `${fep.listen}:${fep.port} · ${protoLabel(fep.protocol)} · 分组「${focused.group_name}」（${boundIds.length} 节点 · 按组内排序自动路由）`
-    : `${fep.listen}:${fep.port} · ${protoLabel(fep.protocol)} · 已绑定 ${boundIds.length} 个节点`;
+  const isEndpointFlowing = item => !!(running && item.endpoint.enabled && !item.all_down && liveEpById[item.endpoint.id]?.flowing);
+  const flowingEps = eps.filter(isEndpointFlowing);
+  const flowingDirectRoutes = running ? liveRoutes.filter(r => r.flowing && r.is_direct && epById[r.endpoint_id]) : [];
 
-  document.getElementById('flowHead').innerHTML = `
-    <div class="flow-head-title">
-      <span>${esc(fep.name)}</span>
-      <span class="mono muted small">${esc(headSummary)}</span>
-    </div>
-    ${targetSelectHtml}`;
+  const flowingSourceEpsForNode = nid => {
+    if (!running) return [];
+    const seen = new Set();
+    const out = [];
+    liveRoutes.forEach(r => {
+      if (r.flowing && !r.is_direct && r.node_id === nid && epById[r.endpoint_id] && !seen.has(r.endpoint_id)) {
+        seen.add(r.endpoint_id);
+        out.push(epById[r.endpoint_id]);
+      }
+    });
+    if (!out.length && liveNodeById[nid]?.flowing) {
+      (liveNodeById[nid].endpoint_ids || []).forEach(eid => {
+        if (epById[eid] && !seen.has(eid)) {
+          seen.add(eid);
+          out.push(epById[eid]);
+        }
+      });
+    }
+    return out;
+  };
+
+  const standbySourceEpsForNode = nid =>
+    eps.filter(item => item.endpoint.enabled && !item.all_down && item.active_node_id === nid);
+
+  const renderPortTagsHtml = (nid, includeStandby) => {
+    const liveSrc = flowingSourceEpsForNode(nid);
+    const liveIds = new Set(liveSrc.map(x => x.endpoint.id));
+    const chips = liveSrc.map(item => {
+      const col = epColorById[item.endpoint.id];
+      return `<span class="flow-port-tag is-live mono" style="--tag-col:${col}" data-focus-ep="${esc(item.endpoint.id)}" title="${esc(item.endpoint.name)} (:${item.endpoint.port}) 实时流量正经由此节点发出">
+        <i class="flow-port-dot"></i>:${item.endpoint.port}
+      </span>`;
+    });
+    if (includeStandby) {
+      standbySourceEpsForNode(nid).forEach(item => {
+        if (liveIds.has(item.endpoint.id)) return;
+        chips.push(`<span class="flow-port-tag mono" data-focus-ep="${esc(item.endpoint.id)}" title="端口 ${esc(item.endpoint.name)} (:${item.endpoint.port}) 当前默认出口">:${item.endpoint.port}</span>`);
+      });
+    }
+    return chips.length ? `<span class="flow-port-tags">${chips.join('')}</span>` : '';
+  };
+
+  if (isOverviewMode) {
+    const headSummary = flowingEps.length > 0
+      ? `${flowingEps.length} 个端口实时传输中 · ↓ ${fmtRate(stSummary.down_bps || 0)} · ↑ ${fmtRate(stSummary.up_bps || 0)}（点击任意端口可管理故障转移队列）`
+      : `共 ${eps.length} 个监听端口 · 任意端口有流量时将自动点亮对应端口与出口节点（点击端口可管理队列）`;
+    document.getElementById('flowHead').innerHTML = `
+      <div class="flow-head-title">
+        <span>实时流量拓扑</span>
+        <span class="mono muted small">${esc(headSummary)}</span>
+      </div>`;
+  } else {
+    const targetSelectHtml = `
+      <div class="flow-head-actions">
+        ${eps.length > 1 ? `<button type="button" class="flow-overview-btn" data-clear-focus-ep="1" title="返回查看全部端口实时流量拓扑">← 全部端口实时</button>` : ''}
+        <div class="flow-target-wrap">
+          <span class="flow-target-lbl">路由目标</span>
+          <select class="flow-target-select" data-ep-target-select="${esc(fep.id)}" title="为当前端口指定具体节点队列，或直接指定一个节点分组按组内顺序自动路由">
+            <option value="" ${!isGroupBound ? 'selected' : ''}>指定节点（手动队列）</option>
+            ${groups.length ? `
+              <optgroup label="按分组排序自动路由">
+                ${groups.map(g => `<option value="group:${esc(g.id)}" ${fep.group_id === g.id ? 'selected' : ''}>分组：${esc(g.name)}（${groupCountById[g.id] || 0} 节点）</option>`).join('')}
+              </optgroup>` : ''}
+          </select>
+        </div>
+      </div>`;
+
+    const headSummary = isGroupBound
+      ? `${fep.listen}:${fep.port} · ${protoLabel(fep.protocol)} · 分组「${focused.group_name}」（${boundIds.length} 节点 · 按组内排序自动路由）`
+      : `${fep.listen}:${fep.port} · ${protoLabel(fep.protocol)} · 已绑定 ${boundIds.length} 个节点`;
+
+    document.getElementById('flowHead').innerHTML = `
+      <div class="flow-head-title">
+        <span>${esc(fep.name)}</span>
+        <span class="mono muted small">${esc(headSummary)}</span>
+      </div>
+      ${targetSelectHtml}`;
+  }
 
   document.getElementById('flowEndpoints').innerHTML = eps.map(item => {
     const ep = item.endpoint;
-    const isSel = ep.id === focused.endpoint.id;
+    const isSel = !isOverviewMode && focused && ep.id === focused.endpoint.id;
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
-    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
+    const epFlow = liveEpById[ep.id];
+    const isFlowing = isEndpointFlowing(item);
+    const epCol = epColorById[ep.id];
+    const epBps = epFlow ? ((Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0)) : 0;
+    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (isFlowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn')));
     const tags = [protoLabel(ep.protocol), isLan ? t('ports.lan') : t('ports.local'), ep.auth?.enabled ? t('ports.authOn') : ''].filter(Boolean).join(' · ');
+
+    let liveBadgeHtml = '';
+    let liveExitHtml = '';
+    if (isFlowing) {
+      liveBadgeHtml = `<span class="flow-ep-live-badge mono">${esc(fmtLiveFlowBadge(epFlow))}</span>`;
+      const activeNids = (epFlow.active_nodes || []).filter(id => !!nodeById[id]);
+      if (activeNids.length > 0) {
+        const firstNr = nodeById[activeNids[0]];
+        const extra = activeNids.length > 1 ? ` +${activeNids.length - 1}` : '';
+        liveExitHtml = `<div class="flow-ep-exit-line" title="当前实时流量出口节点">→ ${nodeFlagHtml(firstNr.health, 'xs', firstNr.node.country_code)}<span>${esc(firstNr.node.name + extra)}</span></div>`;
+      } else if (epFlow.direct_active) {
+        liveExitHtml = `<div class="flow-ep-exit-line" title="当前命中直连分流规则">→ <span>直连出口</span></div>`;
+      } else if (item.active_node_id && nodeById[item.active_node_id]) {
+        const nr = nodeById[item.active_node_id];
+        liveExitHtml = `<div class="flow-ep-exit-line">→ ${nodeFlagHtml(nr.health, 'xs', nr.node.country_code)}<span>${esc(nr.node.name)}</span></div>`;
+      }
+    }
+
     return `
-      <div class="flow-ep-box ${isSel ? 'selected' : ''} ${item.all_down ? 'all-down' : ''}" data-focus-ep="${esc(ep.id)}">
+      <div class="flow-ep-box ${isSel ? 'selected' : ''} ${isFlowing ? 'is-flowing' : ''} ${item.all_down ? 'all-down' : ''}"
+           style="--ep-flow-col:${epCol}"
+           data-focus-ep="${esc(ep.id)}"
+           data-ep-flowing="${isFlowing ? '1' : '0'}"
+           data-ep-bps="${epBps}"
+           data-ep-color="${epCol}"
+           title="${esc(isSel && eps.length > 1 ? '再次点击返回全部端口实时视图' : '点击管理该端口的故障转移队列')}">
         <span class="dot ${dCls}"></span>
         <div class="flow-ep-body">
           <div class="flow-ep-top">
             <span>${esc(ep.name)}</span>
+            ${liveBadgeHtml}
           </div>
           <div class="flow-ep-addr mono">${esc(ep.listen)}:${ep.port}</div>
           <div class="flow-ep-addr">${esc(tags)}</div>
           ${item.group_name ? `<div class="flow-ep-group-tag">分组 · ${esc(item.group_name)}</div>` : ''}
+          ${liveExitHtml}
         </div>
       </div>`;
   }).join('');
 
-  const hubLive = !!(status.core.running && fep.enabled && !focused.all_down && focused.active_node_id);
-  const hubPillText = isGroupBound ? `分组 · ${focused.group_name}` : t('ports.inOrder');
+  const anyFlowing = running && flowingEps.length > 0;
+  const anyDown = eps.some(e => e.all_down);
+  const hubAddrText = anyFlowing
+    ? `↓ ${fmtRate(stSummary.down_bps || 0)} · ↑ ${fmtRate(stSummary.up_bps || 0)}`
+    : (focused ? `${fep.listen}:${fep.port}` : `${eps.filter(e => e.endpoint.enabled).length} 监听端口`);
+  const hubPillText = !running
+    ? t('core.stopped')
+    : (anyFlowing
+        ? (flowingEps.length > 1 ? `${flowingEps.length} 端口传输中` : `${flowingEps[0].endpoint.name} 传输中`)
+        : (focused && isGroupBound ? `分组 · ${focused.group_name}` : '空闲待命'));
+
   document.getElementById('flowCenter').innerHTML = `
-    <div class="flow-hub ${hubLive ? 'is-live' : ''}" id="flowHub">
+    <div class="flow-hub ${anyFlowing ? 'is-live' : ''}" id="flowHub">
       <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
         <rect width="24" height="24" rx="6" fill="currentColor"/>
         <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
-        <circle cx="16.4" cy="12" r="2.2" fill="${focused.all_down ? '#ef4444' : (status.core.running ? '#22c55e' : '#a1a1aa')}"/>
+        <circle cx="16.4" cy="12" r="2.2" fill="${anyDown ? '#ef4444' : (running ? '#22c55e' : '#a1a1aa')}"/>
       </svg>
       <div class="flow-hub-title">HS-PRX</div>
-      <div class="flow-hub-addr mono">${esc(fep.listen)}:${fep.port}</div>
+      <div class="flow-hub-addr mono">${esc(hubAddrText)}</div>
       <span class="flow-hub-pill">${esc(hubPillText)}</span>
     </div>`;
 
-  // 第一状态页默认仅显示真实延迟（清晰不截断；完整三项指标见悬停提示或「节点」页）
-  const nodeRowsHtml = boundIds.map((nid, idx) => {
+  const renderLiveDirectRowHtml = () => {
+    if (!flowingDirectRoutes.length) return '';
+    let up = 0;
+    let dn = 0;
+    let conns = 0;
+    const cols = [];
+    const seenEp = new Set();
+    const tags = [];
+    flowingDirectRoutes.forEach(r => {
+      up += Number(r.up_bps) || 0;
+      dn += Number(r.down_bps) || 0;
+      conns += Number(r.active_connections) || 0;
+      const item = epById[r.endpoint_id];
+      if (item && !seenEp.has(r.endpoint_id)) {
+        seenEp.add(r.endpoint_id);
+        const col = epColorById[r.endpoint_id];
+        cols.push(col);
+        tags.push(`<span class="flow-port-tag is-live mono" style="--tag-col:${col}" data-focus-ep="${esc(item.endpoint.id)}"><i class="flow-port-dot"></i>:${item.endpoint.port}</span>`);
+      }
+    });
+    const bps = up + dn;
+    const primaryCol = cols[0] || flowAccentColor(0);
+    const rateTxt = fmtLiveFlowBadge({ flowing: true, down_bps: dn, up_bps: up, active_connections: conns });
+    return `
+      <div class="flow-node-row is-flowing is-direct-row"
+           style="--node-flow-col:${primaryCol}"
+           data-flow-node="__direct__"
+           data-flow-state="flowing"
+           data-node-flowing="1"
+           data-node-bps="${bps}"
+           data-node-colors="${esc(cols.join(','))}"
+           title="命中中国大陆 / 局域网 / 白名单分流规则，直接由本机网络发出">
+        <div class="flow-node-left">
+          <span class="dot ok pulse-ok"></span>
+          <span class="node-flag">🌐</span>
+          <span class="flow-node-name">直连出口（DIRECT）</span>
+          <span class="flow-port-tags">${tags.join('')}</span>
+        </div>
+        <div class="flow-node-right">
+          <span class="flow-node-state mono">${esc(rateTxt)}</span>
+        </div>
+      </div>`;
+  };
+
+  const renderOverviewNodeRowHtml = (nid, compactOther = false) => {
     const nr = nodeById[nid];
     if (!nr) return '';
-    const isActive = focused.active_node_id === nid && !focused.all_down;
+    const nFlow = liveNodeById[nid];
+    const liveSrc = flowingSourceEpsForNode(nid);
+    const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
+    const standbySrc = standbySourceEpsForNode(nid);
+    const isServing = standbySrc.length > 0;
     const isDown = nr.health.status === 'down';
+    const nBps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
+    const cols = liveSrc.map(x => epColorById[x.endpoint.id]);
+    const primaryCol = cols[0] || flowAccentColor(0);
     const realMS = nr.health.latency_ms || 0;
     const realStr = realMS > 0 ? `${realMS} ms` : '';
+
     let stateText = t('ports.standby');
-    if (isActive) {
+    if (isFlowing) {
+      const rateBadge = fmtLiveFlowBadge(nFlow || { flowing: true });
+      stateText = realStr ? `${rateBadge} · ${realStr}` : rateBadge;
+    } else if (isServing) {
       stateText = realStr ? `${t('ports.serving')} · ${realStr}` : t('ports.serving');
     } else if (isDown) {
       stateText = nr.health.last_error ? `${t('ports.down')} · ${nr.health.last_error}` : t('ports.down');
     } else if (realStr) {
       stateText = `${t('ports.standby')} · ${realStr}`;
     }
-    const leadDot = isActive ? (status.core.running ? 'dot ok pulse-ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring');
-    const opsHtml = isGroupBound
-      ? `
-        ${idx > 0 ? `<button class="chip-op" data-move-group="${esc(fep.group_id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移分组内优先级">↑</button>` : ''}
-        ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-group="${esc(fep.group_id)}" data-move-idx="${idx}" data-move-dir="1" title="下移分组内优先级">↓</button>` : ''}`
-      : `
-        ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移优先级">↑</button>` : ''}
-        ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="1" title="下移优先级">↓</button>` : ''}
-        <button class="chip-op" data-unbind-ep="${esc(fep.id)}" data-unbind-node="${esc(nid)}" title="解绑该节点">×</button>`;
+
+    const leadDot = isFlowing
+      ? 'dot ok pulse-ok'
+      : (isServing ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring'));
+    const focusTargetEp = (liveSrc[0] || standbySrc[0] || eps.find(e => (e.effective_node_ids || e.endpoint.node_ids || []).includes(nid)));
+    const flowStateAttr = isFlowing ? 'flowing' : (isServing ? 'active' : (isDown ? 'down' : 'idle'));
+
     return `
-      <div class="flow-node-row ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}" data-select-ep="${esc(fep.id)}" data-select-node="${esc(nid)}" data-flow-node="${esc(nid)}" data-flow-state="${isActive ? 'active' : (isDown ? 'down' : 'idle')}" title="${esc(fmtNodeTooltip(nr.health))}">
+      <div class="flow-node-row ${isFlowing ? 'is-flowing' : ''} ${isServing ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
+           style="--node-flow-col:${primaryCol}"
+           ${focusTargetEp ? `data-overview-focus-ep="${esc(focusTargetEp.endpoint.id)}"` : ''}
+           data-flow-node="${esc(nid)}"
+           data-flow-state="${flowStateAttr}"
+           data-node-flowing="${isFlowing ? '1' : '0'}"
+           data-node-bps="${nBps}"
+           data-node-colors="${esc(cols.join(','))}"
+           title="${esc(fmtNodeTooltip(nr.health))}">
         <div class="flow-node-left">
           <span class="${leadDot}"></span>
-          <span class="flow-node-rank mono">#${idx + 1}</span>
           ${nodeFlagHtml(nr.health, '', nr.node.country_code)}
           <span class="flow-node-name">${esc(nr.node.name)}</span>
+          ${renderPortTagsHtml(nid, !compactOther)}
           <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
         </div>
         <div class="flow-node-right">
           <span class="flow-node-state mono">${esc(stateText)}</span>
-          <span class="node-ops">${opsHtml}</span>
         </div>
       </div>`;
-  }).join('');
+  };
 
-  let flowNodesFooter = '';
-  if (isGroupBound) {
-    flowNodesFooter = `
-      <div class="flow-group-bar">
-        <span class="flow-group-bar-left">跟随分组「<b>${esc(focused.group_name)}</b>」节点排序自动路由与故障转移</span>
-        <button type="button" class="ghost-text small" data-jump-group="${esc(fep.group_id)}">管理分组排序 ›</button>
-      </div>`;
-  } else if (unboundNodes.length > 0) {
-    flowNodesFooter = `
-      <select class="flow-bind-select" data-bind-select="${esc(fep.id)}">
-        <option value="">${esc(t('ports.bindAdd'))}</option>
-        ${unboundNodes.map(nr => {
-          const ft = countryFlagText(nr.health.country_code || nr.node.country_code, nr.health.country_flag);
-          return `<option value="${esc(nr.node.id)}">${esc((ft ? ft + ' ' : '') + nr.node.name)}</option>`;
-        }).join('')}
-      </select>`;
-  }
+  if (isOverviewMode) {
+    const candidateSet = new Set();
+    (stSummary.live_nodes || []).forEach(n => { if (n.flowing && nodeById[n.node_id]) candidateSet.add(n.node_id); });
+    eps.forEach(item => {
+      if (item.active_node_id && nodeById[item.active_node_id]) candidateSet.add(item.active_node_id);
+    });
+    eps.forEach(item => {
+      if (!item.endpoint.enabled) return;
+      (item.effective_node_ids || item.endpoint.node_ids || []).forEach(id => {
+        if (nodeById[id]) candidateSet.add(id);
+      });
+    });
 
-  const emptyNodesHtml = isGroupBound
-    ? `<div class="empty">分组「${esc(focused.group_name)}」内暂无节点，请前往「节点」页将节点拖入该分组</div>`
-    : `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
+    const orderedIds = Array.from(candidateSet).sort((a, b) => {
+      const fa = liveNodeById[a]?.flowing ? 1 : 0;
+      const fb = liveNodeById[b]?.flowing ? 1 : 0;
+      if (fa !== fb) return fb - fa;
+      const ba = (liveNodeById[a]?.down_bps || 0) + (liveNodeById[a]?.up_bps || 0);
+      const bb = (liveNodeById[b]?.down_bps || 0) + (liveNodeById[b]?.up_bps || 0);
+      if (ba !== bb) return bb - ba;
+      const sa = standbySourceEpsForNode(a).length > 0 ? 1 : 0;
+      const sb = standbySourceEpsForNode(b).length > 0 ? 1 : 0;
+      if (sa !== sb) return sb - sa;
+      const da = nodeById[a]?.health?.status === 'down' ? 1 : 0;
+      const db = nodeById[b]?.health?.status === 'down' ? 1 : 0;
+      if (da !== db) return da - db;
+      return 0;
+    });
 
-  document.getElementById('flowNodes').innerHTML =
-    (nodeRowsHtml || emptyNodesHtml) + flowNodesFooter;
+    const rowsHtml = orderedIds.map(nid => renderOverviewNodeRowHtml(nid, false)).join('') + renderLiveDirectRowHtml();
+    document.getElementById('flowNodes').innerHTML = rowsHtml || `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
+  } else {
+    // Focused single-port queue view (still animating live traffic across ALL flowing ports & nodes!)
+    const boundSet = new Set(boundIds);
+    const nodeRowsHtml = boundIds.map((nid, idx) => {
+      const nr = nodeById[nid];
+      if (!nr) return '';
+      const isActive = focused.active_node_id === nid && !focused.all_down;
+      const isDown = nr.health.status === 'down';
+      const nFlow = liveNodeById[nid];
+      const liveSrc = flowingSourceEpsForNode(nid);
+      const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
+      const nBps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
+      const cols = liveSrc.map(x => epColorById[x.endpoint.id]);
+      const primaryCol = cols[0] || epColorById[fep.id] || flowAccentColor(0);
 
-  const activeNr = focused.active_node_id ? nodeById[focused.active_node_id] : null;
-  let leadHtml = esc(isGroupBound ? `分组「${focused.group_name}」暂无可用节点` : t('ports.noNodes'));
-  if (focused.all_down) {
-    leadHtml = esc(`${fep.name} (:${fep.port}) · ${t('ports.allDown')}`);
-  } else if (activeNr) {
-    const aCC = normalizeCountryCodeClient(activeNr.health.country_code || activeNr.node.country_code);
-    const flHtml = (aCC || activeNr.health.country_flag)
-      ? countryFlagHtml(aCC, activeNr.health.country_flag, 'sm inline')
+      const realMS = nr.health.latency_ms || 0;
+      const realStr = realMS > 0 ? `${realMS} ms` : '';
+      let stateText = t('ports.standby');
+      if (isFlowing) {
+        const rateBadge = fmtLiveFlowBadge(nFlow || { flowing: true });
+        stateText = realStr ? `${rateBadge} · ${realStr}` : rateBadge;
+      } else if (isActive) {
+        stateText = realStr ? `${t('ports.serving')} · ${realStr}` : t('ports.serving');
+      } else if (isDown) {
+        stateText = nr.health.last_error ? `${t('ports.down')} · ${nr.health.last_error}` : t('ports.down');
+      } else if (realStr) {
+        stateText = `${t('ports.standby')} · ${realStr}`;
+      }
+      const leadDot = isFlowing
+        ? 'dot ok pulse-ok'
+        : (isActive ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring'));
+      const opsHtml = isGroupBound
+        ? `
+          ${idx > 0 ? `<button class="chip-op" data-move-group="${esc(fep.group_id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移分组内优先级">↑</button>` : ''}
+          ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-group="${esc(fep.group_id)}" data-move-idx="${idx}" data-move-dir="1" title="下移分组内优先级">↓</button>` : ''}`
+        : `
+          ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移优先级">↑</button>` : ''}
+          ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="1" title="下移优先级">↓</button>` : ''}
+          <button class="chip-op" data-unbind-ep="${esc(fep.id)}" data-unbind-node="${esc(nid)}" title="解绑该节点">×</button>`;
+      const flowStateAttr = isFlowing ? 'flowing' : (isActive ? 'active' : (isDown ? 'down' : 'idle'));
+      return `
+        <div class="flow-node-row ${isFlowing ? 'is-flowing' : ''} ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
+             style="--node-flow-col:${primaryCol}"
+             data-select-ep="${esc(fep.id)}"
+             data-select-node="${esc(nid)}"
+             data-flow-node="${esc(nid)}"
+             data-flow-state="${flowStateAttr}"
+             data-node-flowing="${isFlowing ? '1' : '0'}"
+             data-node-bps="${nBps}"
+             data-node-colors="${esc(cols.join(','))}"
+             title="${esc(fmtNodeTooltip(nr.health))}">
+          <div class="flow-node-left">
+            <span class="${leadDot}"></span>
+            <span class="flow-node-rank mono">#${idx + 1}</span>
+            ${nodeFlagHtml(nr.health, '', nr.node.country_code)}
+            <span class="flow-node-name">${esc(nr.node.name)}</span>
+            ${isFlowing ? renderPortTagsHtml(nid, false) : ''}
+            <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
+          </div>
+          <div class="flow-node-right">
+            <span class="flow-node-state mono">${esc(stateText)}</span>
+            <span class="node-ops">${opsHtml}</span>
+          </div>
+        </div>`;
+    }).join('');
+
+    // Show any OTHER ports' actively flowing exit nodes right below so simultaneous multi-port flow is never hidden.
+    const extraFlowNodeIds = running
+      ? (stSummary.live_nodes || [])
+          .filter(n => n.flowing && nodeById[n.node_id] && !boundSet.has(n.node_id))
+          .map(n => n.node_id)
+      : [];
+    const directRowHtml = renderLiveDirectRowHtml();
+    const extraFlowHtml = (extraFlowNodeIds.length > 0 || directRowHtml)
+      ? `<div class="flow-other-divider">实时活跃出口</div>${extraFlowNodeIds.map(id => renderOverviewNodeRowHtml(id, true)).join('')}${directRowHtml}`
       : '';
-    const l = activeNr.health.latency_ms > 0 ? `（${activeNr.health.latency_ms} ms）` : '';
-    const grpNote = isGroupBound ? `（分组「${focused.group_name}」）` : '';
-    leadHtml = `${esc(`${fep.name} (:${fep.port})${grpNote} 当前由 `)}${flHtml}${esc(`${activeNr.node.name}${l} 承载流量`)}`;
+
+    let flowNodesFooter = '';
+    if (isGroupBound) {
+      flowNodesFooter = `
+        <div class="flow-group-bar">
+          <span class="flow-group-bar-left">跟随分组「<b>${esc(focused.group_name)}</b>」节点排序自动路由与故障转移</span>
+          <button type="button" class="ghost-text small" data-jump-group="${esc(fep.group_id)}">管理分组排序 ›</button>
+        </div>`;
+    } else if (unboundNodes.length > 0) {
+      flowNodesFooter = `
+        <select class="flow-bind-select" data-bind-select="${esc(fep.id)}">
+          <option value="">${esc(t('ports.bindAdd'))}</option>
+          ${unboundNodes.map(nr => {
+            const ft = countryFlagText(nr.health.country_code || nr.node.country_code, nr.health.country_flag);
+            return `<option value="${esc(nr.node.id)}">${esc((ft ? ft + ' ' : '') + nr.node.name)}</option>`;
+          }).join('')}
+        </select>`;
+    }
+
+    const emptyNodesHtml = isGroupBound
+      ? `<div class="empty">分组「${esc(focused.group_name)}」内暂无节点，请前往「节点」页将节点拖入该分组</div>`
+      : `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
+
+    document.getElementById('flowNodes').innerHTML =
+      (nodeRowsHtml || emptyNodesHtml) + extraFlowHtml + flowNodesFooter;
   }
+
+  let leadHtml = '';
+  if (anyFlowing) {
+    const segs = [];
+    flowingEps.forEach(item => {
+      const ep = item.endpoint;
+      const ef = liveEpById[ep.id];
+      const rate = fmtLiveFlowBadge(ef);
+      const activeNids = (ef.active_nodes || []).filter(id => !!nodeById[id]);
+      if (activeNids.length > 0) {
+        const nr = nodeById[activeNids[0]];
+        const flHtml = nodeFlagHtml(nr.health, 'sm inline', nr.node.country_code);
+        const extra = activeNids.length > 1 ? ` 等 ${activeNids.length} 节点` : '';
+        segs.push(`${esc(`${ep.name} (:${ep.port}) → `)}${flHtml}${esc(`${nr.node.name}${extra}`)} <span class="mono muted">(${esc(rate)})</span>`);
+      } else if (ef.direct_active) {
+        segs.push(`${esc(`${ep.name} (:${ep.port}) → 直连出口`)} <span class="mono muted">(${esc(rate)})</span>`);
+      } else if (item.active_node_id && nodeById[item.active_node_id]) {
+        const nr = nodeById[item.active_node_id];
+        const flHtml = nodeFlagHtml(nr.health, 'sm inline', nr.node.country_code);
+        segs.push(`${esc(`${ep.name} (:${ep.port}) → `)}${flHtml}${esc(nr.node.name)} <span class="mono muted">(${esc(rate)})</span>`);
+      }
+    });
+    leadHtml = `实时流量：${segs.join(' · ')}`;
+  } else if (focused) {
+    const activeNr = focused.active_node_id ? nodeById[focused.active_node_id] : null;
+    leadHtml = esc(isGroupBound ? `分组「${focused.group_name}」暂无可用节点` : t('ports.noNodes'));
+    if (focused.all_down) {
+      leadHtml = esc(`${fep.name} (:${fep.port}) · ${t('ports.allDown')}`);
+    } else if (activeNr) {
+      const flHtml = nodeFlagHtml(activeNr.health, 'sm inline', activeNr.node.country_code);
+      const l = activeNr.health.latency_ms > 0 ? `（${activeNr.health.latency_ms} ms）` : '';
+      const grpNote = isGroupBound ? `（分组「${focused.group_name}」）` : '';
+      leadHtml = `${esc(`${fep.name} (:${fep.port})${grpNote} 当前就绪出口：` )}${flHtml}${esc(`${activeNr.node.name}${l}`)}`;
+    }
+  } else {
+    const readyCount = eps.filter(e => e.endpoint.enabled && !e.all_down && e.active_node_id).length;
+    leadHtml = esc(`当前所有端口处于空闲待命（${readyCount}/${eps.length} 个端口就绪），产生代理流量时将自动点亮实时路径`);
+  }
+
   const evs = (status.recent_events || []).slice(0, 3);
   const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
   const downPorts = eps.filter(e => e.all_down).length;
-  const stSummary = status.stats || {};
 
   document.getElementById('flowFoot').innerHTML = `
     <div class="flow-trace">
@@ -1537,7 +1922,9 @@ function renderPorts() {
     const socksUrl = `socks5h://${authPrefix}${hostForCopy}:${ep.port}`;
 
     const protoIcon = ep.protocol === 'http' ? 'HTTP' : (ep.protocol === 'socks5' ? 'S5' : '混合');
-    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
+    const epFlow = liveEpById[ep.id];
+    const isFlowing = isEndpointFlowing(item);
+    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (isFlowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn')));
     const activeNrForEp = item.active_node_id ? nodeById[item.active_node_id] : null;
     const epNodeCC = activeNrForEp ? normalizeCountryCodeClient(activeNrForEp.health.country_code || activeNrForEp.node.country_code) : '';
     const activeFlagHtml = activeNrForEp && (epNodeCC || activeNrForEp.health.country_flag)
@@ -1563,6 +1950,7 @@ function renderPorts() {
             <div class="row-title">
               <span class="mono">${esc(ep.listen)}:${ep.port}</span>
               <span>${esc(ep.name)}</span>
+              ${isFlowing ? `<span class="pill-badge ok mono">${esc(fmtLiveFlowBadge(epFlow))}</span>` : ''}
               ${item.group_name ? `<span class="pill-badge group-badge">分组 · ${esc(item.group_name)}</span>` : ''}
               ${ep.auth?.enabled ? `<span class="pill-badge ok">${esc(t('ports.authOn'))}</span>` : ''}
               ${item.all_down ? `<span class="pill-badge down">${esc(t('ports.allDown'))}</span>` : ''}
@@ -1610,21 +1998,10 @@ function drawFlowLines(force = false) {
   const sRect = stage.getBoundingClientRect();
   if (sRect.width === 0 || sRect.height === 0) return;
 
-  // Adjust flow animation speed smoothly based on real-time traffic throughput without restarting SVG motion.
   const st = (status && status.stats) || {};
   const liveBps = (st.down_bps || 0) + (st.up_bps || 0);
-  let dashDur = '1.9s';
-  let pktDur = 2.4;
-  if (liveBps >= 1024 * 1024) {
-    dashDur = '0.75s';
-    pktDur = 1.15;
-  } else if (liveBps >= 64 * 1024) {
-    dashDur = '1.15s';
-    pktDur = 1.65;
-  } else if (liveBps > 0) {
-    dashDur = '1.45s';
-    pktDur = 2.0;
-  }
+  const globalTier = flowSpeedTier(liveBps);
+  const dashDur = globalTier === 3 ? '0.75s' : (globalTier === 2 ? '1.1s' : (globalTier === 1 ? '1.45s' : '1.85s'));
   svg.style.setProperty('--flow-dur', dashDur);
 
   const running = !!(status && status.core && status.core.running);
@@ -1635,7 +2012,7 @@ function drawFlowLines(force = false) {
   const epBoxes = Array.from(stage.querySelectorAll('.flow-ep-box'));
   const nodeRows = Array.from(stage.querySelectorAll('.flow-node-row'));
 
-  // Build layout + state signature so 2s SSE stat ticks never reset SVG <animateMotion> particles.
+  // Build layout + quantized-tier signature so 1s SSE speed jitter never resets SVG <animateMotion> particles.
   const sigParts = [
     Math.round(sRect.width), Math.round(sRect.height),
     Math.round(hubL.x), Math.round(hubL.y), Math.round(hubR.x),
@@ -1643,11 +2020,13 @@ function drawFlowLines(force = false) {
     isDarkMode() ? 'd' : 'l',
     ...epBoxes.map(el => {
       const r = el.getBoundingClientRect();
-      return `e:${el.dataset.focusEp}:${Math.round(r.top - sRect.top)}:${el.classList.contains('selected') ? 1 : 0}:${el.classList.contains('all-down') ? 1 : 0}`;
+      const tier = flowSpeedTier(el.dataset.epBps);
+      return `e:${el.dataset.focusEp}:${Math.round(r.top - sRect.top)}:${el.dataset.epFlowing || 0}:${tier}:${el.dataset.epColor || ''}:${el.classList.contains('selected') ? 1 : 0}:${el.classList.contains('all-down') ? 1 : 0}`;
     }),
     ...nodeRows.map(el => {
       const r = el.getBoundingClientRect();
-      return `n:${el.dataset.flowNode}:${Math.round(r.top - sRect.top)}:${el.dataset.flowState}`;
+      const tier = flowSpeedTier(el.dataset.nodeBps);
+      return `n:${el.dataset.flowNode}:${Math.round(r.top - sRect.top)}:${el.dataset.flowState}:${el.dataset.nodeFlowing || 0}:${tier}:${el.dataset.nodeColors || ''}`;
     })
   ];
   const sig = sigParts.join('|');
@@ -1667,25 +2046,29 @@ function drawFlowLines(force = false) {
     const dx = Math.abs(x2 - x1) * 0.52;
     return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
   };
-  const animatedPackets = (pathD, color, count, durSec) => {
+  const tierParams = tier => {
+    if (tier >= 3) return { count: 2, dur: 1.05 };
+    if (tier === 2) return { count: 2, dur: 1.5 };
+    if (tier === 1) return { count: 2, dur: 1.95 };
+    return { count: 1, dur: 2.2 };
+  };
+  const animatedPackets = (pathD, colors, count, durSec) => {
+    const palette = Array.isArray(colors) && colors.length ? colors : [cOk];
+    const total = Math.max(count, palette.length);
     let out = '';
-    for (let i = 0; i < count; i++) {
-      const begin = (-(durSec / count) * i).toFixed(2);
+    for (let i = 0; i < total; i++) {
+      const col = palette[i % palette.length];
+      const begin = (-(durSec / total) * i).toFixed(2);
       out += `
-        <circle r="3.1" fill="${color}" opacity="0.92">
+        <circle r="3.2" fill="${col}" opacity="0.95">
           <animateMotion dur="${durSec.toFixed(2)}s" begin="${begin}s" repeatCount="indefinite" path="${pathD}" />
         </circle>
-        <circle r="6" fill="${color}" opacity="0.18">
+        <circle r="6.4" fill="${col}" opacity="0.20">
           <animateMotion dur="${durSec.toFixed(2)}s" begin="${begin}s" repeatCount="indefinite" path="${pathD}" />
         </circle>`;
     }
     return out;
   };
-
-  let hasLiveOut = false;
-  nodeRows.forEach(el => {
-    if (el.dataset.flowState === 'active') hasLiveOut = true;
-  });
 
   epBoxes.forEach(el => {
     const r = el.getBoundingClientRect();
@@ -1693,19 +2076,24 @@ function drawFlowLines(force = false) {
     const y1 = r.top - sRect.top + r.height / 2;
     const selected = el.classList.contains('selected');
     const down = el.classList.contains('all-down');
+    const flowing = el.dataset.epFlowing === '1';
+    const col = el.dataset.epColor || cOk;
+    const tier = flowSpeedTier(el.dataset.epBps);
     const d = curveD(x1, y1, hubL.x, hubL.y);
-    if (selected && running && !down && hasLiveOut) {
-      els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="4" class="flow-line-glow" stroke-linecap="round"/>`);
-      els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.7" stroke-dasharray="5 4" class="flow-line-moving-in" stroke-linecap="round"/>`);
-      els.push(animatedPackets(d, cActive, 1, pktDur * 0.92));
-      els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.6" fill="${cActive}"/>`);
-      els.push(`<circle cx="${hubL.x.toFixed(1)}" cy="${hubL.y.toFixed(1)}" r="2.6" fill="${cActive}"/>`);
+
+    if (running && flowing && !down) {
+      const p = tierParams(tier);
+      els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="4.5" class="flow-line-glow" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.9" stroke-dasharray="5 4" class="flow-line-moving-in" stroke-linecap="round"/>`);
+      els.push(animatedPackets(d, [col], p.count, p.dur * 0.92));
+      els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.8" fill="${col}"/>`);
+      els.push(`<circle cx="${hubL.x.toFixed(1)}" cy="${hubL.y.toFixed(1)}" r="2.8" fill="${col}"/>`);
     } else if (down) {
       els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.35" stroke-dasharray="3 4" stroke-linecap="round"/>`);
     } else if (selected) {
-      els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.5" stroke-dasharray="4 4" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.45" opacity="0.65" stroke-linecap="round"/>`);
     } else {
-      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" opacity="0.82" stroke-linecap="round"/>`);
     }
   });
 
@@ -1714,21 +2102,30 @@ function drawFlowLines(force = false) {
     const x2 = r.left - sRect.left;
     const y2 = r.top - sRect.top + r.height / 2;
     const stState = el.dataset.flowState;
+    const flowing = el.dataset.nodeFlowing === '1';
+    const cols = (el.dataset.nodeColors || '').split(',').map(s => s.trim()).filter(Boolean);
+    const primaryCol = cols[0] || cOk;
+    const tier = flowSpeedTier(el.dataset.nodeBps);
     const d = curveD(hubR.x, hubR.y, x2, y2);
-    if (stState === 'active') {
+
+    if (running && flowing) {
+      const p = tierParams(tier);
+      els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="5" class="flow-line-glow" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="2" stroke-dasharray="6 5" class="flow-line-moving-out" stroke-linecap="round"/>`);
+      els.push(animatedPackets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
+      els.push(`<circle cx="${hubR.x.toFixed(1)}" cy="${hubR.y.toFixed(1)}" r="2.9" fill="${primaryCol}"/>`);
+      els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.9" fill="${primaryCol}"/>`);
+    } else if (stState === 'active') {
       if (running) {
-        els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="5" class="flow-line-glow" stroke-linecap="round"/>`);
-        els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="2" stroke-dasharray="6 5" class="flow-line-moving-out" stroke-linecap="round"/>`);
-        els.push(animatedPackets(d, cOk, 2, pktDur));
-        els.push(`<circle cx="${hubR.x.toFixed(1)}" cy="${hubR.y.toFixed(1)}" r="2.8" fill="${cOk}"/>`);
-        els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.8" fill="${cOk}"/>`);
+        els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="1.5" opacity="0.48" stroke-linecap="round"/>`);
+        els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.2" fill="${cOk}" opacity="0.55"/>`);
       } else {
-        els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.6" stroke-dasharray="4 4" stroke-linecap="round"/>`);
+        els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.4" stroke-dasharray="4 4" opacity="0.55" stroke-linecap="round"/>`);
       }
     } else if (stState === 'down') {
       els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.25" stroke-dasharray="3 4" stroke-linecap="round"/>`);
     } else {
-      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" stroke-dasharray="2.5 4" opacity="0.78" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" stroke-dasharray="2.5 4" opacity="0.72" stroke-linecap="round"/>`);
     }
   });
 
@@ -1777,13 +2174,16 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
   ].filter(Boolean).join(' · ');
 
   const isManualGeo = h.geo_source === 'manual' || !!n.country_code;
-  const geoMeta = h.country_name
-    ? `${h.country_name}${isManualGeo ? ' (手动)' : (h.exit_ip ? ` (${h.exit_ip})` : '')}`
-    : '';
+  const hostPort = (n.server && n.server.includes(':') && !n.server.startsWith('['))
+    ? `[${n.server}]:${n.port}`
+    : `${n.server}:${n.port}`;
   const subMeta = [
-    geoMeta,
-    `${n.server}:${n.port}`,
-    n.sni && n.sni !== n.server ? `SNI:${n.sni}` : '',
+    hostPort,
+    n.sni && n.sni !== n.server ? `SNI:${n.sni}` : ''
+  ].filter(Boolean).join(' · ');
+  const subTooltip = [
+    hostPort,
+    n.sni ? `SNI:${n.sni}` : '',
     n.fingerprint ? `指纹:${n.fingerprint}` : '',
     n.insecure ? '跳过证书校验' : '',
     errNotes
@@ -1813,7 +2213,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
             <span>${esc(n.name)}</span>
             ${boundPorts}
           </div>
-          <div class="row-sub mono" title="${esc(subMeta)}">${esc(subMeta)}</div>
+          <div class="row-sub mono" title="${esc(subTooltip)}">${esc(subMeta)}</div>
         </div>
       </div>
       <div class="row-trailing">
@@ -1829,7 +2229,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
           </button>
         </div>
         <button type="button" class="ghost-text" data-probe-node="${esc(n.id)}" data-probe-mode="all" ${testingAll ? 'disabled' : ''} title="依次测试真实延迟、TCP Ping 与真实速度">${testingAll ? '全测中…' : esc(t('nodes.probeAll'))}</button>
-        <button type="button" class="ghost-text" data-uri-node="${esc(n.id)}" title="复制 anytls:// 节点链接">${esc(t('nodes.copyUri'))}</button>
+        <button type="button" class="ghost-text" data-uri-node="${esc(n.id)}" title="复制完整 anytls:// 节点分享链接（可直接导入到其他设备）">${esc(t('nodes.copyUri'))}</button>
         <button type="button" class="ghost-text" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
         <button type="button" class="ghost-text danger" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
       </div>
@@ -2454,6 +2854,15 @@ function renderSystem() {
   setSwitch(document.getElementById('dnsHijackChk'), !!dns.hijack_dns);
   setSwitch(document.getElementById('dnsResolveIPChk'), !!dns.resolve_for_ip_rules);
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${buildModeLabel(status.build_mode)}`;
+
+  const allBadge = document.getElementById('backupAllSummaryBadge');
+  if (allBadge) {
+    allBadge.textContent = `${(status.nodes || []).length} 节点 · ${(status.endpoints || []).length} 端口`;
+  }
+  const nodesBadge = document.getElementById('backupNodesSummaryBadge');
+  if (nodesBadge) {
+    nodesBadge.textContent = `${(status.groups || []).length} 分组 · ${(status.nodes || []).length} 节点`;
+  }
 }
 
 function renderAppUpdateCard() {
@@ -2612,8 +3021,19 @@ async function refreshDaemonStatus() {
     const meta = document.getElementById('daemonMetaLine');
     const warnRow = document.getElementById('daemonWarnRow');
     const warn = document.getElementById('daemonWarnLine');
+    const serveBtn = document.getElementById('daemonInstallServeBtn');
+    const appBtn = document.getElementById('daemonInstallAppBtn');
 
     detail.textContent = info.detail || (info.installed ? '开机自启已配置' : '未开启开机自动启动');
+
+    if (serveBtn) {
+      serveBtn.textContent = info.system_installed ? '✓ 开机后台自启（已开启）' : '开机后台自启';
+      serveBtn.classList.toggle('is-active-service', !!info.system_installed);
+    }
+    if (appBtn) {
+      appBtn.textContent = info.user_installed ? '✓ 登录后托盘自启（已开启）' : '登录后托盘自启';
+      appBtn.classList.toggle('is-active-service', !!info.user_installed);
+    }
 
     if (info.installed) {
       if (info.scope === 'both') {
@@ -2675,18 +3095,77 @@ function closeModal() {
   document.getElementById('modalBackdrop').classList.add('hidden');
 }
 
-async function copyText(str) {
-  try {
-    await navigator.clipboard.writeText(str);
-  } catch {
-    const ta = document.createElement('textarea');
-    ta.value = str;
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand('copy');
-    document.body.removeChild(ta);
+async function copyText(str, opts = {}) {
+  const text = String(str ?? '');
+  const okMsg = opts.toastMsg || t('msg.copied');
+  const silent = !!opts.silent;
+  if (!text) return false;
+
+  // Prefer native macOS NSPasteboard bridge inside WKWebView so async copy (e.g. after API fetch) always succeeds.
+  if (HAS_NATIVE_BRIDGE && postNative({ action: 'copyText', text })) {
+    if (!silent) toast(okMsg);
+    return true;
   }
-  toast(t('msg.copied'));
+
+  let copied = false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch {}
+  }
+
+  if (!copied) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      copied = !!document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch {
+      copied = false;
+    }
+  }
+
+  if (copied) {
+    if (!silent) toast(okMsg);
+    return true;
+  }
+  if (!silent && opts.warnOnFail !== false) {
+    toast('当前浏览器环境拒绝自动写入剪贴板，请手动复制');
+  }
+  return false;
+}
+
+function showShareLinkModal(title, uri) {
+  openModal(title || '节点分享链接', `
+    <div class="stack-sm">
+      <div class="small muted">可直接在另一台电脑的 HS-PRX「节点 → 导入链接 / 订阅」中粘贴导入该完整分享链接：</div>
+      <textarea id="shareLinkBox" class="code-area mono" rows="4" readonly>${esc(uri)}</textarea>
+      <div class="modal-foot">
+        <button type="button" class="btn sm" onclick="closeModal()">关闭</button>
+        <button type="button" class="btn sm primary" id="shareLinkCopyBtn">复制完整链接</button>
+      </div>
+    </div>`);
+  const box = document.getElementById('shareLinkBox');
+  const btn = document.getElementById('shareLinkCopyBtn');
+  if (box) {
+    setTimeout(() => { box.focus(); box.select(); }, 30);
+  }
+  if (btn) {
+    btn.addEventListener('click', async () => {
+      const ok = await copyText(uri, { toastMsg: '已复制完整节点分享链接' });
+      if (ok) closeModal();
+    });
+  }
 }
 
 const COUNTRY_SEARCH_ALIASES = {
@@ -4088,6 +4567,14 @@ document.getElementById('statsResetBtn').addEventListener('click', async () => {
 
 // 实时拓扑交互
 document.getElementById('flowCard').addEventListener('click', async e => {
+  const clearFocusBtn = e.target.closest('[data-clear-focus-ep]');
+  if (clearFocusBtn) {
+    e.stopPropagation();
+    focusedEndpointId = '';
+    renderPorts();
+    return;
+  }
+
   const jumpBtn = e.target.closest('[data-jump-group]');
   if (jumpBtn) {
     e.stopPropagation();
@@ -4097,7 +4584,21 @@ document.getElementById('flowCard').addEventListener('click', async e => {
 
   const focusEp = e.target.closest('[data-focus-ep]');
   if (focusEp) {
-    focusedEndpointId = focusEp.dataset.focusEp;
+    e.stopPropagation();
+    const targetId = focusEp.dataset.focusEp;
+    const epCount = (status && status.endpoints || []).length;
+    if (focusEp.classList.contains('flow-ep-box') && focusedEndpointId === targetId && epCount > 1) {
+      focusedEndpointId = '';
+    } else {
+      focusedEndpointId = targetId;
+    }
+    renderPorts();
+    return;
+  }
+
+  const overviewFocus = e.target.closest('[data-overview-focus-ep]');
+  if (overviewFocus) {
+    focusedEndpointId = overviewFocus.dataset.overviewFocusEp;
     renderPorts();
     return;
   }
@@ -4325,8 +4826,58 @@ document.getElementById('nodesList').addEventListener('click', async e => {
 
   const uriBtn = e.target.closest('[data-uri-node]');
   if (uriBtn) {
-    const res = await api('GET', `/api/nodes/${encodeURIComponent(uriBtn.dataset.uriNode)}/uri`);
-    copyText(res.uri);
+    e.stopPropagation();
+    const nodeId = uriBtn.dataset.uriNode;
+    const nr = (status && status.nodes || []).find(x => x.node.id === nodeId);
+    const nodeName = nr ? nr.node.name : '节点';
+    const uriPromise = api('GET', `/api/nodes/${encodeURIComponent(nodeId)}/uri`)
+      .then(res => String((res && res.uri) || '').trim());
+
+    // In external Safari/Chrome browsers (without native macOS bridge), bind ClipboardItem synchronously
+    // to preserve transient user gesture across the async API request.
+    let clipboardWritePromise = null;
+    if (!HAS_NATIVE_BRIDGE && navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof ClipboardItem !== 'undefined') {
+      try {
+        clipboardWritePromise = navigator.clipboard.write([
+          new ClipboardItem({
+            'text/plain': uriPromise.then(uri => {
+              if (!uri || !uri.startsWith('anytls://')) {
+                throw new Error('未获取到有效的 anytls:// 分享链接');
+              }
+              return new Blob([uri], { type: 'text/plain' });
+            })
+          })
+        ]);
+      } catch {
+        clipboardWritePromise = null;
+      }
+    }
+
+    try {
+      const uri = await uriPromise;
+      if (!uri || !uri.startsWith('anytls://')) {
+        throw new Error('未获取到有效的 anytls:// 分享链接');
+      }
+      let copied = false;
+      if (clipboardWritePromise) {
+        try {
+          await clipboardWritePromise;
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        copied = await copyText(uri, { silent: true, warnOnFail: false });
+      }
+      if (copied) {
+        toast(`已复制完整节点分享链接（${nodeName}）`);
+      } else {
+        showShareLinkModal(`节点分享链接 · ${nodeName}`, uri);
+      }
+    } catch (err) {
+      toast(err.message || '复制分享链接失败');
+    }
     return;
   }
   const delBtn = e.target.closest('[data-del-node]');
@@ -4576,41 +5127,45 @@ document.getElementById('requestNotifyPermBtn').addEventListener('click', async 
 
 // 开机自启（桌面端自动弹窗授权，Linux root 环境下 Web 端可直接配置 systemd）
 document.getElementById('daemonInstallServeBtn').addEventListener('click', async e => {
-  const btn = e.target;
+  const btn = e.currentTarget;
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = isDesktopClient() ? '等待系统授权…' : '配置中…';
+  let ok = false;
   try {
     await api('POST', '/api/daemon/install', { mode: 'serve', system: true });
+    ok = true;
     toast('已开启系统级开机后台自启（重启无需登录即运行）');
     await refreshDaemonStatus();
   } catch (err) {
     toast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = orig;
+    if (!ok) btn.textContent = orig;
   }
 });
 
 document.getElementById('daemonInstallAppBtn').addEventListener('click', async e => {
-  const btn = e.target;
+  const btn = e.currentTarget;
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '配置中…';
+  let ok = false;
   try {
     await api('POST', '/api/daemon/install', { mode: 'app', system: false });
-    toast('已开启登录后托盘自动启动');
+    ok = true;
+    toast('已开启登录后托盘自动启动（自动附着后台服务，不重复启动）');
     await refreshDaemonStatus();
   } catch (err) {
     toast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = orig;
+    if (!ok) btn.textContent = orig;
   }
 });
 
 document.getElementById('daemonUninstallBtn').addEventListener('click', async e => {
-  const btn = e.target;
+  const btn = e.currentTarget;
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '卸载中…';
@@ -4625,6 +5180,270 @@ document.getElementById('daemonUninstallBtn').addEventListener('click', async e 
     btn.textContent = orig;
   }
 });
+
+// 配置与节点导入 / 导出（跨设备一键迁移）
+function inspectBackupPreview(scope, rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) {
+    return { cls: '', msg: '请选择备份文件，或在下方直接粘贴配置 JSON / anytls:// 节点链接' };
+  }
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && obj.format === 'hs-prx-backup') {
+        if (obj.scope === 'all' && obj.config) {
+          const c = obj.config;
+          const gCnt = (c.groups || []).length;
+          const nCnt = (c.nodes || []).length;
+          const eCnt = (c.endpoints || []).length;
+          const ver = obj.app_version ? `（v${obj.app_version}）` : '';
+          if (scope === 'nodes') {
+            return { cls: 'is-ok', msg: `已识别 HS-PRX 完整配置备份${ver}：将仅提取其中 ${gCnt} 个分组与 ${nCnt} 个节点` };
+          }
+          return { cls: 'is-ok', msg: `已识别 HS-PRX 完整配置备份${ver}：${gCnt} 个分组 · ${nCnt} 个节点 · ${eCnt} 个监听端口` };
+        }
+        if (obj.scope === 'nodes' || Array.isArray(obj.nodes)) {
+          const gCnt = (obj.groups || []).length;
+          const nCnt = (obj.nodes || []).length;
+          if (scope === 'all') {
+            return { cls: 'is-warn', msg: `该文件仅包含节点信息（${gCnt} 个分组、${nCnt} 个节点），请改用右侧「导入节点」入口` };
+          }
+          return { cls: 'is-ok', msg: `已识别 HS-PRX 节点备份：${gCnt} 个分组 · ${nCnt} 个节点` };
+        }
+      }
+      if (Array.isArray(obj)) {
+        if (scope === 'all') {
+          return { cls: 'is-warn', msg: `检测到节点数组（${obj.length} 项），并非完整配置文件，请改用「导入节点」` };
+        }
+        return { cls: 'is-ok', msg: `已识别节点 JSON 列表：共 ${obj.length} 个节点` };
+      }
+      if (obj && (Array.isArray(obj.nodes) || Array.isArray(obj.endpoints) || obj.routing || obj.dns)) {
+        const gCnt = (obj.groups || []).length;
+        const nCnt = (obj.nodes || []).length;
+        const eCnt = (obj.endpoints || []).length;
+        if (scope === 'nodes') {
+          return { cls: 'is-ok', msg: `已识别 HS-PRX config.json：将提取其中 ${gCnt} 个分组与 ${nCnt} 个节点` };
+        }
+        return { cls: 'is-ok', msg: `已识别 HS-PRX 原始 config.json：${gCnt} 个分组 · ${nCnt} 个节点 · ${eCnt} 个监听端口` };
+      }
+      return { cls: 'is-warn', msg: 'JSON 格式有效，但未检测到标准 HS-PRX 备份字段，提交后由服务端进一步校验' };
+    } catch {
+      return { cls: 'is-warn', msg: 'JSON 语法不完整，请检查是否粘贴完整' };
+    }
+  }
+  if (scope === 'all') {
+    return { cls: 'is-warn', msg: '全部配置导入需要 JSON 备份文件（由「导出全部配置」或 config.json 生成）' };
+  }
+  const uriMatches = trimmed.match(/anytls:\/\//gi);
+  if (uriMatches && uriMatches.length > 0) {
+    return { cls: 'is-ok', msg: `已识别 ${uriMatches.length} 条 anytls:// 节点分享链接` };
+  }
+  return { cls: '', msg: '已填入文本内容（支持 anytls:// 链接、Base64 订阅、Clash YAML 或节点备份 JSON）' };
+}
+
+function showBackupImportModal(scope) {
+  const isAll = scope === 'all';
+  const title = isAll ? '导入全部配置（一键恢复 / 换机迁移）' : '导入节点信息（节点与分组）';
+  const placeholder = isAll
+    ? '点击上方「选择备份文件」载入 hs-prx-backup-*.json 或 config.json，或直接粘贴 JSON 内容…'
+    : '点击上方「选择备份文件」载入 hs-prx-nodes-*.json / config.json，或直接粘贴 anytls:// 分享链接（可多行）…';
+
+  openModal(title, `
+    <form id="backupImportForm" class="stack-sm">
+      <div class="backup-file-row">
+        <input type="file" id="backupFileInput" class="backup-file-input" accept=".json,.txt,.yaml,.yml,application/json,text/plain" />
+        <button type="button" class="btn sm" id="backupPickFileBtn">选择备份文件…</button>
+        <span class="backup-file-name mono" id="backupFileName">未选择文件</span>
+      </div>
+      ${isAll ? `
+      <div class="backup-preview-box is-warn">
+        导入全部配置将替换当前的节点、分组、监听端口、分流规则、加密 DNS、健康检测与告警设置，并自动执行 sing-box 预检与热重载；本机 API 管理端口、登录账号密码与内核路径将保持不变。
+      </div>` : `
+      <div class="backup-mode-grid" id="backupModeGrid">
+        <label class="backup-mode-card is-selected">
+          <input type="radio" name="import_mode" value="merge" checked />
+          <div>
+            <div class="backup-mode-title">合并去重（推荐）</div>
+            <div class="backup-mode-sub">保留现有节点与端口绑定，按地址/端口/SNI 自动跳过重复节点</div>
+          </div>
+        </label>
+        <label class="backup-mode-card">
+          <input type="radio" name="import_mode" value="replace" />
+          <div>
+            <div class="backup-mode-title">覆盖替换</div>
+            <div class="backup-mode-sub">替换为导入的节点与分组，并自动清理端口中的失效引用</div>
+          </div>
+        </label>
+      </div>`}
+      <label class="field">
+        <span>备份内容</span>
+        <textarea id="backupRawInput" class="code-area mono" rows="7" spellcheck="false" placeholder="${esc(placeholder)}"></textarea>
+      </label>
+      <div class="backup-preview-box" id="backupPreviewBox">请选择备份文件，或在上方粘贴备份内容</div>
+      <div class="modal-foot">
+        <button type="button" class="btn sm" onclick="closeModal()">取消</button>
+        <button type="submit" class="btn sm primary" id="backupImportSubmitBtn">${isAll ? '确认覆盖并导入' : '立即导入节点'}</button>
+      </div>
+    </form>`);
+
+  const fileInput = document.getElementById('backupFileInput');
+  const pickBtn = document.getElementById('backupPickFileBtn');
+  const fileNameEl = document.getElementById('backupFileName');
+  const rawInput = document.getElementById('backupRawInput');
+  const previewBox = document.getElementById('backupPreviewBox');
+  const modeGrid = document.getElementById('backupModeGrid');
+
+  const refreshPreview = () => {
+    const info = inspectBackupPreview(scope, rawInput.value);
+    previewBox.textContent = info.msg;
+    previewBox.className = 'backup-preview-box' + (info.cls ? ' ' + info.cls : '');
+  };
+
+  if (pickBtn && fileInput) {
+    pickBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', async () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (!f) return;
+      fileNameEl.textContent = f.name;
+      try {
+        const text = await f.text();
+        rawInput.value = text;
+        refreshPreview();
+      } catch (err) {
+        toast(`读取文件失败：${err.message || err}`);
+      }
+    });
+  }
+  if (rawInput) {
+    rawInput.addEventListener('input', refreshPreview);
+  }
+  if (modeGrid) {
+    modeGrid.addEventListener('change', () => {
+      modeGrid.querySelectorAll('.backup-mode-card').forEach(card => {
+        const rad = card.querySelector('input[type="radio"]');
+        card.classList.toggle('is-selected', !!(rad && rad.checked));
+      });
+    });
+  }
+
+  document.getElementById('backupImportForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    const raw = (rawInput.value || '').trim();
+    if (!raw) {
+      toast('请先选择备份文件或粘贴导入内容');
+      return;
+    }
+    const modeEl = document.querySelector('#backupImportForm input[name="import_mode"]:checked');
+    const mode = isAll ? 'replace' : (modeEl ? modeEl.value : 'merge');
+    const submitBtn = document.getElementById('backupImportSubmitBtn');
+    const origLabel = submitBtn.textContent;
+    submitBtn.disabled = true;
+    submitBtn.textContent = '校验并导入中…';
+    try {
+      const res = await api('POST', '/api/config/import', { scope, mode, raw });
+      const sum = (res && res.summary) || {};
+      closeModal();
+      sysDirty = false;
+      routingDirty = false;
+      if (isAll) {
+        toast(`已导入全部配置：${sum.imported_groups || 0} 个分组、${sum.imported_nodes || 0} 个节点、${sum.imported_endpoints || 0} 个端口`);
+      } else if (sum.mode === 'replace') {
+        toast(`已替换导入节点：共 ${sum.total_nodes || 0} 个节点、${sum.total_groups || 0} 个分组`);
+      } else {
+        const skipTxt = sum.skipped_duplicates > 0 ? `，跳过重复 ${sum.skipped_duplicates} 个` : '';
+        toast(`已合并导入 ${sum.imported_nodes || 0} 个节点${skipTxt}（当前共 ${sum.total_nodes || 0} 个）`);
+      }
+      await refresh();
+    } catch (err) {
+      toast(err.message || '导入失败');
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origLabel;
+    }
+  });
+}
+
+const exportAllConfigBtn = document.getElementById('exportAllConfigBtn');
+if (exportAllConfigBtn) {
+  exportAllConfigBtn.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const data = await api('GET', '/api/config/export?scope=all&format=json');
+      const content = JSON.stringify(data, null, 2) + '\n';
+      const filename = `hs-prx-backup-${formatExportTimestamp()}.json`;
+      const res = await saveTextFile(filename, content);
+      if (res.status === 'ok') {
+        toast(`已导出全部配置（${res.detail || filename}）`);
+      } else if (res.status !== 'canceled') {
+        toast(`导出失败：${res.detail || '请重试'}`);
+      }
+    } catch (err) {
+      toast(err.message || '导出全部配置失败');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+const importAllConfigBtn = document.getElementById('importAllConfigBtn');
+if (importAllConfigBtn) {
+  importAllConfigBtn.addEventListener('click', () => showBackupImportModal('all'));
+}
+
+const exportNodesJsonBtn = document.getElementById('exportNodesJsonBtn');
+if (exportNodesJsonBtn) {
+  exportNodesJsonBtn.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const data = await api('GET', '/api/config/export?scope=nodes&format=json');
+      const content = JSON.stringify(data, null, 2) + '\n';
+      const filename = `hs-prx-nodes-${formatExportTimestamp()}.json`;
+      const res = await saveTextFile(filename, content);
+      if (res.status === 'ok') {
+        toast(`已导出节点备份（${(data.nodes || []).length} 个节点）`);
+      } else if (res.status !== 'canceled') {
+        toast(`导出失败：${res.detail || '请重试'}`);
+      }
+    } catch (err) {
+      toast(err.message || '导出节点备份失败');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+const exportNodesUriBtn = document.getElementById('exportNodesUriBtn');
+if (exportNodesUriBtn) {
+  exportNodesUriBtn.addEventListener('click', async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const data = await api('GET', '/api/config/export?scope=nodes&format=uris');
+      const uris = String((data && data.uris) || '').trim();
+      if (!uris) {
+        toast('当前暂无可导出的节点');
+        return;
+      }
+      const copied = await copyText(uris, { silent: true, warnOnFail: false });
+      if (copied) {
+        toast(`已复制全部 ${data.count || 0} 个节点的完整 anytls:// 分享链接`);
+      } else {
+        showShareLinkModal(`全部节点分享链接（共 ${data.count || 0} 个）`, uris);
+      }
+    } catch (err) {
+      toast(err.message || '获取节点分享链接失败');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+const importNodesBtn = document.getElementById('importNodesBtn');
+if (importNodesBtn) {
+  importNodesBtn.addEventListener('click', () => showBackupImportModal('nodes'));
+}
 
 document.getElementById('checkAppUpdateBtn').addEventListener('click', async e => {
   const btn = e.target;

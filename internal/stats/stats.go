@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,14 +17,15 @@ import (
 )
 
 const (
-	maxDaysRetained   = 365
-	maxHoursRetained  = 72
-	maxLiveSamples    = 60
-	heatmapWeeks      = 52
-	miniHeatmapDays   = 14
-	flushInterval     = 30 * time.Second
-	pollInterval      = 2 * time.Second
-	persistedFileName = "stats.json"
+	maxDaysRetained    = 365
+	maxHoursRetained   = 72
+	maxLiveSamples     = 120
+	heatmapWeeks       = 52
+	miniHeatmapDays    = 14
+	flushInterval      = 30 * time.Second
+	pollInterval       = 1 * time.Second
+	liveFlowHoldWindow = 3 * time.Second
+	persistedFileName  = "stats.json"
 )
 
 type DayBucket struct {
@@ -85,22 +87,57 @@ type HourlyView struct {
 	Total    int64  `json:"total_bytes"`
 }
 
+type LiveEndpointFlow struct {
+	EndpointID   string    `json:"endpoint_id"`
+	UpBPS        int64     `json:"up_bps"`
+	DownBPS      int64     `json:"down_bps"`
+	ActiveConns  int       `json:"active_connections"`
+	ActiveNodes  []string  `json:"active_nodes,omitempty"`
+	DirectActive bool      `json:"direct_active,omitempty"`
+	Flowing      bool      `json:"flowing"`
+	LastActiveAt time.Time `json:"last_active_at,omitempty"`
+}
+
+type LiveNodeFlow struct {
+	NodeID       string    `json:"node_id"`
+	UpBPS        int64     `json:"up_bps"`
+	DownBPS      int64     `json:"down_bps"`
+	ActiveConns  int       `json:"active_connections"`
+	EndpointIDs  []string  `json:"endpoint_ids,omitempty"`
+	Flowing      bool      `json:"flowing"`
+	LastActiveAt time.Time `json:"last_active_at,omitempty"`
+}
+
+type LiveRouteFlow struct {
+	EndpointID   string    `json:"endpoint_id"`
+	NodeID       string    `json:"node_id,omitempty"`
+	IsDirect     bool      `json:"is_direct,omitempty"`
+	UpBPS        int64     `json:"up_bps"`
+	DownBPS      int64     `json:"down_bps"`
+	ActiveConns  int       `json:"active_connections"`
+	Flowing      bool      `json:"flowing"`
+	LastActiveAt time.Time `json:"last_active_at,omitempty"`
+}
+
 // Summary is a lightweight stats payload embedded into StatusSnapshot for popover & live status UI.
 type Summary struct {
-	UpBPS             int64         `json:"up_bps"`
-	DownBPS           int64         `json:"down_bps"`
-	ActiveConnections int           `json:"active_connections"`
-	MemoryBytes       int64         `json:"memory_bytes"`
-	TodayUpload       int64         `json:"today_upload"`
-	TodayDownload     int64         `json:"today_download"`
-	TodayTotal        int64         `json:"today_total"`
-	TodayConnections  int64         `json:"today_connections"`
-	TotalUpload       int64         `json:"total_upload"`
-	TotalDownload     int64         `json:"total_download"`
-	TotalBytes        int64         `json:"total_bytes"`
-	ActiveDays        int           `json:"active_days"`
-	CurrentStreakDays int           `json:"current_streak_days"`
-	RecentHeatmap     []HeatmapCell `json:"recent_heatmap,omitempty"`
+	UpBPS             int64              `json:"up_bps"`
+	DownBPS           int64              `json:"down_bps"`
+	ActiveConnections int                `json:"active_connections"`
+	MemoryBytes       int64              `json:"memory_bytes"`
+	TodayUpload       int64              `json:"today_upload"`
+	TodayDownload     int64              `json:"today_download"`
+	TodayTotal        int64              `json:"today_total"`
+	TodayConnections  int64              `json:"today_connections"`
+	TotalUpload       int64              `json:"total_upload"`
+	TotalDownload     int64              `json:"total_download"`
+	TotalBytes        int64              `json:"total_bytes"`
+	ActiveDays        int                `json:"active_days"`
+	CurrentStreakDays int                `json:"current_streak_days"`
+	RecentHeatmap     []HeatmapCell      `json:"recent_heatmap,omitempty"`
+	LiveEndpoints     []LiveEndpointFlow `json:"live_endpoints,omitempty"`
+	LiveNodes         []LiveNodeFlow     `json:"live_nodes,omitempty"`
+	LiveRoutes        []LiveRouteFlow    `json:"live_routes,omitempty"`
 }
 
 // Report is the full payload returned by GET /api/stats.
@@ -142,16 +179,27 @@ type connTrack struct {
 	isDirect   bool
 }
 
+type liveFlowState struct {
+	endpointID   string
+	nodeID       string
+	isDirect     bool
+	upBPS        int64
+	downBPS      int64
+	activeConns  int
+	lastActiveAt time.Time
+}
+
 type Collector struct {
-	mu           sync.RWMutex
-	saveMu       sync.Mutex
-	filePath     string
-	store        persistedStore
-	dirty        bool
-	lastFlushAt  time.Time
-	nowFunc      func() time.Time
-	getConfig    func() config.Config
-	probeBytesFn func() (up int64, down int64)
+	mu              sync.RWMutex
+	saveMu          sync.Mutex
+	filePath        string
+	store           persistedStore
+	dirty           bool
+	lastFlushAt     time.Time
+	nowFunc         func() time.Time
+	getConfig       func() config.Config
+	getActiveNodes  func() map[string]string
+	probeBytesFn    func() (up int64, down int64)
 
 	lastGen      uint64
 	lastSampleAt time.Time
@@ -159,11 +207,15 @@ type Collector struct {
 	lastTotalDn  int64
 	seenConns    map[string]*connTrack
 
-	upBPS       int64
-	downBPS     int64
-	activeConns int
-	memoryBytes int64
-	live        []LiveSample
+	upBPS          int64
+	downBPS        int64
+	activeConns    int
+	memoryBytes    int64
+	live           []LiveSample
+	liveEPState    map[string]*liveFlowState
+	liveNodeState  map[string]*liveFlowState
+	liveRouteState map[string]*liveFlowState
+	lastFlowSig    string
 
 	loopMu     sync.Mutex
 	loopCancel context.CancelFunc
@@ -176,10 +228,13 @@ func NewCollector(dataDir string, getConfig func() config.Config) *Collector {
 		filePath = filepath.Join(dataDir, persistedFileName)
 	}
 	c := &Collector{
-		filePath:  filePath,
-		nowFunc:   time.Now,
-		getConfig: getConfig,
-		seenConns: map[string]*connTrack{},
+		filePath:       filePath,
+		nowFunc:        time.Now,
+		getConfig:      getConfig,
+		seenConns:      map[string]*connTrack{},
+		liveEPState:    map[string]*liveFlowState{},
+		liveNodeState:  map[string]*liveFlowState{},
+		liveRouteState: map[string]*liveFlowState{},
 		store: persistedStore{
 			Version:   1,
 			Days:      map[string]*DayBucket{},
@@ -190,6 +245,12 @@ func NewCollector(dataDir string, getConfig func() config.Config) *Collector {
 	}
 	c.load()
 	return c
+}
+
+func (c *Collector) SetActiveNodesProvider(fn func() map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.getActiveNodes = fn
 }
 
 func (c *Collector) SetProbeBytesConsumer(fn func() (up int64, down int64)) {
@@ -278,12 +339,28 @@ func (c *Collector) pollOnce(ctx context.Context, core *singbox.Manager) {
 // RecordIdle zeroes live speed & active connection counters when core is stopped.
 func (c *Collector) RecordIdle() {
 	c.mu.Lock()
+	hadLive := c.upBPS != 0 || c.downBPS != 0 || c.activeConns != 0 || len(c.liveEPState) > 0 || len(c.liveNodeState) > 0 || len(c.liveRouteState) > 0
 	c.upBPS = 0
 	c.downBPS = 0
 	c.activeConns = 0
 	c.memoryBytes = 0
 	c.seenConns = map[string]*connTrack{}
+	c.liveEPState = map[string]*liveFlowState{}
+	c.liveNodeState = map[string]*liveFlowState{}
+	c.liveRouteState = map[string]*liveFlowState{}
+	c.lastFlowSig = ""
+	cb := c.onTick
 	c.mu.Unlock()
+	if hadLive && cb != nil {
+		cb()
+	}
+}
+
+func liveRouteKey(epID, nodeID string, isDirect bool) string {
+	if isDirect || nodeID == "" {
+		return epID + "|__direct__"
+	}
+	return epID + "|" + nodeID
 }
 
 // Ingest processes one /connections snapshot from sing-box and returns true if meaningful stats changed.
@@ -347,6 +424,7 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 	// Build name lookups from live config when available.
 	nodeNames := map[string]string{}
 	epNames := map[string]string{}
+	var enabledBoundEPIDs []string
 	if c.getConfig != nil {
 		cfg := c.getConfig()
 		for _, n := range cfg.Nodes {
@@ -354,6 +432,9 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 		}
 		for _, ep := range cfg.Endpoints {
 			epNames[ep.ID] = ep.Name
+			if ep.Enabled && len(cfg.EffectiveEndpointNodeIDs(ep)) > 0 {
+				enabledBoundEPIDs = append(enabledBoundEPIDs, ep.ID)
+			}
 		}
 	}
 
@@ -363,6 +444,28 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 	var trackedProxyBytes, trackedDirectBytes int64
 	activeIDs := make(map[string]struct{}, len(snap.Connections))
 
+	type tickAgg struct {
+		endpointID string
+		nodeID     string
+		isDirect   bool
+		up         int64
+		down       int64
+		conns      int
+		hasTraffic bool
+	}
+	epTick := map[string]*tickAgg{}
+	nodeTick := map[string]*tickAgg{}
+	routeTick := map[string]*tickAgg{}
+
+	getAgg := func(m map[string]*tickAgg, k, epID, nodeID string, isDirect bool) *tickAgg {
+		a := m[k]
+		if a == nil {
+			a = &tickAgg{endpointID: epID, nodeID: nodeID, isDirect: isDirect}
+			m[k] = a
+		}
+		return a
+	}
+
 	for _, conn := range snap.Connections {
 		if isProbeInbound(conn.Metadata.Type) {
 			continue
@@ -371,7 +474,7 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 		activeIDs[conn.ID] = struct{}{}
 
 		nodeID, isDirect := parseChainTarget(conn.Chains)
-		epID := parseEndpointID(conn.Metadata.Type)
+		epID := parseEndpointID(conn.Metadata.Type, conn.Chains)
 
 		prev, exists := c.seenConns[conn.ID]
 		var cDeltaUp, cDeltaDn int64
@@ -405,11 +508,41 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 		}
 
 		cDeltaTotal := cDeltaUp + cDeltaDn
+		connActiveTraffic := cDeltaTotal > 0 || !exists
 		if cDeltaTotal > 0 {
 			if isDirect {
 				trackedDirectBytes += cDeltaTotal
 			} else {
 				trackedProxyBytes += cDeltaTotal
+			}
+		}
+
+		if epID != "" {
+			ea := getAgg(epTick, epID, epID, "", false)
+			ea.up += cDeltaUp
+			ea.down += cDeltaDn
+			ea.conns++
+			if connActiveTraffic {
+				ea.hasTraffic = true
+			}
+		}
+		if nodeID != "" {
+			na := getAgg(nodeTick, nodeID, "", nodeID, false)
+			na.up += cDeltaUp
+			na.down += cDeltaDn
+			na.conns++
+			if connActiveTraffic {
+				na.hasTraffic = true
+			}
+		}
+		if epID != "" && (nodeID != "" || isDirect) {
+			rk := liveRouteKey(epID, nodeID, isDirect)
+			ra := getAgg(routeTick, rk, epID, nodeID, isDirect)
+			ra.up += cDeltaUp
+			ra.down += cDeltaDn
+			ra.conns++
+			if connActiveTraffic {
+				ra.hasTraffic = true
 			}
 		}
 
@@ -469,6 +602,66 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 		trackedProxyBytes += untracked
 	}
 
+	// If a brief burst finished between 1-second polls on a single-port setup, attribute it cleanly
+	// to that active port & its active outbound node so the topology flow still responds visibly.
+	if trackedTotal == 0 && deltaTotal > 0 && len(enabledBoundEPIDs) == 1 {
+		soleEP := enabledBoundEPIDs[0]
+		ea := getAgg(epTick, soleEP, soleEP, "", false)
+		ea.up += deltaUp
+		ea.down += deltaDn
+		ea.hasTraffic = true
+		activeNodeID := ""
+		if c.getActiveNodes != nil {
+			activeNodeID = c.getActiveNodes()[soleEP]
+		}
+		if activeNodeID != "" {
+			na := getAgg(nodeTick, activeNodeID, "", activeNodeID, false)
+			na.up += deltaUp
+			na.down += deltaDn
+			na.hasTraffic = true
+			rk := liveRouteKey(soleEP, activeNodeID, false)
+			ra := getAgg(routeTick, rk, soleEP, activeNodeID, false)
+			ra.up += deltaUp
+			ra.down += deltaDn
+			ra.hasTraffic = true
+		}
+	}
+
+	// Update per-endpoint, per-node, and per-route live flow states with smooth hold window.
+	updateFlowMap := func(dst map[string]*liveFlowState, tick map[string]*tickAgg) {
+		for _, st := range dst {
+			st.upBPS = 0
+			st.downBPS = 0
+			st.activeConns = 0
+		}
+		for k, a := range tick {
+			st := dst[k]
+			if st == nil {
+				st = &liveFlowState{
+					endpointID: a.endpointID,
+					nodeID:     a.nodeID,
+					isDirect:   a.isDirect,
+				}
+				dst[k] = st
+			}
+			st.upBPS = int64(math.Round(float64(a.up) / elapsed))
+			st.downBPS = int64(math.Round(float64(a.down) / elapsed))
+			st.activeConns = a.conns
+			if a.hasTraffic {
+				st.lastActiveAt = now
+			}
+		}
+		for k, st := range dst {
+			recent := !st.lastActiveAt.IsZero() && now.Sub(st.lastActiveAt) <= liveFlowHoldWindow
+			if st.activeConns == 0 && !recent {
+				delete(dst, k)
+			}
+		}
+	}
+	updateFlowMap(c.liveEPState, epTick)
+	updateFlowMap(c.liveNodeState, nodeTick)
+	updateFlowMap(c.liveRouteState, routeTick)
+
 	// If traffic flowed via short-lived connections without being caught open in /connections,
 	// count at least 1 logical connection for the active window.
 	if newUserConns == 0 && deltaTotal > 0 {
@@ -523,7 +716,11 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 		c.live = c.live[len(c.live)-maxLiveSamples:]
 	}
 
-	return deltaTotal > 0 || newUserConns > 0 || prevUp != upBPS || prevDn != downBPS || prevActive != activeUserConns
+	nextFlowSig := c.flowSignatureLocked(now)
+	flowChanged := nextFlowSig != c.lastFlowSig
+	c.lastFlowSig = nextFlowSig
+
+	return deltaTotal > 0 || newUserConns > 0 || prevUp != upBPS || prevDn != downBPS || prevActive != activeUserConns || flowChanged
 }
 
 func (c *Collector) Summary() Summary {
@@ -646,6 +843,10 @@ func (c *Collector) Reset() error {
 	}
 	c.live = nil
 	c.seenConns = map[string]*connTrack{}
+	c.liveEPState = map[string]*liveFlowState{}
+	c.liveNodeState = map[string]*liveFlowState{}
+	c.liveRouteState = map[string]*liveFlowState{}
+	c.lastFlowSig = ""
 	c.dirty = true
 	c.mu.Unlock()
 	return c.Flush()
@@ -792,6 +993,8 @@ func (c *Collector) buildSummaryLocked(now time.Time) Summary {
 	mini := make([]HeatmapCell, len(fullHeat)-miniStart)
 	copy(mini, fullHeat[miniStart:])
 
+	liveEPs, liveNodes, liveRoutes := c.buildLiveFlowsLocked(now)
+
 	return Summary{
 		UpBPS:             c.upBPS,
 		DownBPS:           c.downBPS,
@@ -807,7 +1010,241 @@ func (c *Collector) buildSummaryLocked(now time.Time) Summary {
 		ActiveDays:        activeDays,
 		CurrentStreakDays: streak,
 		RecentHeatmap:     mini,
+		LiveEndpoints:     liveEPs,
+		LiveNodes:         liveNodes,
+		LiveRoutes:        liveRoutes,
 	}
+}
+
+func (c *Collector) isFlowStateLive(st *liveFlowState, now time.Time) bool {
+	if st == nil {
+		return false
+	}
+	if st.upBPS > 0 || st.downBPS > 0 {
+		return true
+	}
+	return !st.lastActiveAt.IsZero() && now.Sub(st.lastActiveAt) <= liveFlowHoldWindow
+}
+
+func (c *Collector) buildLiveFlowsLocked(now time.Time) ([]LiveEndpointFlow, []LiveNodeFlow, []LiveRouteFlow) {
+	epFlowNodes := map[string]map[string]struct{}{}
+	epOpenNodes := map[string]map[string]struct{}{}
+	epDirectFlow := map[string]bool{}
+	nodeFlowEPs := map[string]map[string]struct{}{}
+	nodeOpenEPs := map[string]map[string]struct{}{}
+
+	routes := make([]LiveRouteFlow, 0, len(c.liveRouteState))
+	for _, st := range c.liveRouteState {
+		flowing := c.isFlowStateLive(st, now)
+		if !flowing && st.activeConns <= 0 {
+			continue
+		}
+		routes = append(routes, LiveRouteFlow{
+			EndpointID:   st.endpointID,
+			NodeID:       st.nodeID,
+			IsDirect:     st.isDirect,
+			UpBPS:        st.upBPS,
+			DownBPS:      st.downBPS,
+			ActiveConns:  st.activeConns,
+			Flowing:      flowing,
+			LastActiveAt: st.lastActiveAt,
+		})
+		if st.endpointID != "" {
+			if st.isDirect {
+				if flowing {
+					epDirectFlow[st.endpointID] = true
+				}
+			} else if st.nodeID != "" {
+				if flowing {
+					if epFlowNodes[st.endpointID] == nil {
+						epFlowNodes[st.endpointID] = map[string]struct{}{}
+					}
+					epFlowNodes[st.endpointID][st.nodeID] = struct{}{}
+					if nodeFlowEPs[st.nodeID] == nil {
+						nodeFlowEPs[st.nodeID] = map[string]struct{}{}
+					}
+					nodeFlowEPs[st.nodeID][st.endpointID] = struct{}{}
+				} else {
+					if epOpenNodes[st.endpointID] == nil {
+						epOpenNodes[st.endpointID] = map[string]struct{}{}
+					}
+					epOpenNodes[st.endpointID][st.nodeID] = struct{}{}
+					if nodeOpenEPs[st.nodeID] == nil {
+						nodeOpenEPs[st.nodeID] = map[string]struct{}{}
+					}
+					nodeOpenEPs[st.nodeID][st.endpointID] = struct{}{}
+				}
+			}
+		}
+	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].Flowing != routes[j].Flowing {
+			return routes[i].Flowing
+		}
+		ti := routes[i].UpBPS + routes[i].DownBPS
+		tj := routes[j].UpBPS + routes[j].DownBPS
+		if ti != tj {
+			return ti > tj
+		}
+		if routes[i].ActiveConns != routes[j].ActiveConns {
+			return routes[i].ActiveConns > routes[j].ActiveConns
+		}
+		if routes[i].EndpointID != routes[j].EndpointID {
+			return routes[i].EndpointID < routes[j].EndpointID
+		}
+		return routes[i].NodeID < routes[j].NodeID
+	})
+
+	sortedKeys := func(m map[string]struct{}) []string {
+		if len(m) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	eps := make([]LiveEndpointFlow, 0, len(c.liveEPState))
+	for _, st := range c.liveEPState {
+		flowing := c.isFlowStateLive(st, now)
+		if !flowing && st.activeConns <= 0 {
+			continue
+		}
+		activeNodes := sortedKeys(epFlowNodes[st.endpointID])
+		if len(activeNodes) == 0 {
+			activeNodes = sortedKeys(epOpenNodes[st.endpointID])
+		}
+		eps = append(eps, LiveEndpointFlow{
+			EndpointID:   st.endpointID,
+			UpBPS:        st.upBPS,
+			DownBPS:      st.downBPS,
+			ActiveConns:  st.activeConns,
+			ActiveNodes:  activeNodes,
+			DirectActive: epDirectFlow[st.endpointID],
+			Flowing:      flowing,
+			LastActiveAt: st.lastActiveAt,
+		})
+	}
+	sort.Slice(eps, func(i, j int) bool {
+		if eps[i].Flowing != eps[j].Flowing {
+			return eps[i].Flowing
+		}
+		ti := eps[i].UpBPS + eps[i].DownBPS
+		tj := eps[j].UpBPS + eps[j].DownBPS
+		if ti != tj {
+			return ti > tj
+		}
+		if eps[i].ActiveConns != eps[j].ActiveConns {
+			return eps[i].ActiveConns > eps[j].ActiveConns
+		}
+		return eps[i].EndpointID < eps[j].EndpointID
+	})
+
+	nodes := make([]LiveNodeFlow, 0, len(c.liveNodeState))
+	for _, st := range c.liveNodeState {
+		flowing := c.isFlowStateLive(st, now)
+		if !flowing && st.activeConns <= 0 {
+			continue
+		}
+		epIDs := sortedKeys(nodeFlowEPs[st.nodeID])
+		if len(epIDs) == 0 {
+			epIDs = sortedKeys(nodeOpenEPs[st.nodeID])
+		}
+		nodes = append(nodes, LiveNodeFlow{
+			NodeID:       st.nodeID,
+			UpBPS:        st.upBPS,
+			DownBPS:      st.downBPS,
+			ActiveConns:  st.activeConns,
+			EndpointIDs:  epIDs,
+			Flowing:      flowing,
+			LastActiveAt: st.lastActiveAt,
+		})
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Flowing != nodes[j].Flowing {
+			return nodes[i].Flowing
+		}
+		ti := nodes[i].UpBPS + nodes[i].DownBPS
+		tj := nodes[j].UpBPS + nodes[j].DownBPS
+		if ti != tj {
+			return ti > tj
+		}
+		if nodes[i].ActiveConns != nodes[j].ActiveConns {
+			return nodes[i].ActiveConns > nodes[j].ActiveConns
+		}
+		return nodes[i].NodeID < nodes[j].NodeID
+	})
+
+	return eps, nodes, routes
+}
+
+func (c *Collector) flowSignatureLocked(now time.Time) string {
+	eps, nodes, routes := c.buildLiveFlowsLocked(now)
+	if len(eps) == 0 && len(nodes) == 0 && len(routes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, e := range eps {
+		b.WriteString("E:")
+		b.WriteString(e.EndpointID)
+		b.WriteByte(':')
+		if e.Flowing {
+			b.WriteByte('1')
+		} else {
+			b.WriteByte('0')
+		}
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(e.ActiveConns))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(e.UpBPS, 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(e.DownBPS, 10))
+		b.WriteByte(':')
+		b.WriteString(strings.Join(e.ActiveNodes, ","))
+		b.WriteByte(';')
+	}
+	for _, n := range nodes {
+		b.WriteString("N:")
+		b.WriteString(n.NodeID)
+		b.WriteByte(':')
+		if n.Flowing {
+			b.WriteByte('1')
+		} else {
+			b.WriteByte('0')
+		}
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(n.ActiveConns))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(n.UpBPS, 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(n.DownBPS, 10))
+		b.WriteByte(':')
+		b.WriteString(strings.Join(n.EndpointIDs, ","))
+		b.WriteByte(';')
+	}
+	for _, r := range routes {
+		b.WriteString("R:")
+		b.WriteString(r.EndpointID)
+		b.WriteByte('>')
+		if r.IsDirect {
+			b.WriteString("__direct__")
+		} else {
+			b.WriteString(r.NodeID)
+		}
+		b.WriteByte(':')
+		if r.Flowing {
+			b.WriteByte('1')
+		} else {
+			b.WriteByte('0')
+		}
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(r.ActiveConns))
+		b.WriteByte(';')
+	}
+	return b.String()
 }
 
 func (c *Collector) buildHeatmapLocked(now time.Time, weeks int) ([]HeatmapCell, string, int64) {
@@ -888,12 +1325,19 @@ func isProbeInbound(metaType string) bool {
 	return strings.HasSuffix(metaType, "/"+singbox.TagProbeIn) || metaType == singbox.TagProbeIn
 }
 
-func parseEndpointID(metaType string) string {
-	idx := strings.Index(metaType, "/ep-")
-	if idx < 0 {
-		return ""
+func parseEndpointID(metaType string, chains []string) string {
+	if idx := strings.Index(metaType, "/ep-"); idx >= 0 {
+		return metaType[idx+4:]
 	}
-	return metaType[idx+4:]
+	if strings.HasPrefix(metaType, "ep-") {
+		return strings.TrimPrefix(metaType, "ep-")
+	}
+	for _, ch := range chains {
+		if strings.HasPrefix(ch, "pool-") {
+			return strings.TrimPrefix(ch, "pool-")
+		}
+	}
+	return ""
 }
 
 func parseChainTarget(chains []string) (nodeID string, isDirect bool) {

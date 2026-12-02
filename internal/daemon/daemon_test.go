@@ -102,3 +102,53 @@ func TestBoundedTailLogs(t *testing.T) {
 		t.Fatalf("expected 5 lines, got %d", len(lines))
 	}
 }
+
+func TestDesktopLockMutualExclusionAndCoexistenceWithDaemonLock(t *testing.T) {
+	dir := t.TempDir()
+
+	// Daemon instance lock and desktop UI lock are independent so LaunchDaemon + Menu Bar Tray coexist as 1+1.
+	instLock, err := AcquireInstanceLock(dir)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock failed: %v", err)
+	}
+	defer instLock.Release()
+
+	desk1, err := AcquireDesktopLock(dir)
+	if err != nil {
+		t.Fatalf("AcquireDesktopLock failed while daemon lock is held: %v", err)
+	}
+	if gotPID := ReadDesktopLockPID(dir); gotPID != os.Getpid() {
+		t.Fatalf("expected ReadDesktopLockPID=%d, got %d", os.Getpid(), gotPID)
+	}
+
+	// A second desktop UI process (e.g. LaunchAgent firing while HS-PRX.app is already open) must be blocked!
+	if _, err := AcquireDesktopLock(dir); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("expected ErrAlreadyRunning for second desktop lock, got %v", err)
+	}
+
+	desk1.Release()
+	desk2, err := AcquireDesktopLock(dir)
+	if err != nil {
+		t.Fatalf("re-acquire desktop lock after release failed: %v", err)
+	}
+	desk2.Release()
+}
+
+func TestMacOSDistinctServiceLabels(t *testing.T) {
+	paths := config.Paths{
+		ConfigDir: "/tmp/hs-prx/cfg",
+		DataDir:   "/tmp/hs-prx/data",
+		LogFile:   "/tmp/hs-prx/data/hs-prx.log",
+	}
+	sysPlist := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "serve", true, "alice", "/Users/alice")
+	if !strings.Contains(sysPlist, "<string>"+MacOSSystemLabel+"</string>") {
+		t.Fatalf("expected system LaunchDaemon plist to use label %s:\n%s", MacOSSystemLabel, sysPlist)
+	}
+	userPlist := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "app", false, "alice", "/Users/alice")
+	if !strings.Contains(userPlist, "<string>"+MacOSUserLabel+"</string>") {
+		t.Fatalf("expected user LaunchAgent plist to use label %s:\n%s", MacOSUserLabel, userPlist)
+	}
+	if MacOSSystemLabel == MacOSUserLabel {
+		t.Fatalf("system LaunchDaemon label and user LaunchAgent label must be distinct")
+	}
+}

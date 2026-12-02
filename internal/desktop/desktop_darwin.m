@@ -187,7 +187,7 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
     ]];
 }
 
-@interface HSPrxAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKNavigationDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate>
+@interface HSPrxAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UNUserNotificationCenterDelegate>
 @property (strong, nonatomic) NSWindow *window;
 @property (strong, nonatomic) NSPopover *popover;
 @property (strong, nonatomic) NSViewController *popoverVC;
@@ -208,6 +208,7 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @property (copy, nonatomic) NSString *themeMode;
 
 @property (assign, nonatomic) BOOL windowLoaded;
+@property (assign, nonatomic) BOOL windowPositioned;
 @property (assign, nonatomic) BOOL startMinimized;
 @property (assign, nonatomic) BOOL popoverMode;
 @property (assign, nonatomic) BOOL hideDockIcon;
@@ -328,6 +329,7 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     [cfg.userContentController addScriptMessageHandler:weakHandler name:@"hsprx"];
     WKWebView *wv = [[WKWebView alloc] initWithFrame:container.bounds configuration:cfg];
     wv.navigationDelegate = self;
+    wv.UIDelegate = self;
     wv.wantsLayer = YES;
     if (@available(macOS 12.0, *)) {
         wv.underPageBackgroundColor = hsPrxThemeBackgroundColor(self.themeMode);
@@ -393,7 +395,7 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     self.window.minSize = NSMakeSize(800, 560);
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
     self.window.delegate = self;
-    [self.window center];
+    [self centerWindowOnActiveScreen];
 
     self.windowWebView = [self createPinnedWebViewIn:self.window.contentView];
 
@@ -457,17 +459,153 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
                object:nil];
     [self startNetworkPathMonitor];
 
+    [[NSDistributedNotificationCenter defaultCenter] addObserver:self
+                                                        selector:@selector(onExternalActivate:)
+                                                            name:@"io.hsprx.desktop.activate"
+                                                          object:nil];
+
     if (!self.startMinimized) {
         if (self.popoverMode && !self.hideMenuBarIcon) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                if (!self.quitting) {
-                    [self showMainUI:nil];
-                }
-            });
+            [self scheduleInitialMainUIShowAttempt:0];
         } else {
             [self showStandaloneWindow:nil];
         }
     }
+}
+
+- (void)onExternalActivate:(NSNotification *)notification {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.quitting) {
+            [self showMainUI:nil];
+        }
+    });
+}
+
+- (NSScreen *)activeScreenForWindow {
+    NSPoint mouse = [NSEvent mouseLocation];
+    for (NSScreen *scr in [NSScreen screens]) {
+        if (NSPointInRect(mouse, scr.frame)) {
+            return scr;
+        }
+    }
+    return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+}
+
+- (BOOL)isWindowFrameVisibleOnAnyScreen:(NSRect)wf {
+    if (NSIsEmptyRect(wf) || wf.size.width < 200.0 || wf.size.height < 200.0) {
+        return NO;
+    }
+    for (NSScreen *scr in [NSScreen screens]) {
+        NSRect vf = scr.visibleFrame;
+        NSRect inter = NSIntersectionRect(wf, vf);
+        // Require a reasonable visible intersection and that the titlebar is not buried above the notch/menu bar.
+        if (inter.size.width >= 200.0 && inter.size.height >= 120.0 && NSMaxY(wf) <= NSMaxY(vf) + 4.0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)centerWindowOnActiveScreen {
+    if (!self.window) return;
+    NSScreen *scr = [self activeScreenForWindow];
+    if (!scr) {
+        [self.window center];
+        self.windowPositioned = YES;
+        return;
+    }
+    NSRect vis = scr.visibleFrame;
+    NSRect cur = self.window.frame;
+    CGFloat maxW = MAX(640.0, vis.size.width - 36.0);
+    CGFloat maxH = MAX(480.0, vis.size.height - 36.0);
+    CGFloat w = MIN(MAX(cur.size.width, 800.0), maxW);
+    CGFloat h = MIN(MAX(cur.size.height, 560.0), maxH);
+    if (vis.size.width < 800.0) {
+        w = MAX(320.0, vis.size.width - 20.0);
+    }
+    if (vis.size.height < 560.0) {
+        h = MAX(320.0, vis.size.height - 20.0);
+    }
+    CGFloat x = floor(vis.origin.x + (vis.size.width - w) * 0.5);
+    CGFloat y = floor(vis.origin.y + (vis.size.height - h) * 0.5);
+    if (x < vis.origin.x) x = vis.origin.x;
+    if (y < vis.origin.y) y = vis.origin.y;
+    if (x + w > NSMaxX(vis)) x = MAX(vis.origin.x, NSMaxX(vis) - w);
+    if (y + h > NSMaxY(vis)) y = MAX(vis.origin.y, NSMaxY(vis) - h);
+    [self.window setFrame:NSMakeRect(x, y, w, h) display:NO];
+    self.windowPositioned = YES;
+}
+
+// Validates that the NSStatusItem button window has been laid out by WindowServer in a real,
+// visible menu bar slot (and is NOT stuck at (0, maxY) top-left or hidden behind a MacBook notch).
+- (BOOL)isStatusItemAnchorValid {
+    if (self.hideMenuBarIcon || !self.statusItem || !self.statusItem.visible) {
+        return NO;
+    }
+    NSStatusBarButton *btn = self.statusItem.button;
+    if (!btn || !btn.window) {
+        return NO;
+    }
+    NSWindow *btnWin = btn.window;
+    NSScreen *scr = btnWin.screen;
+    if (!scr) {
+        return NO;
+    }
+    NSRect wf = btnWin.frame;
+    if (wf.size.width < 6.0 || wf.size.height < 6.0) {
+        return NO;
+    }
+    NSRect sf = scr.frame;
+    NSRect vf = scr.visibleFrame;
+    // Must lie in the top menu bar band of its screen (never at (0,0) or below the menu bar).
+    if (NSMaxY(wf) < NSMaxY(vf) - 2.0 || NSMinY(wf) < NSMaxY(vf) - 18.0 || NSMaxY(wf) > NSMaxY(sf) + 4.0) {
+        return NO;
+    }
+    // Never anchor when macOS reports the status bar window at the extreme top-left origin.
+    if (NSMinX(wf) <= NSMinX(sf) + 4.0 || NSMaxX(wf) > NSMaxX(sf) + 4.0) {
+        return NO;
+    }
+    // On macOS 12+ MacBooks with a notch, crowded status items get pushed behind or left of the notch.
+    // Verify the status item sits inside auxiliaryTopRightArea (to the right of the notch).
+    if (@available(macOS 12.0, *)) {
+        if (scr.safeAreaInsets.top > 0.0) {
+            NSRect auxRight = scr.auxiliaryTopRightArea;
+            if (!NSIsEmptyRect(auxRight)) {
+                CGFloat midX = NSMidX(wf);
+                if (midX < NSMinX(auxRight) + 2.0 || midX > NSMaxX(auxRight) + 2.0) {
+                    return NO;
+                }
+            }
+        }
+    }
+    if ((btnWin.occlusionState & NSWindowOcclusionStateVisible) == 0) {
+        return NO;
+    }
+    return YES;
+}
+
+- (void)scheduleInitialMainUIShowAttempt:(int)attempt {
+    static const int64_t delaysMs[] = { 160, 220, 280, 340 };
+    const int maxAttempts = 4;
+    int64_t delayMs = (attempt < maxAttempts) ? delaysMs[attempt] : 300;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (self.quitting) return;
+        if (!self.popoverMode || self.hideMenuBarIcon) {
+            [self showStandaloneWindow:nil];
+            return;
+        }
+        if ([self isStatusItemAnchorValid]) {
+            [self showPopover];
+            return;
+        }
+        if (attempt + 1 < maxAttempts) {
+            [self scheduleInitialMainUIShowAttempt:(attempt + 1)];
+            return;
+        }
+        // Status item is still occluded (e.g., crowded notch menu bar or auto-hidden menu bar):
+        // open the standalone window cleanly centered instead of letting NSPopover jump to top-left!
+        [self showStandaloneWindow:nil];
+    });
 }
 
 - (void)startNetworkPathMonitor {
@@ -515,6 +653,7 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     [self removePopoverMonitors];
     [self.popoverWebView.configuration.userContentController removeScriptMessageHandlerForName:@"hsprx"];
     [self.windowWebView.configuration.userContentController removeScriptMessageHandlerForName:@"hsprx"];
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
@@ -594,7 +733,7 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 }
 
 - (void)showPopover {
-    if (self.hideMenuBarIcon || !self.statusItem || !self.statusItem.visible || !self.statusItem.button || !self.statusItem.button.window) {
+    if (![self isStatusItemAnchorValid]) {
         [self showStandaloneWindow:nil];
         return;
     }
@@ -611,6 +750,19 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     }
     NSWindow *popWin = self.popoverVC.view.window;
     if (popWin) {
+        NSScreen *popScr = popWin.screen ?: self.statusItem.button.window.screen ?: [self activeScreenForWindow];
+        if (popScr) {
+            NSRect pf = popWin.frame;
+            NSRect sf = popScr.frame;
+            NSRect btnWf = self.statusItem.button.window.frame;
+            BOOL btnOnRightSide = NSMidX(btnWf) > (sf.origin.x + sf.size.width * 0.35);
+            BOOL popStuckTopLeft = (NSMinX(pf) <= sf.origin.x + 12.0) && btnOnRightSide;
+            if (popStuckTopLeft || NSIsEmptyRect(pf)) {
+                [self closePopover];
+                [self showStandaloneWindow:nil];
+                return;
+            }
+        }
         [popWin makeKeyAndOrderFront:nil];
     }
     if (self.popoverWebView) {
@@ -641,6 +793,11 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
 - (void)showStandaloneWindowWithTab:(NSString *)tab {
     [self closePopover];
+    if (!self.window.isVisible) {
+        if (!self.windowPositioned || ![self isWindowFrameVisibleOnAnyScreen:self.window.frame]) {
+            [self centerWindowOnActiveScreen];
+        }
+    }
     [self activateApp];
     [self.window makeKeyAndOrderFront:nil];
     if (tab.length > 0) {
@@ -664,7 +821,7 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 }
 
 - (void)showMainUI:(id)sender {
-    if (self.popoverMode && !self.hideMenuBarIcon && self.statusItem.visible && self.statusItem.button.window != nil) {
+    if (self.popoverMode && [self isStatusItemAnchorValid]) {
         [self showPopover];
     } else {
         [self showStandaloneWindow:sender];
@@ -672,7 +829,7 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 }
 
 - (void)toggleMainUI:(id)sender {
-    if (self.popoverMode && !self.hideMenuBarIcon && self.statusItem.visible && self.statusItem.button.window != nil) {
+    if (self.popoverMode && [self isStatusItemAnchorValid]) {
         if (self.popover.isShown) {
             [self closePopover];
         } else {
@@ -799,6 +956,63 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 }
 
 // Native JS Bridge (window.webkit.messageHandlers.hsprx.postMessage({...}))
+- (void)notifyNativeSaveResult:(WKWebView *)targetWebView reqID:(NSString *)reqID status:(NSString *)status detail:(NSString *)detail {
+    WKWebView *wv = targetWebView ?: self.windowWebView;
+    if (!wv || reqID.length == 0) return;
+    NSArray *payload = @[reqID, status ?: @"error", detail ?: @""];
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    if (!jsonData) return;
+    NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    if (!jsonStr) return;
+    NSString *js = [NSString stringWithFormat:@"if (window.hsprxOnNativeFileSaved) window.hsprxOnNativeFileSaved.apply(null, %@);", jsonStr];
+    [wv evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)handleSaveFileMessage:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    NSString *reqID = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    NSString *filename = [dict[@"filename"] isKindOfClass:[NSString class]] ? dict[@"filename"] : @"hs-prx-backup.json";
+    NSString *content = [dict[@"content"] isKindOfClass:[NSString class]] ? dict[@"content"] : @"";
+    if (filename.length == 0) {
+        filename = @"hs-prx-backup.json";
+    }
+
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.canCreateDirectories = YES;
+    panel.nameFieldStringValue = filename;
+    panel.title = @"导出 HS-PRX 备份文件";
+    panel.prompt = @"导出保存";
+
+    self.alertOpen = YES;
+    [self activateApp];
+
+    void (^finish)(NSModalResponse) = ^(NSModalResponse result) {
+        self.alertOpen = NO;
+        if (result != NSModalResponseOK || !panel.URL) {
+            [self notifyNativeSaveResult:sourceWebView reqID:reqID status:@"canceled" detail:@""];
+            return;
+        }
+        NSError *writeErr = nil;
+        NSData *data = [content dataUsingEncoding:NSUTF8StringEncoding];
+        BOOL ok = [data writeToURL:panel.URL options:NSDataWritingAtomic error:&writeErr];
+        if (!ok) {
+            NSString *msg = writeErr.localizedDescription ?: @"写入文件失败";
+            [self notifyNativeSaveResult:sourceWebView reqID:reqID status:@"error" detail:msg];
+            return;
+        }
+        // Restrict backup file permissions to owner read/write (0600) because it contains node secrets.
+        [[NSFileManager defaultManager] setAttributes:@{ NSFilePosixPermissions: @(0600) }
+                                         ofItemAtPath:panel.URL.path
+                                                error:nil];
+        [self notifyNativeSaveResult:sourceWebView reqID:reqID status:@"ok" detail:panel.URL.path ?: filename];
+    };
+
+    if (self.window && self.window.isVisible) {
+        [panel beginSheetModalForWindow:self.window completionHandler:finish];
+    } else {
+        [panel beginWithCompletionHandler:finish];
+    }
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     if (![message.name isEqualToString:@"hsprx"]) return;
@@ -815,8 +1029,48 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     } else if ([action isEqualToString:@"setTheme"]) {
         NSString *theme = [dict[@"theme"] isKindOfClass:[NSString class]] ? dict[@"theme"] : @"auto";
         [self applyThemeMode:theme];
+    } else if ([action isEqualToString:@"copyText"]) {
+        NSString *text = [dict[@"text"] isKindOfClass:[NSString class]] ? dict[@"text"] : @"";
+        if (text.length > 0) {
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:text forType:NSPasteboardTypeString];
+        }
+    } else if ([action isEqualToString:@"saveFile"]) {
+        [self handleSaveFileMessage:dict fromWebView:message.webView];
     } else if ([action isEqualToString:@"quit"]) {
         [self quitApp:nil];
+    }
+}
+
+// Enable native macOS file picker for <input type="file"> inside WKWebView (config/node import).
+- (void)webView:(WKWebView *)webView
+runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
+initiatedByFrame:(WKFrameInfo *)frame
+completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection;
+    panel.title = @"选择 HS-PRX 备份或节点文件";
+    panel.prompt = @"选择导入";
+
+    self.alertOpen = YES;
+    [self activateApp];
+
+    void (^finish)(NSModalResponse) = ^(NSModalResponse result) {
+        self.alertOpen = NO;
+        if (result == NSModalResponseOK && panel.URLs.count > 0) {
+            completionHandler(panel.URLs);
+        } else {
+            completionHandler(nil);
+        }
+    };
+
+    if (self.window && self.window.isVisible) {
+        [panel beginSheetModalForWindow:self.window completionHandler:finish];
+    } else {
+        [panel beginWithCompletionHandler:finish];
     }
 }
 
@@ -864,6 +1118,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
         self.quitting = YES;
         [self stopNetworkPathMonitor];
         [self removePopoverMonitors];
+        [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
         hsPrxDarwinOnQuit();
     }
 }
@@ -898,15 +1153,36 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (self.quitting) return;
     self.quitting = YES;
     [self stopNetworkPathMonitor];
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self];
     if (self.alertOpen) {
         [NSApp abortModal];
     }
     [self removePopoverMonitors];
     [self closePopover];
+    if (self.window) {
+        [self.window orderOut:nil];
+    }
+    if (self.statusItem) {
+        [[NSStatusBar systemStatusBar] removeStatusItem:self.statusItem];
+        self.statusItem = nil;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         hsPrxDarwinOnQuit();
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-            [NSApp terminate:nil];
+            [NSApp stop:nil];
+            // Post a synthetic no-op event so [NSApp run] immediately returns control to Go.
+            NSEvent *ev = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:0
+                                         windowNumber:0
+                                              context:nil
+                                              subtype:0
+                                                data1:0
+                                                data2:0];
+            if (ev) {
+                [NSApp postEvent:ev atStart:YES];
+            }
         });
         CFRunLoopWakeUp(CFRunLoopGetMain());
     });
@@ -1233,5 +1509,27 @@ void hs_prx_darwin_quit(void) {
             }
         });
         CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
+}
+
+void hs_prx_darwin_activate_existing(int pid) {
+    @autoreleasepool {
+        [[NSDistributedNotificationCenter defaultCenter] postNotificationName:@"io.hsprx.desktop.activate"
+                                                                       object:nil
+                                                                     userInfo:nil
+                                                           deliverImmediately:YES];
+        if (pid > 0) {
+            NSRunningApplication *existing = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+            if (existing) {
+                if (@available(macOS 14.0, *)) {
+                    [existing activateWithOptions:0];
+                } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    [existing activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+                }
+            }
+        }
     }
 }

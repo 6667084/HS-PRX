@@ -84,12 +84,17 @@ func run(rawArgs []string) int {
 		}
 	}
 
+	// Detect explicit isolated environment overrides so tests and isolated sandboxes NEVER
+	// accidentally fall back to dialing a live host HS-PRX daemon on default 127.0.0.1:23330.
+	isolatedEnv := strings.TrimSpace(os.Getenv("HS_PRX_CONFIG_DIR")) != "" ||
+		strings.TrimSpace(os.Getenv("HS_PRX_DATA_DIR")) != ""
+
 	// Load existing config without creating a new file just to resolve default API address.
 	if cfg, exists, err := ctx.store.LoadIfExists(); err == nil && exists {
 		if ctx.apiURL == "" {
 			if rtListen := readRuntimeAPIListen(ctx.paths); rtListen != "" {
 				ctx.apiURL = clientAPIURL(rtListen)
-			} else {
+			} else if !isolatedEnv {
 				ctx.apiURL = clientAPIURL(cfg.API.Listen)
 			}
 		}
@@ -100,7 +105,7 @@ func run(rawArgs []string) int {
 	if ctx.apiURL == "" {
 		if rtListen := readRuntimeAPIListen(ctx.paths); rtListen != "" {
 			ctx.apiURL = clientAPIURL(rtListen)
-		} else {
+		} else if !isolatedEnv {
 			ctx.apiURL = "http://127.0.0.1:23330"
 		}
 	}
@@ -121,6 +126,8 @@ func run(rawArgs []string) int {
 		return cmdServe(ctx, sub)
 	case "status":
 		return cmdStatus(ctx)
+	case "config", "backup":
+		return cmdConfig(ctx, sub)
 	case "group", "groups":
 		return cmdGroup(ctx, sub)
 	case "node":
@@ -220,6 +227,27 @@ func cmdApp(ctx *cliContext, args []string) int {
 	}
 	app.BuildMode = "desktop"
 
+	if err := ctx.paths.Ensure(); err != nil {
+		fmt.Fprintf(os.Stderr, "错误：%v\n", err)
+		return 1
+	}
+
+	// Enforce strict single-instance desktop UI / menu bar icon lock so enabling both
+	// system LaunchDaemon and user LaunchAgent (or double-clicking HS-PRX.app again)
+	// never spawns two menu bar icons or two GUI processes.
+	desktopLock, lockErr := daemon.AcquireDesktopLock(ctx.paths.RuntimeDir)
+	if lockErr != nil {
+		if errors.Is(lockErr, daemon.ErrAlreadyRunning) {
+			if !*minimized {
+				desktop.ActivateExisting(daemon.ReadDesktopLockPID(ctx.paths.RuntimeDir))
+			}
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "错误：%v\n", lockErr)
+		return 1
+	}
+	defer desktopLock.Release()
+
 	lock, eng, srv, uiURL, attached, err := startOrAttachRuntime(ctx, *listen, true)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "错误：%v\n", err)
@@ -251,14 +279,36 @@ func cmdApp(ctx *cliContext, args []string) int {
 		desktop.Quit()
 	}()
 
+	var onAttachedRestart func(targetKind, targetPath, version string)
+	if attached {
+		onAttachedRestart = func(targetKind, targetPath, version string) {
+			if targetPath == "" {
+				if exe, eerr := os.Executable(); eerr == nil {
+					if idx := strings.Index(exe, ".app/Contents/MacOS/"); idx > 0 {
+						targetKind = "macos_app"
+						targetPath = exe[:idx+4]
+					} else {
+						targetKind = "binary"
+						targetPath = exe
+					}
+				}
+			}
+			if targetPath != "" {
+				_ = updater.SpawnRelaunchHelper(targetKind, targetPath, os.Args[1:])
+			}
+			desktop.Quit()
+		}
+	}
+
 	err = desktop.Run(desktop.Options{
-		Engine:     eng,
-		APIURL:     apiBase,
-		APIToken:   apiTok,
-		DesktopKey: deskKey,
-		URL:        uiURL,
-		Title:      "HS-PRX",
-		Minimized:  *minimized,
+		Engine:       eng,
+		APIURL:       apiBase,
+		APIToken:     apiTok,
+		DesktopKey:   deskKey,
+		URL:          uiURL,
+		Title:        "HS-PRX",
+		Minimized:    *minimized,
+		OnAppRestart: onAttachedRestart,
 		OnQuit: func() {
 			if !attached {
 				shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -267,6 +317,7 @@ func cmdApp(ctx *cliContext, args []string) int {
 				_ = eng.Shutdown()
 				lock.Release()
 			}
+			desktopLock.Release()
 		},
 	})
 	if err != nil {
@@ -361,15 +412,22 @@ func cmdServe(ctx *cliContext, args []string) int {
 		fmt.Println("  Web 管理界面已关闭（仅本地 API / CLI 模式；如需开启请执行：hs-prx web on 或 hs-prx web enable）")
 	}
 
+	restarting := false
 	select {
 	case <-sigCh:
 	case <-restartCh:
+		restarting = true
 	}
 
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
 	_ = eng.Shutdown()
+	if restarting && updater.IsManagedByServiceManager() {
+		// Return non-zero so launchd (KeepAlive: { SuccessfulExit: false }) and systemd
+		// immediately restart the newly upgraded binary cleanly.
+		return updater.RestartExitCode
+	}
 	return 0
 }
 
@@ -2143,6 +2201,9 @@ func cmdVersion(ctx *cliContext) int {
 }
 
 func (c *cliContext) apiDo(method, path string, body any, out any) error {
+	if strings.TrimSpace(c.apiURL) == "" {
+		return errors.New("no running daemon in isolated environment")
+	}
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -2820,6 +2881,162 @@ func cmdWeb(ctx *cliContext, args []string) int {
 	}
 }
 
+func cmdConfig(ctx *cliContext, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "用法：hs-prx config <export|import> [--scope all|nodes] [--format json|uris] [--mode merge|replace] [-o 文件]")
+		return 2
+	}
+	switch args[0] {
+	case "export":
+		fs := flag.NewFlagSet("config export", flag.ContinueOnError)
+		scopeFlag := fs.String("scope", config.BackupScopeAll, "导出范围：all（全部配置）或 nodes（仅节点与分组）")
+		formatFlag := fs.String("format", "json", "导出格式：json（默认）或 uris（仅当 scope=nodes 时支持）")
+		outFlag := fs.String("o", "", "写入目标文件路径（留空输出到标准输出）")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		scope := strings.ToLower(strings.TrimSpace(*scopeFlag))
+		format := strings.ToLower(strings.TrimSpace(*formatFlag))
+
+		var content []byte
+		var meta map[string]any
+		query := fmt.Sprintf("/api/config/export?scope=%s&format=%s", url.QueryEscape(scope), url.QueryEscape(format))
+		if scope == config.BackupScopeNodes && (format == "uris" || format == "uri" || format == "txt") {
+			var res struct {
+				Scope  string `json:"scope"`
+				Format string `json:"format"`
+				Count  int    `json:"count"`
+				URIs   string `json:"uris"`
+			}
+			err := ctx.apiDo(http.MethodGet, query, nil, &res)
+			if err != nil {
+				if !isDaemonUnreachable(err) {
+					return fail(err)
+				}
+				cfg, lerr := ctx.store.Load()
+				if lerr != nil {
+					return fail(lerr)
+				}
+				res.Scope = config.BackupScopeNodes
+				res.Format = "uris"
+				res.Count = len(cfg.Nodes)
+				res.URIs = config.ExportNodesURIs(cfg)
+			}
+			if res.URIs != "" {
+				content = []byte(res.URIs + "\n")
+			}
+			meta = map[string]any{"scope": res.Scope, "format": res.Format, "count": res.Count, "uris": res.URIs}
+		} else {
+			var env config.BackupEnvelope
+			err := ctx.apiDo(http.MethodGet, query, nil, &env)
+			if err != nil {
+				if !isDaemonUnreachable(err) {
+					return fail(err)
+				}
+				cfg, lerr := ctx.store.Load()
+				if lerr != nil {
+					return fail(lerr)
+				}
+				if scope == config.BackupScopeNodes {
+					env = config.ExportNodesBackup(cfg, app.Version)
+				} else if scope == config.BackupScopeAll {
+					env = config.ExportFullBackup(cfg, app.Version)
+				} else {
+					return fail(fmt.Errorf("不支持的导出范围 %q（支持 all 或 nodes）", scope))
+				}
+			}
+			b, merr := json.MarshalIndent(env, "", "  ")
+			if merr != nil {
+				return fail(merr)
+			}
+			content = append(b, '\n')
+			meta = map[string]any{"scope": env.Scope, "format": "json"}
+		}
+
+		outPath := strings.TrimSpace(*outFlag)
+		if outPath != "" {
+			if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+				return fail(err)
+			}
+			if err := os.WriteFile(outPath, content, 0o600); err != nil {
+				return fail(err)
+			}
+			meta["file"] = outPath
+			meta["bytes"] = len(content)
+			return printResult(ctx, meta, fmt.Sprintf("已导出配置到 %s（%d 字节，权限 0600）", outPath, len(content)))
+		}
+		if ctx.jsonOut && scope == config.BackupScopeNodes && (format == "uris" || format == "uri" || format == "txt") {
+			return printResult(ctx, meta, "")
+		}
+		_, _ = os.Stdout.Write(content)
+		return 0
+
+	case "import":
+		fs := flag.NewFlagSet("config import", flag.ContinueOnError)
+		scopeFlag := fs.String("scope", config.BackupScopeAll, "导入范围：all（全部配置）或 nodes（仅节点与分组）")
+		modeFlag := fs.String("mode", "", "导入模式：nodes 默认 merge（合并去重），可选 replace（替换）")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx config import [--scope all|nodes] [--mode merge|replace] <备份文件 | ->")
+			return 2
+		}
+		src := fs.Arg(0)
+		var raw []byte
+		var err error
+		if src == "-" {
+			raw, err = io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
+		} else {
+			raw, err = os.ReadFile(src)
+		}
+		if err != nil {
+			return fail(err)
+		}
+		scope := strings.ToLower(strings.TrimSpace(*scopeFlag))
+		mode := strings.ToLower(strings.TrimSpace(*modeFlag))
+
+		var res struct {
+			Summary config.ImportSummary `json:"summary"`
+		}
+		err = ctx.apiDo(http.MethodPost, "/api/config/import", map[string]any{
+			"scope": scope,
+			"mode":  mode,
+			"raw":   string(raw),
+		}, &res)
+		if err == nil {
+			s := res.Summary
+			if s.Scope == config.BackupScopeAll {
+				return printResult(ctx, s, fmt.Sprintf("已导入全部配置并热重载：%d 个分组、%d 个节点、%d 个监听端口", s.ImportedGroups, s.ImportedNodes, s.ImportedEndpoints))
+			}
+			return printResult(ctx, s, fmt.Sprintf("已导入节点（模式 %s）：新增 %d 个节点、跳过重复 %d 个，当前共 %d 个节点", s.Mode, s.ImportedNodes, s.SkippedDuplicates, s.TotalNodes))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		var sum config.ImportSummary
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			next, s, applyErr := config.ApplyBackupImport(*c, scope, mode, raw, false)
+			if applyErr != nil {
+				return applyErr
+			}
+			sum = s
+			*c = next
+			return nil
+		}); err != nil {
+			return fail(err)
+		}
+		if sum.Scope == config.BackupScopeAll {
+			return printResult(ctx, sum, fmt.Sprintf("已离线导入全部配置：%d 个分组、%d 个节点、%d 个监听端口", sum.ImportedGroups, sum.ImportedNodes, sum.ImportedEndpoints))
+		}
+		return printResult(ctx, sum, fmt.Sprintf("已离线导入节点（模式 %s）：新增 %d 个节点、跳过重复 %d 个，当前共 %d 个节点", sum.Mode, sum.ImportedNodes, sum.SkippedDuplicates, sum.TotalNodes))
+
+	default:
+		fmt.Fprintln(os.Stderr, "用法：hs-prx config <export|import> [--scope all|nodes] [--format json|uris] [--mode merge|replace] [-o 文件]")
+		return 2
+	}
+}
+
 func fail(err error) int {
 	fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 	return 1
@@ -2838,6 +3055,8 @@ func printHelp() {
   web <info|on|off|enable|passwd|disable|rotate-token> [--port 0] [--user admin] [--pass 密码]
                               开关或配置 Web 管理界面（macOS 默认关闭，支持随机端口与账号密码认证）
   status                      查看内核、端口、节点、分流与 DNS 状态
+  config <export|import> [--scope all|nodes] [--format json|uris] [--mode merge|replace] [-o 文件]
+                              导出或导入全部配置或仅节点信息（便于跨设备一键迁移）
   stats [reset]               查看流量统计、实时速率与用量热力图（或清空统计）
   group <ls|add|rename|assign|reorder|rm>
                               管理节点分组与组内节点归类排序

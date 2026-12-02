@@ -97,4 +97,41 @@ func TestCLIEndToEndOfflineAndJSON(t *testing.T) {
 	if code != 0 || !strings.Contains(out, `"rules_auto_update": false`) || !strings.Contains(out, `"core_auto_update": true`) {
 		t.Fatalf("update rules auto must remain independent of core: code=%d out=%s err=%s", code, out, errOut)
 	}
+
+	// 6. Verify mutations actually persisted inside the isolated temp config dir (never leaking to host 127.0.0.1:23330!).
+	isoCfgPath := filepath.Join(dir, "cfg", "config.json")
+	isoRaw, err := os.ReadFile(isoCfgPath)
+	if err != nil {
+		t.Fatalf("expected isolated config.json at %s (CLI must never touch host daemon): %v", isoCfgPath, err)
+	}
+	if !strings.Contains(string(isoRaw), "hk1.example.com") || !strings.Contains(string(isoRaw), "domain:cn.example.com") {
+		t.Fatalf("expected isolated config.json to contain test mutations")
+	}
+
+	// 7. Config export & import CLI subcommands in isolated environment.
+	allBackupFile := filepath.Join(dir, "all-backup.json")
+	code, _, errOut = captureRun(t, env, "config", "export", "--scope", "all", "-o", allBackupFile, "--json")
+	if code != 0 {
+		t.Fatalf("config export all failed: code=%d err=%s", code, errOut)
+	}
+	nodesBackupFile := filepath.Join(dir, "nodes-backup.json")
+	code, _, errOut = captureRun(t, env, "config", "export", "--scope", "nodes", "-o", nodesBackupFile, "--json")
+	if code != 0 {
+		t.Fatalf("config export nodes failed: code=%d err=%s", code, errOut)
+	}
+
+	// Import into a brand-new isolated directory to verify clean cross-device migration.
+	dir2 := t.TempDir()
+	env2 := map[string]string{
+		"HS_PRX_CONFIG_DIR": filepath.Join(dir2, "cfg"),
+		"HS_PRX_DATA_DIR":   filepath.Join(dir2, "data"),
+	}
+	code, out, errOut = captureRun(t, env2, "config", "import", "--scope", "all", allBackupFile, "--json")
+	if code != 0 || !strings.Contains(out, `"imported_nodes": 1`) {
+		t.Fatalf("config import all failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, out, errOut = captureRun(t, env2, "config", "import", "--scope", "nodes", "--mode", "merge", nodesBackupFile, "--json")
+	if code != 0 || !strings.Contains(out, `"skipped_duplicates": 1`) {
+		t.Fatalf("config import nodes merge dedupe failed: code=%d out=%s err=%s", code, out, errOut)
+	}
 }

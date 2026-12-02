@@ -115,16 +115,14 @@ func ParseAnyTLSURI(raw string) (Node, error) {
 	}, nil
 }
 
-// FormatAnyTLSURI encodes a Node back into a canonical anytls:// URI.
+// FormatAnyTLSURI encodes a Node back into a canonical anytls:// share link URI
+// (always preserving explicit host:port so it can be imported directly on any device/client).
 func FormatAnyTLSURI(n Node) string {
-	hostPort := net.JoinHostPort(n.Server, strconv.Itoa(n.Port))
-	if n.Port == 443 {
-		if ip := net.ParseIP(n.Server); ip != nil && ip.To4() == nil {
-			hostPort = "[" + n.Server + "]"
-		} else {
-			hostPort = n.Server
-		}
+	port := n.Port
+	if port <= 0 {
+		port = 443
 	}
+	hostPort := net.JoinHostPort(n.Server, strconv.Itoa(port))
 	u := &url.URL{
 		Scheme:   "anytls",
 		User:     url.User(n.Password),

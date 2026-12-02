@@ -1,0 +1,453 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	BackupFormat  = "hs-prx-backup"
+	BackupVersion = 1
+
+	BackupScopeAll   = "all"
+	BackupScopeNodes = "nodes"
+
+	ImportModeMerge   = "merge"
+	ImportModeReplace = "replace"
+)
+
+// BackupEnvelope is the canonical portable JSON format for exporting and importing
+// either the entire HS-PRX configuration or only nodes & groups when migrating devices.
+type BackupEnvelope struct {
+	Format     string      `json:"format"`
+	Version    int         `json:"version"`
+	Scope      string      `json:"scope"` // "all" | "nodes"
+	ExportedAt time.Time   `json:"exported_at"`
+	AppVersion string      `json:"app_version,omitempty"`
+	Config     *Config     `json:"config,omitempty"`
+	Groups     []NodeGroup `json:"groups,omitempty"`
+	Nodes      []Node      `json:"nodes,omitempty"`
+	URIs       []string    `json:"uris,omitempty"`
+}
+
+// ImportSummary describes the outcome of a config or nodes backup import.
+type ImportSummary struct {
+	Scope             string `json:"scope"`
+	Mode              string `json:"mode"`
+	ImportedGroups    int    `json:"imported_groups"`
+	ImportedNodes     int    `json:"imported_nodes"`
+	SkippedDuplicates int    `json:"skipped_duplicates"`
+	ImportedEndpoints int    `json:"imported_endpoints"`
+	TotalGroups       int    `json:"total_groups"`
+	TotalNodes        int    `json:"total_nodes"`
+	TotalEndpoints    int    `json:"total_endpoints"`
+}
+
+// ExportFullBackup exports a complete portable backup containing all groups, nodes (with passwords),
+// proxy endpoints (with auth passwords), routing rules, DNS, health, alerts, updates, and desktop preferences.
+// Host-specific API tokens, Web passwords, and local binary paths are cleared for safe cross-machine migration.
+func ExportFullBackup(cfg Config, appVersion string) BackupEnvelope {
+	cp := cfg.Clone()
+	cp.Normalize()
+	cp.API.Token = ""
+	cp.API.WebPassword = ""
+	cp.Updates.CoreBinaryPath = ""
+	return BackupEnvelope{
+		Format:     BackupFormat,
+		Version:    BackupVersion,
+		Scope:      BackupScopeAll,
+		ExportedAt: time.Now(),
+		AppVersion: strings.TrimSpace(appVersion),
+		Config:     &cp,
+	}
+}
+
+// ExportNodesBackup exports all node groups and full node configurations (with passwords and country codes)
+// along with canonical anytls:// share links for easy one-click migration.
+func ExportNodesBackup(cfg Config, appVersion string) BackupEnvelope {
+	cp := cfg.Clone()
+	cp.Normalize()
+	uris := make([]string, 0, len(cp.Nodes))
+	for _, n := range cp.Nodes {
+		uris = append(uris, FormatAnyTLSURI(n))
+	}
+	return BackupEnvelope{
+		Format:     BackupFormat,
+		Version:    BackupVersion,
+		Scope:      BackupScopeNodes,
+		ExportedAt: time.Now(),
+		AppVersion: strings.TrimSpace(appVersion),
+		Groups:     cp.Groups,
+		Nodes:      cp.Nodes,
+		URIs:       uris,
+	}
+}
+
+// ExportNodesURIs returns all configured nodes formatted as newline-separated anytls:// share links.
+func ExportNodesURIs(cfg Config) string {
+	cp := cfg.Clone()
+	cp.Normalize()
+	lines := make([]string, 0, len(cp.Nodes))
+	for _, n := range cp.Nodes {
+		lines = append(lines, FormatAnyTLSURI(n))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ApplyBackupImport validates and applies an imported backup (full config or nodes-only) onto cur.
+// It preserves target-host API credentials/listen address and local core_binary_path so migrating
+// from another machine never breaks local access.
+func ApplyBackupImport(cur Config, scope, mode string, raw []byte, isExternalWeb bool) (Config, ImportSummary, error) {
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	if scope == "" {
+		scope = BackupScopeAll
+	}
+	if scope != BackupScopeAll && scope != BackupScopeNodes {
+		return Config{}, ImportSummary{}, fmt.Errorf("不支持的导入范围 %q（仅支持 all 或 nodes）", scope)
+	}
+
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		if scope == BackupScopeAll {
+			mode = ImportModeReplace
+		} else {
+			mode = ImportModeMerge
+		}
+	}
+	if mode != ImportModeMerge && mode != ImportModeReplace {
+		return Config{}, ImportSummary{}, fmt.Errorf("不支持的导入模式 %q（仅支持 merge 或 replace）", mode)
+	}
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return Config{}, ImportSummary{}, errors.New("导入内容不能为空")
+	}
+
+	if scope == BackupScopeAll {
+		return importFullConfig(cur, trimmed, isExternalWeb)
+	}
+	return importNodesOnly(cur, mode, trimmed)
+}
+
+func importFullConfig(cur Config, trimmed []byte, isExternalWeb bool) (Config, ImportSummary, error) {
+	var env BackupEnvelope
+	var incoming Config
+	parsed := false
+
+	if err := json.Unmarshal(trimmed, &env); err == nil && (env.Format == BackupFormat || env.Config != nil || env.Scope != "") {
+		if env.Scope == BackupScopeNodes && env.Config == nil {
+			return Config{}, ImportSummary{}, errors.New("该备份文件仅包含节点信息，请点击「导入节点」进行导入")
+		}
+		if env.Config == nil {
+			return Config{}, ImportSummary{}, errors.New("备份文件中缺少完整的 config 配置字段")
+		}
+		incoming = *env.Config
+		parsed = true
+	}
+
+	if !parsed {
+		// Also accept a raw HS-PRX config.json file directly for convenient migration.
+		var rawProbe map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawProbe); err != nil {
+			return Config{}, ImportSummary{}, fmt.Errorf("解析完整配置 JSON 失败：%w", err)
+		}
+		hasConfigMarker := false
+		for _, k := range []string{"endpoints", "routing", "dns", "health", "nodes"} {
+			if _, ok := rawProbe[k]; ok {
+				hasConfigMarker = true
+				break
+			}
+		}
+		if !hasConfigMarker {
+			return Config{}, ImportSummary{}, errors.New("未识别到有效的 HS-PRX 完整配置文件")
+		}
+		incoming = DefaultConfig()
+		if err := json.Unmarshal(trimmed, &incoming); err != nil {
+			return Config{}, ImportSummary{}, fmt.Errorf("解析配置 JSON 失败：%w", err)
+		}
+	}
+
+	// Reject redacted node backups where passwords were stripped.
+	for _, n := range incoming.Nodes {
+		if strings.TrimSpace(n.Password) == "" {
+			return Config{}, ImportSummary{}, fmt.Errorf("节点 %q 缺少密码（请使用「导出全部配置」生成的完整备份文件）", n.Name)
+		}
+	}
+
+	// Preserve target machine's API binding/credentials & local core binary path.
+	incoming.API = cur.API
+	incoming.Updates.CoreBinaryPath = cur.Updates.CoreBinaryPath
+	if isExternalWeb {
+		incoming.Desktop = cur.Desktop
+		incoming.Alerts.DesktopNotify = cur.Alerts.DesktopNotify
+		incoming.Alerts.CriticalPopup = cur.Alerts.CriticalPopup
+	}
+
+	incoming.Normalize()
+	if err := incoming.Validate(); err != nil {
+		return Config{}, ImportSummary{}, fmt.Errorf("配置校验未通过：%w", err)
+	}
+
+	sum := ImportSummary{
+		Scope:             BackupScopeAll,
+		Mode:              ImportModeReplace,
+		ImportedGroups:    len(incoming.Groups),
+		ImportedNodes:     len(incoming.Nodes),
+		ImportedEndpoints: len(incoming.Endpoints),
+		TotalGroups:       len(incoming.Groups),
+		TotalNodes:        len(incoming.Nodes),
+		TotalEndpoints:    len(incoming.Endpoints),
+	}
+	return incoming, sum, nil
+}
+
+func importNodesOnly(cur Config, mode string, trimmed []byte) (Config, ImportSummary, error) {
+	inGroups, inNodes, err := parseNodesPayload(trimmed)
+	if err != nil {
+		return Config{}, ImportSummary{}, err
+	}
+	if len(inNodes) == 0 {
+		return Config{}, ImportSummary{}, errors.New("导入内容中未包含任何节点")
+	}
+
+	for i := range inNodes {
+		inNodes[i].ID = strings.TrimSpace(inNodes[i].ID)
+		if inNodes[i].ID == "" {
+			inNodes[i].ID = NewID("node")
+		}
+		inNodes[i].Server = strings.TrimSpace(inNodes[i].Server)
+		inNodes[i].SNI = strings.TrimSpace(inNodes[i].SNI)
+		inNodes[i].Name = strings.TrimSpace(inNodes[i].Name)
+		if inNodes[i].Port == 0 {
+			inNodes[i].Port = 443
+		}
+		if inNodes[i].Name == "" {
+			inNodes[i].Name = fmt.Sprintf("%s:%d", inNodes[i].Server, inNodes[i].Port)
+		}
+		if inNodes[i].Server == "" {
+			return Config{}, ImportSummary{}, fmt.Errorf("第 %d 个节点缺少服务器地址", i+1)
+		}
+		if inNodes[i].Password == "" {
+			return Config{}, ImportSummary{}, fmt.Errorf("节点 %q 缺少密码（请使用「导出节点」生成的完整备份文件或 anytls:// 链接）", inNodes[i].Name)
+		}
+	}
+
+	next := cur.Clone()
+	next.Normalize()
+
+	sum := ImportSummary{
+		Scope: BackupScopeNodes,
+		Mode:  mode,
+	}
+
+	if mode == ImportModeReplace {
+		// Replace nodes cleanly; reconcile groups and endpoint bindings so Validate() never fails on dangling refs.
+		validGroups := make(map[string]struct{}, len(next.Groups))
+		if len(inGroups) > 0 {
+			next.Groups = make([]NodeGroup, 0, len(inGroups))
+			seenGrpID := map[string]struct{}{}
+			seenGrpName := map[string]struct{}{}
+			for _, g := range inGroups {
+				g.ID = strings.TrimSpace(g.ID)
+				g.Name = strings.TrimSpace(g.Name)
+				if g.ID == "" {
+					g.ID = NewID("grp")
+				}
+				if g.Name == "" {
+					continue
+				}
+				lk := strings.ToLower(g.Name)
+				if _, dup := seenGrpID[g.ID]; dup {
+					continue
+				}
+				if _, dup := seenGrpName[lk]; dup {
+					continue
+				}
+				seenGrpID[g.ID] = struct{}{}
+				seenGrpName[lk] = struct{}{}
+				validGroups[g.ID] = struct{}{}
+				next.Groups = append(next.Groups, g)
+			}
+			sum.ImportedGroups = len(next.Groups)
+		} else {
+			for _, g := range next.Groups {
+				validGroups[g.ID] = struct{}{}
+			}
+		}
+
+		seenNodeID := map[string]struct{}{}
+		replacedNodes := make([]Node, 0, len(inNodes))
+		for _, n := range inNodes {
+			if _, dup := seenNodeID[n.ID]; dup {
+				n.ID = NewID("node")
+			}
+			if n.GroupID != "" {
+				if _, ok := validGroups[n.GroupID]; !ok {
+					n.GroupID = ""
+				}
+			}
+			seenNodeID[n.ID] = struct{}{}
+			replacedNodes = append(replacedNodes, n)
+		}
+		next.Nodes = replacedNodes
+
+		// Reconcile endpoint references against the replaced node & group sets.
+		for i := range next.Endpoints {
+			if next.Endpoints[i].GroupID != "" {
+				if _, ok := validGroups[next.Endpoints[i].GroupID]; !ok {
+					next.Endpoints[i].GroupID = ""
+				}
+			}
+			if len(next.Endpoints[i].NodeIDs) > 0 {
+				kept := make([]string, 0, len(next.Endpoints[i].NodeIDs))
+				for _, nid := range next.Endpoints[i].NodeIDs {
+					if _, ok := seenNodeID[nid]; ok {
+						kept = append(kept, nid)
+					}
+				}
+				next.Endpoints[i].NodeIDs = kept
+			}
+		}
+
+		next.Normalize()
+		if err := next.Validate(); err != nil {
+			return Config{}, ImportSummary{}, fmt.Errorf("节点配置校验未通过：%w", err)
+		}
+		sum.ImportedNodes = len(next.Nodes)
+		sum.TotalGroups = len(next.Groups)
+		sum.TotalNodes = len(next.Nodes)
+		sum.TotalEndpoints = len(next.Endpoints)
+		return next, sum, nil
+	}
+
+	// Merge mode: preserve all existing groups, nodes, and endpoints; map/add incoming groups and deduplicate nodes.
+	groupByID := make(map[string]string, len(next.Groups))
+	groupByName := make(map[string]string, len(next.Groups))
+	for _, g := range next.Groups {
+		groupByID[g.ID] = g.ID
+		groupByName[strings.ToLower(g.Name)] = g.ID
+	}
+
+	incomingGroupMap := map[string]string{}
+	for _, g := range inGroups {
+		origID := strings.TrimSpace(g.ID)
+		name := strings.TrimSpace(g.Name)
+		if name == "" {
+			continue
+		}
+		if existingID, ok := groupByName[strings.ToLower(name)]; ok {
+			if origID != "" {
+				incomingGroupMap[origID] = existingID
+			}
+			continue
+		}
+		newID := origID
+		if newID == "" {
+			newID = NewID("grp")
+		} else if _, exists := groupByID[newID]; exists {
+			newID = NewID("grp")
+		}
+		next.Groups = append(next.Groups, NodeGroup{ID: newID, Name: name})
+		groupByID[newID] = newID
+		groupByName[strings.ToLower(name)] = newID
+		if origID != "" {
+			incomingGroupMap[origID] = newID
+		}
+		sum.ImportedGroups++
+	}
+
+	existingNodeIDs := make(map[string]struct{}, len(next.Nodes))
+	existingNodeKeys := make(map[string]struct{}, len(next.Nodes))
+	for _, n := range next.Nodes {
+		existingNodeIDs[n.ID] = struct{}{}
+		existingNodeKeys[nodeDedupeKey(n)] = struct{}{}
+	}
+
+	for _, n := range inNodes {
+		key := nodeDedupeKey(n)
+		if _, dup := existingNodeKeys[key]; dup {
+			sum.SkippedDuplicates++
+			continue
+		}
+		if n.GroupID != "" {
+			if mapped, ok := incomingGroupMap[n.GroupID]; ok {
+				n.GroupID = mapped
+			} else if _, ok := groupByID[n.GroupID]; !ok {
+				n.GroupID = ""
+			}
+		}
+		if _, dupID := existingNodeIDs[n.ID]; dupID {
+			n.ID = NewID("node")
+		}
+		existingNodeIDs[n.ID] = struct{}{}
+		existingNodeKeys[key] = struct{}{}
+		next.Nodes = append(next.Nodes, n)
+		sum.ImportedNodes++
+	}
+
+	next.Normalize()
+	if err := next.Validate(); err != nil {
+		return Config{}, ImportSummary{}, fmt.Errorf("节点配置校验未通过：%w", err)
+	}
+	sum.TotalGroups = len(next.Groups)
+	sum.TotalNodes = len(next.Nodes)
+	sum.TotalEndpoints = len(next.Endpoints)
+	return next, sum, nil
+}
+
+func nodeDedupeKey(n Node) string {
+	return strings.ToLower(strings.TrimSpace(n.Server)) + "|" +
+		fmt.Sprintf("%d", n.Port) + "|" +
+		n.Password + "|" +
+		strings.ToLower(strings.TrimSpace(n.SNI))
+}
+
+func parseNodesPayload(trimmed []byte) ([]NodeGroup, []Node, error) {
+	if trimmed[0] == '{' {
+		var env BackupEnvelope
+		if err := json.Unmarshal(trimmed, &env); err == nil {
+			if len(env.Nodes) > 0 {
+				return env.Groups, env.Nodes, nil
+			}
+			if env.Config != nil && len(env.Config.Nodes) > 0 {
+				return env.Config.Groups, env.Config.Nodes, nil
+			}
+			if len(env.URIs) > 0 {
+				nodes, perr := ParseNodesInput(strings.Join(env.URIs, "\n"))
+				if perr != nil {
+					return nil, nil, perr
+				}
+				return env.Groups, nodes, nil
+			}
+		}
+		var cfg Config
+		if err := json.Unmarshal(trimmed, &cfg); err == nil && len(cfg.Nodes) > 0 {
+			return cfg.Groups, cfg.Nodes, nil
+		}
+		return nil, nil, errors.New("JSON 文件中未找到有效的节点列表")
+	}
+
+	if trimmed[0] == '[' {
+		var nodes []Node
+		if err := json.Unmarshal(trimmed, &nodes); err == nil {
+			for i := range nodes {
+				if !nodes[i].Enabled && nodes[i].ID == "" {
+					nodes[i].Enabled = true
+				}
+			}
+			return nil, nodes, nil
+		}
+		return nil, nil, errors.New("无法解析节点 JSON 数组")
+	}
+
+	// Fallback: plain anytls:// links, Base64 subscription, or Clash AnyTLS YAML.
+	nodes, err := ParseNodesInput(string(trimmed))
+	if err != nil {
+		return nil, nil, err
+	}
+	return nil, nodes, nil
+}

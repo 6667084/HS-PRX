@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.9.1}"
+VERSION="${VERSION:-1.10.0}"
 GOARCH="${GOARCH:-amd64}"
 VARIANT="${VARIANT:-headless}" # headless | desktop
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"

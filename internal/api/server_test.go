@@ -1274,3 +1274,176 @@ func TestAPIConfigBackupExportAndImport(t *testing.T) {
 		t.Fatalf("nodes replace import failed: %d", repResp.StatusCode)
 	}
 }
+
+func TestBatchNodesAndEndpointsAPI(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  filepath.Join(tmp, "cfg"),
+		ConfigFile: filepath.Join(tmp, "cfg", "config.json"),
+		DataDir:    filepath.Join(tmp, "data"),
+		BinDir:     filepath.Join(tmp, "data", "bin"),
+		RulesDir:   filepath.Join(tmp, "data", "rules"),
+		RuntimeDir: filepath.Join(tmp, "data", "runtime"),
+		LogFile:    filepath.Join(tmp, "data", "hs-prx.log"),
+		StateFile:  filepath.Join(tmp, "data", "updater-state.json"),
+	}
+	cfg := config.DefaultConfig()
+	cfg.API.Token = "batch-test-token"
+	cfg.API.SetWebUIEnabled(true)
+	cfg.Groups = []config.NodeGroup{
+		{ID: "grp-a", Name: "香港分组"},
+		{ID: "grp-b", Name: "日本分组"},
+	}
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "HK-1", Server: "198.51.100.1", Port: 443, Password: "p1", Enabled: true, GroupID: "grp-a"},
+		{ID: "n2", Name: "HK-2", Server: "198.51.100.2", Port: 443, Password: "p2", Enabled: true, GroupID: "grp-a"},
+		{ID: "n3", Name: "JP-1", Server: "198.51.100.3", Port: 443, Password: "p3", Enabled: true},
+	}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-1", Name: "端口1", Listen: "127.0.0.1", Port: 31001, Protocol: "mixed", Enabled: true, NodeIDs: []string{"n1", "n2", "n3"}},
+		{ID: "ep-2", Name: "端口2", Listen: "127.0.0.1", Port: 31002, Protocol: "http", Enabled: true, NodeIDs: []string{"n2"}},
+		{ID: "ep-3", Name: "端口3", Listen: "127.0.0.1", Port: 31003, Protocol: "socks5", Enabled: true, GroupID: "grp-a"},
+	}
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+	base := "http://" + addr
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	doAuth := func(method, path string, body any) *http.Response {
+		t.Helper()
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(method, base+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer batch-test-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Batch move nodes to grp-b.
+	resp := doAuth(http.MethodPost, "/api/nodes/batch-move", map[string]any{
+		"node_ids": []string{"n1", "n3"},
+		"group_id": "grp-b",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-move failed: status=%d", resp.StatusCode)
+	}
+	cur := eng.Config()
+	for _, n := range cur.Nodes {
+		if (n.ID == "n1" || n.ID == "n3") && n.GroupID != "grp-b" {
+			t.Fatalf("expected node %s in grp-b, got %q", n.ID, n.GroupID)
+		}
+		if n.ID == "n2" && n.GroupID != "grp-a" {
+			t.Fatalf("expected node n2 unchanged in grp-a, got %q", n.GroupID)
+		}
+	}
+
+	// 2. Batch move back to ungrouped (empty group_id).
+	resp = doAuth(http.MethodPost, "/api/nodes/batch-move", map[string]any{
+		"node_ids": []string{"n3"},
+		"group_id": "",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-move ungrouped failed: status=%d", resp.StatusCode)
+	}
+	if n3, ok := eng.Config().FindNode("n3"); !ok || n3.GroupID != "" {
+		t.Fatalf("expected n3 ungrouped, got %+v", n3)
+	}
+
+	// 3. Batch move with unknown group must fail with 400.
+	resp = doAuth(http.MethodPost, "/api/nodes/batch-move", map[string]any{
+		"node_ids": []string{"n1"},
+		"group_id": "grp-missing",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing group, got %d", resp.StatusCode)
+	}
+
+	// 4. Batch bind endpoints to grp-b, then unbind ep-1 back to manual node list.
+	resp = doAuth(http.MethodPost, "/api/endpoints/batch-bind-group", map[string]any{
+		"endpoint_ids": []string{"ep-1", "ep-2"},
+		"group_id":     "grp-b",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-bind-group failed: status=%d", resp.StatusCode)
+	}
+	cur = eng.Config()
+	ep1, _ := cur.FindEndpoint("ep-1")
+	ep2, _ := cur.FindEndpoint("ep-2")
+	if ep1.GroupID != "grp-b" || len(ep1.NodeIDs) != 0 || ep2.GroupID != "grp-b" || len(ep2.NodeIDs) != 0 {
+		t.Fatalf("unexpected endpoints after batch-bind-group: ep1=%+v ep2=%+v", ep1, ep2)
+	}
+
+	resp = doAuth(http.MethodPost, "/api/endpoints/batch-bind-group", map[string]any{
+		"endpoint_ids": []string{"ep-1"},
+		"group_id":     "",
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-unbind-group failed: status=%d", resp.StatusCode)
+	}
+	ep1, _ = eng.Config().FindEndpoint("ep-1")
+	if ep1.GroupID != "" || len(ep1.NodeIDs) != 1 || ep1.NodeIDs[0] != "n1" {
+		t.Fatalf("unbinding group should preserve effective group nodes [n1], got %+v", ep1)
+	}
+
+	// 5. Batch delete nodes cleans up endpoint NodeIDs references atomically.
+	resp = doAuth(http.MethodPost, "/api/nodes/batch-delete", map[string]any{
+		"node_ids": []string{"n1", "n3"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-delete nodes failed: status=%d", resp.StatusCode)
+	}
+	cur = eng.Config()
+	if len(cur.Nodes) != 1 || cur.Nodes[0].ID != "n2" {
+		t.Fatalf("expected only n2 remaining, got %+v", cur.Nodes)
+	}
+	ep1, _ = cur.FindEndpoint("ep-1")
+	if len(ep1.NodeIDs) != 0 {
+		t.Fatalf("expected deleted node references scrubbed from ep-1, got %+v", ep1.NodeIDs)
+	}
+
+	// 6. Batch delete endpoints removes selected endpoints atomically.
+	resp = doAuth(http.MethodPost, "/api/endpoints/batch-delete", map[string]any{
+		"endpoint_ids": []string{"ep-2", "ep-3"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-delete endpoints failed: status=%d", resp.StatusCode)
+	}
+	cur = eng.Config()
+	if len(cur.Endpoints) != 1 || cur.Endpoints[0].ID != "ep-1" {
+		t.Fatalf("expected only ep-1 remaining, got %+v", cur.Endpoints)
+	}
+
+	// 7. Empty batch payloads must return 400.
+	for _, p := range []string{"/api/nodes/batch-delete", "/api/nodes/batch-move", "/api/endpoints/batch-delete", "/api/endpoints/batch-bind-group"} {
+		resp = doAuth(http.MethodPost, p, map[string]any{})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for empty payload on %s, got %d", p, resp.StatusCode)
+		}
+	}
+}

@@ -102,13 +102,23 @@ let toastTimer = null;
 let lastStatsFetchAt = 0;
 let statsFetchPending = false;
 let lastFlowSig = '';
+let lastPopFlowSig = '';
 let sseSource = null;
 let authGateOpen = false;
 let countryCatalogCache = null;
 let isDraggingUI = false;
+let suppressNextClickUntil = 0;
 const activeNodeTests = new Set(); // `${nodeId}:${mode}`
 const expandedPopPorts = new Set(); // Menu bar popover: ports are collapsed by default; tracks expanded IDs
+const expandedFlowGroups = new Set(); // Status topology: group rows are collapsed by default; tracks expanded keys
+const overviewGroupTargetEp = {}; // Multi-port shared group: chosen endpoint ID for manual node switching
 const collapsedNodeGroups = new Set(); // Nodes view: groups are expanded by default; tracks collapsed IDs
+let nodesSelectMode = false;
+const selectedNodeIds = new Set();
+let lastSelectedNodeId = '';
+let portsSelectMode = false;
+const selectedPortIds = new Set();
+let lastSelectedPortId = '';
 
 function postNative(payload) {
   try {
@@ -202,6 +212,10 @@ function applyThemeLocal(mode, syncNative = true, persist = true) {
     lastFlowSig = '';
     drawFlowLines(true);
     requestAnimationFrame(() => drawFlowLines(true));
+  } else {
+    lastPopFlowSig = '';
+    drawPopFlowLines(true);
+    requestAnimationFrame(() => drawPopFlowLines(true));
   }
 }
 
@@ -777,15 +791,26 @@ function fmtNodeTooltip(h) {
 const DRAG_HANDLE_SVG = `<svg viewBox="0 0 12 16" width="11" height="14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="3.5" r="1.25"/><circle cx="8.5" cy="3.5" r="1.25"/><circle cx="3.5" cy="8" r="1.25"/><circle cx="8.5" cy="8" r="1.25"/><circle cx="3.5" cy="12.5" r="1.25"/><circle cx="8.5" cy="12.5" r="1.25"/></svg>`;
 const CHEVRON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>`;
 
-// Pointer-event vertical drag-and-drop sorter (WKWebView / Safari / Chrome / Firefox safe, zero ghost flicker).
-function attachVerticalDragSort(container, itemSelector, onReorder, handleSelector = '.drag-handle') {
+const DRAG_INTERACTIVE_SELECTOR = 'button, a, input, select, textarea, label, .switch, .copy-pill, .lat-pill, .row-flag, [data-stop-prop]';
+
+// Pointer-event vertical drag-and-drop sorter (WKWebView / Safari / Chrome / Firefox safe).
+// Supports immediate drag via handleSelector AND optional long-press drag + multi-select batch drag.
+function attachVerticalDragSort(container, itemSelector, onReorder, handleSelector = '.drag-handle', options = {}) {
   if (!container || container.dataset.dragWired === '1') return;
   container.dataset.dragWired = '1';
 
+  const longPressMs = Number(options.longPressMs) || 0;
+  const longPressSelector = options.longPressSelector || itemSelector;
+  const getBatchIds = typeof options.getBatchIds === 'function' ? options.getBatchIds : null;
+
   let draggingEl = null;
+  let batchEls = [];
+  let batchSet = new Set();
   let targetEl = null;
   let insertAfter = false;
   let pointerId = null;
+  let lpTimer = null;
+  let lpOrigin = null;
 
   const directItems = () => Array.from(container.children).filter(el => el.matches(itemSelector));
 
@@ -795,33 +820,74 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
     });
   };
 
-  container.addEventListener('pointerdown', e => {
-    const handle = e.target.closest(handleSelector);
-    if (!handle || e.button !== 0) return;
-    const item = handle.closest(itemSelector);
-    if (!item || item.parentElement !== container) return;
-    if (directItems().length < 2) return;
+  const cancelLongPress = () => {
+    if (lpTimer) {
+      clearTimeout(lpTimer);
+      lpTimer = null;
+    }
+    lpOrigin = null;
+  };
 
-    e.preventDefault();
-    e.stopPropagation();
+  const detachWindowListeners = () => {
+    window.removeEventListener('pointermove', onWindowMove, { passive: false });
+    window.removeEventListener('pointerup', onWindowUp);
+    window.removeEventListener('pointercancel', onWindowUp);
+  };
+
+  const beginDrag = (item, pid) => {
+    cancelLongPress();
+    const items = directItems();
+    if (items.length < 2) return;
+
     isDraggingUI = true;
     draggingEl = item;
     targetEl = null;
     insertAfter = false;
-    pointerId = e.pointerId;
-    draggingEl.classList.add('is-dragging');
-    try { handle.setPointerCapture(pointerId); } catch {}
-  });
+    pointerId = pid;
 
-  container.addEventListener('pointermove', e => {
+    batchEls = [item];
+    batchSet = new Set([item]);
+    if (getBatchIds) {
+      const selIds = getBatchIds();
+      if (selIds && selIds.size > 1 && selIds.has(item.dataset.sortId)) {
+        const picked = items.filter(el => selIds.has(el.dataset.sortId));
+        if (picked.length > 1) {
+          batchEls = picked;
+          batchSet = new Set(picked);
+        }
+      }
+    }
+
+    document.body.classList.add('is-drag-sorting');
+    try { window.getSelection && window.getSelection().removeAllRanges(); } catch {}
+    draggingEl.classList.add('is-dragging');
+    if (batchEls.length > 1) {
+      draggingEl.dataset.dragBadge = String(batchEls.length);
+      batchEls.forEach(el => {
+        if (el !== draggingEl) el.classList.add('is-dragging-batch');
+      });
+    }
+  };
+
+  const onWindowMove = e => {
+    if (lpOrigin && !draggingEl) {
+      if (Math.hypot(e.clientX - lpOrigin.x, e.clientY - lpOrigin.y) > 6) {
+        cancelLongPress();
+        detachWindowListeners();
+      }
+      return;
+    }
     if (!draggingEl) return;
     e.preventDefault();
     clearIndicators();
     targetEl = null;
-    const items = directItems();
+
     const y = e.clientY;
+    if (y < 72) window.scrollBy(0, -10);
+    else if (y > window.innerHeight - 72) window.scrollBy(0, 10);
+
+    const items = directItems().filter(el => !batchSet.has(el));
     for (const item of items) {
-      if (item === draggingEl) continue;
       const r = item.getBoundingClientRect();
       if (y >= r.top - 8 && y <= r.bottom + 8) {
         targetEl = item;
@@ -833,35 +899,51 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
     if (!targetEl && items.length) {
       const first = items[0];
       const last = items[items.length - 1];
-      if (y < first.getBoundingClientRect().top && first !== draggingEl) {
+      if (y < first.getBoundingClientRect().top) {
         targetEl = first;
         insertAfter = false;
         first.classList.add('drop-before');
-      } else if (y > last.getBoundingClientRect().bottom && last !== draggingEl) {
+      } else if (y > last.getBoundingClientRect().bottom) {
         targetEl = last;
         insertAfter = true;
         last.classList.add('drop-after');
       }
     }
-  });
+  };
 
-  const finishDrag = () => {
+  const onWindowUp = () => {
+    cancelLongPress();
+    detachWindowListeners();
     if (!draggingEl) return;
+
     const moved = draggingEl;
+    const movedList = batchEls.length ? [...batchEls] : [moved];
     const ref = targetEl;
     const after = insertAfter;
+
+    document.body.classList.remove('is-drag-sorting');
     moved.classList.remove('is-dragging');
+    delete moved.dataset.dragBadge;
+    movedList.forEach(el => el.classList.remove('is-dragging-batch'));
     clearIndicators();
+
     draggingEl = null;
+    batchEls = [];
+    batchSet = new Set();
     targetEl = null;
     pointerId = null;
     isDraggingUI = false;
+    suppressNextClickUntil = Date.now() + 380;
 
-    if (ref && ref !== moved && ref.parentElement === container) {
+    if (ref && !movedList.includes(ref) && ref.parentElement === container) {
       if (after) {
-        ref.after(moved);
+        let anchor = ref;
+        movedList.forEach(el => {
+          anchor.after(el);
+          anchor = el;
+        });
       } else {
-        ref.before(moved);
+        movedList.forEach(el => ref.before(el));
       }
       if (onReorder) {
         const ids = directItems().map(el => el.dataset.sortId);
@@ -870,8 +952,42 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
     }
   };
 
-  container.addEventListener('pointerup', finishDrag);
-  container.addEventListener('pointercancel', finishDrag);
+  container.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    if (directItems().length < 2) return;
+
+    const handle = e.target.closest(handleSelector);
+    if (handle && container.contains(handle)) {
+      const item = handle.closest(itemSelector);
+      if (!item || item.parentElement !== container) return;
+      e.preventDefault();
+      e.stopPropagation();
+      beginDrag(item, e.pointerId);
+      window.addEventListener('pointermove', onWindowMove, { passive: false });
+      window.addEventListener('pointerup', onWindowUp);
+      window.addEventListener('pointercancel', onWindowUp);
+      return;
+    }
+
+    if (longPressMs > 0) {
+      if (e.target.closest(DRAG_INTERACTIVE_SELECTOR)) return;
+      const trigger = e.target.closest(longPressSelector);
+      if (!trigger || !container.contains(trigger)) return;
+      const item = trigger.matches(itemSelector) ? trigger : trigger.closest(itemSelector);
+      if (!item || item.parentElement !== container) return;
+
+      cancelLongPress();
+      lpOrigin = { x: e.clientX, y: e.clientY, item, pid: e.pointerId };
+      window.addEventListener('pointermove', onWindowMove, { passive: false });
+      window.addEventListener('pointerup', onWindowUp);
+      window.addEventListener('pointercancel', onWindowUp);
+      lpTimer = setTimeout(() => {
+        if (!lpOrigin) return;
+        const { item: targetItem, pid } = lpOrigin;
+        beginDrag(targetItem, pid);
+      }, longPressMs);
+    }
+  });
 }
 
 async function selectRoutingMode(mode) {
@@ -940,6 +1056,18 @@ function switchTab(tab) {
   const btn = document.querySelector(`#navTabs .tab[data-tab="${tab}"]`);
   if (!btn) return;
   const changed = activeTab !== tab;
+  if (changed) {
+    if (portsSelectMode) {
+      portsSelectMode = false;
+      selectedPortIds.clear();
+      lastSelectedPortId = '';
+    }
+    if (nodesSelectMode) {
+      nodesSelectMode = false;
+      selectedNodeIds.clear();
+      lastSelectedNodeId = '';
+    }
+  }
   activeTab = tab;
   document.querySelectorAll('#navTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
   document.querySelectorAll('.view').forEach(v => {
@@ -968,7 +1096,11 @@ function switchTab(tab) {
 window.hsprxNavigateTab = switchTab;
 window.hsprxApplyTheme = mode => applyThemeLocal(mode, false);
 window.hsprxOnPopoverShow = () => {
-  refresh().catch(() => {});
+  refresh().then(() => {
+    lastPopFlowSig = '';
+    drawPopFlowLines(true);
+    requestAnimationFrame(() => drawPopFlowLines(true));
+  }).catch(() => {});
 };
 window.hsprxOnWindowShow = () => {
   refresh().then(() => {
@@ -982,6 +1114,521 @@ window.hsprxOnWindowShow = () => {
 
 function isHostOffline(st) {
   return !!(st && st.host_network && st.host_network.online === false && st.host_network.reason);
+}
+
+const FLOW_PALETTE_LIGHT = ['#16a34a', '#0284c7', '#7c3aed', '#d97706', '#e11d48'];
+const FLOW_PALETTE_DARK = ['#22c55e', '#38bdf8', '#a78bfa', '#fbbf24', '#fb7185'];
+const GROUP_ICON_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 4.5a1.3 1.3 0 0 1 1.3-1.3h2.6l1.2 1.3h5.2a1.3 1.3 0 0 1 1.3 1.3v5.7a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3V4.5Z"/></svg>`;
+
+function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
+  const card = document.getElementById('popFlowCard');
+  const stage = document.getElementById('popFlowStage');
+  const leftEl = document.getElementById('popFlowLeft');
+  const midEl = document.getElementById('popFlowMid');
+  const rightEl = document.getElementById('popFlowRight');
+  const dotEl = document.getElementById('popFlowDot');
+  const sumEl = document.getElementById('popFlowSummary');
+  if (!card || !stage || !leftEl || !midEl || !rightEl) return;
+
+  const epById = {};
+  const epColorById = {};
+  eps.forEach((item, idx) => {
+    epById[item.endpoint.id] = item;
+    epColorById[item.endpoint.id] = flowAccentColor(idx);
+  });
+
+  const liveEpById = {};
+  (st.live_endpoints || []).forEach(e => { liveEpById[e.endpoint_id] = e; });
+  const liveNodeById = {};
+  (st.live_nodes || []).forEach(n => { liveNodeById[n.node_id] = n; });
+  const liveRoutes = st.live_routes || [];
+
+  const isEpFlowing = item => !!(running && item.endpoint.enabled && !item.all_down && liveEpById[item.endpoint.id]?.flowing);
+  const enabledEps = eps.filter(e => e.endpoint.enabled);
+  const baseEps = enabledEps.length ? enabledEps : eps;
+  const flowingEps = baseEps.filter(isEpFlowing);
+  const anyFlowing = running && flowingEps.length > 0;
+  const anyDown = baseEps.some(e => e.all_down);
+
+  if (dotEl && sumEl) {
+    if (!running) {
+      dotEl.className = 'dot';
+      sumEl.innerHTML = '代理内核已停止';
+    } else if (anyFlowing) {
+      dotEl.className = 'dot ok pulse-ok';
+      const downTxt = fmtRate(st.down_bps || 0);
+      const upTxt = fmtRate(st.up_bps || 0);
+      const conns = Number(st.active_connections) || 0;
+      sumEl.innerHTML = `<strong>${flowingEps.length} 端口传输中</strong> · ↓ ${esc(downTxt)} · ↑ ${esc(upTxt)}${conns > 0 ? ` · ${conns}连接` : ''}`;
+    } else if (anyDown) {
+      dotEl.className = 'dot down';
+      sumEl.innerHTML = `<strong>节点故障</strong> · 今日 ${esc(fmtBytes(st.today_total || 0))}`;
+    } else {
+      dotEl.className = 'dot ok';
+      const readyCount = baseEps.filter(e => e.endpoint.enabled && !e.all_down && e.active_node_id).length;
+      sumEl.innerHTML = `<strong>${readyCount}/${baseEps.length} 端口就绪</strong> · 今日 ${esc(fmtBytes(st.today_total || 0))}`;
+    }
+  }
+
+  if (!baseEps.length) {
+    leftEl.innerHTML = '';
+    midEl.innerHTML = '';
+    rightEl.innerHTML = `<div class="pop-flow-empty">暂无代理端口，点击右上角打开主界面添加</div>`;
+    const svg = document.getElementById('popFlowSvg');
+    if (svg) svg.innerHTML = '';
+    lastPopFlowSig = '';
+    return;
+  }
+
+  // Sort left ports: flowing first (by rate desc), then original config order.
+  const MAX_PILLS = 4;
+  const rankedEps = [...baseEps].sort((a, b) => {
+    const fa = isEpFlowing(a) ? 1 : 0;
+    const fb = isEpFlowing(b) ? 1 : 0;
+    if (fa !== fb) return fb - fa;
+    if (fa && fb) {
+      const ea = liveEpById[a.endpoint.id];
+      const eb = liveEpById[b.endpoint.id];
+      const ba = (ea?.down_bps || 0) + (ea?.up_bps || 0);
+      const bb = (eb?.down_bps || 0) + (eb?.up_bps || 0);
+      if (ba !== bb) return bb - ba;
+    }
+    return 0;
+  });
+  const visibleEps = rankedEps.slice(0, MAX_PILLS);
+  const hiddenEpCount = rankedEps.length - visibleEps.length;
+
+  let leftHtml = visibleEps.map(item => {
+    const ep = item.endpoint;
+    const epFlow = liveEpById[ep.id];
+    const flowing = isEpFlowing(item);
+    const col = epColorById[ep.id];
+    const bps = epFlow ? ((Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0)) : 0;
+    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (flowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn')));
+    const tip = flowing
+      ? `${ep.name} (:${ep.port}) · ${fmtLiveFlowBadge(epFlow)}（点击查看下方端口）`
+      : `${ep.name} (${ep.listen}:${ep.port})（点击查看下方端口）`;
+    return `
+      <button type="button"
+              class="pop-flow-pill ${flowing ? 'is-flowing' : ''} ${item.all_down ? 'is-down' : ''}"
+              style="--pill-col:${col}"
+              data-pop-flow-ep="${esc(ep.id)}"
+              data-ep-flowing="${flowing ? '1' : '0'}"
+              data-ep-bps="${bps}"
+              data-ep-color="${col}"
+              data-ep-down="${item.all_down ? '1' : '0'}"
+              title="${esc(tip)}">
+        <span class="dot ${dCls}"></span>
+        <span class="pop-flow-pill-label">${esc(ep.name)}</span>
+        <span class="pop-flow-pill-sub mono">:${ep.port}</span>
+      </button>`;
+  }).join('');
+  if (hiddenEpCount > 0) {
+    leftHtml += `
+      <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="打开主界面查看全部 ${rankedEps.length} 个端口">
+        <span class="pop-flow-pill-label">+${hiddenEpCount} 端口</span>
+      </button>`;
+  }
+  leftEl.innerHTML = leftHtml;
+
+  midEl.innerHTML = `
+    <div class="pop-flow-hub ${anyFlowing ? 'is-live' : ''}" id="popFlowHub" title="HS-PRX 路由引擎">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+        <rect width="24" height="24" rx="6" fill="currentColor"/>
+        <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
+        <circle cx="16.4" cy="12" r="2.2" fill="${anyDown ? '#ef4444' : (running ? '#22c55e' : '#a1a1aa')}"/>
+      </svg>
+    </div>`;
+
+  // Build aggregated right targets: group-bound ports collapse to a group pill; manual ports show node pills.
+  const targetMap = new Map();
+  const groupMemberIds = {};
+  nodes.forEach(nr => {
+    const gid = nr.node.group_id || '';
+    if (!gid) return;
+    if (!groupMemberIds[gid]) groupMemberIds[gid] = [];
+    groupMemberIds[gid].push(nr.node.id);
+  });
+
+  const ensureGroupTarget = (gid, gname) => {
+    const key = `group:${gid}`;
+    if (!targetMap.has(key)) {
+      targetMap.set(key, {
+        key,
+        kind: 'group',
+        groupId: gid,
+        label: gname || gid,
+        flowing: false,
+        active: false,
+        down: true,
+        bps: 0,
+        colors: [],
+        colorSet: new Set(),
+        activeNodeName: '',
+        activeLatency: 0,
+        memberCount: (groupMemberIds[gid] || []).length,
+        epId: ''
+      });
+    }
+    return targetMap.get(key);
+  };
+
+  const ensureNodeTarget = nid => {
+    const nr = nodeById[nid];
+    if (!nr) return null;
+    const key = `node:${nid}`;
+    if (!targetMap.has(key)) {
+      const nf = liveNodeById[nid];
+      targetMap.set(key, {
+        key,
+        kind: 'node',
+        nodeId: nid,
+        nr,
+        label: nr.node.name,
+        flowing: false,
+        active: false,
+        down: nr.health.status === 'down',
+        bps: nf ? ((Number(nf.down_bps) || 0) + (Number(nf.up_bps) || 0)) : 0,
+        colors: [],
+        colorSet: new Set(),
+        epId: ''
+      });
+    }
+    return targetMap.get(key);
+  };
+
+  // Map live proxy routes to either the endpoint's group pill or node pill.
+  const epFlowingProxyRoutes = {};
+  const flowingDirectRoutes = [];
+  if (running) {
+    liveRoutes.forEach(r => {
+      if (!r.flowing || !epById[r.endpoint_id]) return;
+      if (r.is_direct) {
+        flowingDirectRoutes.push(r);
+        return;
+      }
+      if (!epFlowingProxyRoutes[r.endpoint_id]) epFlowingProxyRoutes[r.endpoint_id] = [];
+      epFlowingProxyRoutes[r.endpoint_id].push(r);
+    });
+  }
+
+  baseEps.forEach(item => {
+    const ep = item.endpoint;
+    const col = epColorById[ep.id];
+    const routes = epFlowingProxyRoutes[ep.id] || [];
+    const epFlow = liveEpById[ep.id];
+
+    if (ep.group_id && item.group_name) {
+      const tObj = ensureGroupTarget(ep.group_id, item.group_name);
+      if (!tObj.epId) tObj.epId = ep.id;
+      if (!item.all_down && item.active_node_id) {
+        tObj.active = true;
+        tObj.down = false;
+        const anr = nodeById[item.active_node_id];
+        if (anr && !tObj.activeNodeName) {
+          tObj.activeNodeName = anr.node.name;
+          tObj.activeLatency = anr.health.latency_ms || 0;
+        }
+      } else if (!item.all_down && (groupMemberIds[ep.group_id] || []).some(id => nodeById[id]?.health?.status !== 'down')) {
+        tObj.down = false;
+      }
+      if (routes.length > 0) {
+        tObj.flowing = true;
+        tObj.down = false;
+        if (!tObj.colorSet.has(col)) {
+          tObj.colorSet.add(col);
+          tObj.colors.push(col);
+        }
+        routes.forEach(r => {
+          tObj.bps += (Number(r.down_bps) || 0) + (Number(r.up_bps) || 0);
+          if (r.node_id && nodeById[r.node_id]) {
+            tObj.activeNodeName = nodeById[r.node_id].node.name;
+            tObj.activeLatency = nodeById[r.node_id].health.latency_ms || 0;
+          }
+        });
+      } else if (running && epFlow?.flowing && !epFlow.direct_active && !item.all_down) {
+        tObj.flowing = true;
+        tObj.down = false;
+        if (!tObj.colorSet.has(col)) {
+          tObj.colorSet.add(col);
+          tObj.colors.push(col);
+        }
+        tObj.bps += (Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0);
+      }
+    } else {
+      if (routes.length > 0) {
+        routes.forEach(r => {
+          const tObj = ensureNodeTarget(r.node_id);
+          if (!tObj) return;
+          if (!tObj.epId) tObj.epId = ep.id;
+          tObj.flowing = true;
+          tObj.active = true;
+          tObj.down = false;
+          tObj.bps = Math.max(tObj.bps, (Number(r.down_bps) || 0) + (Number(r.up_bps) || 0));
+          if (!tObj.colorSet.has(col)) {
+            tObj.colorSet.add(col);
+            tObj.colors.push(col);
+          }
+        });
+      } else if (item.active_node_id && nodeById[item.active_node_id]) {
+        const tObj = ensureNodeTarget(item.active_node_id);
+        if (tObj) {
+          if (!tObj.epId) tObj.epId = ep.id;
+          if (!item.all_down) tObj.active = true;
+          if (running && epFlow?.flowing && !epFlow.direct_active && !item.all_down) {
+            tObj.flowing = true;
+            if (!tObj.colorSet.has(col)) {
+              tObj.colorSet.add(col);
+              tObj.colors.push(col);
+            }
+            tObj.bps = Math.max(tObj.bps, (Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0));
+          }
+        }
+      } else {
+        const firstBound = (item.effective_node_ids || ep.node_ids || []).find(id => !!nodeById[id]);
+        if (firstBound) {
+          const tObj = ensureNodeTarget(firstBound);
+          if (tObj && !tObj.epId) tObj.epId = ep.id;
+        }
+      }
+    }
+  });
+
+  if (flowingDirectRoutes.length > 0) {
+    let bps = 0;
+    const cols = [];
+    const colSet = new Set();
+    flowingDirectRoutes.forEach(r => {
+      bps += (Number(r.down_bps) || 0) + (Number(r.up_bps) || 0);
+      const c = epColorById[r.endpoint_id];
+      if (c && !colSet.has(c)) {
+        colSet.add(c);
+        cols.push(c);
+      }
+    });
+    targetMap.set('direct', {
+      key: 'direct',
+      kind: 'direct',
+      label: '直连出口',
+      flowing: true,
+      active: true,
+      down: false,
+      bps,
+      colors: cols.length ? cols : [flowAccentColor(0)],
+      epId: flowingDirectRoutes[0].endpoint_id
+    });
+  }
+
+  const allTargets = Array.from(targetMap.values()).sort((a, b) => {
+    if (a.flowing !== b.flowing) return (b.flowing ? 1 : 0) - (a.flowing ? 1 : 0);
+    if (a.bps !== b.bps) return b.bps - a.bps;
+    if (a.active !== b.active) return (b.active ? 1 : 0) - (a.active ? 1 : 0);
+    if (a.down !== b.down) return (a.down ? 1 : 0) - (b.down ? 1 : 0);
+    return 0;
+  });
+
+  const visibleTargets = allTargets.slice(0, MAX_PILLS);
+  const hiddenTargetCount = allTargets.length - visibleTargets.length;
+
+  if (!visibleTargets.length) {
+    rightEl.innerHTML = `
+      <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="前往主界面为端口绑定节点或分组">
+        <span class="dot"></span>
+        <span class="pop-flow-pill-label">未绑定节点</span>
+      </button>`;
+  } else {
+    let rightHtml = visibleTargets.map(tObj => {
+      const primaryCol = (tObj.colors && tObj.colors[0]) || flowAccentColor(0);
+      const stateAttr = tObj.flowing ? 'flowing' : (tObj.active ? 'active' : (tObj.down ? 'down' : 'idle'));
+      const dCls = tObj.flowing
+        ? 'dot ok pulse-ok'
+        : (tObj.active ? (running ? 'dot ok' : 'dot ink') : (tObj.down ? 'dot down' : 'dot ring'));
+      let iconHtml = '';
+      let subHtml = '';
+      let tip = '';
+      if (tObj.kind === 'group') {
+        iconHtml = `<span class="pop-flow-pill-icon">${GROUP_ICON_SVG}</span>`;
+        if (tObj.flowing && tObj.bps > 0) {
+          subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
+        } else if (tObj.memberCount > 0) {
+          subHtml = `<span class="pop-flow-pill-sub mono">${tObj.memberCount}</span>`;
+        }
+        const curTxt = tObj.activeNodeName
+          ? `当前出口：${tObj.activeNodeName}${tObj.activeLatency > 0 ? ` (${tObj.activeLatency} ms)` : ''}`
+          : `${tObj.memberCount} 个节点`;
+        tip = `节点组「${tObj.label}」· ${curTxt}（点击打开主界面状态页）`;
+      } else if (tObj.kind === 'direct') {
+        iconHtml = `<span class="pop-flow-pill-icon">🌐</span>`;
+        if (tObj.bps > 0) subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
+        tip = '命中分流规则直连出口（DIRECT）';
+      } else {
+        const nr = tObj.nr;
+        iconHtml = nodeFlagHtml(nr.health, 'xs', nr.node.country_code);
+        const ms = nr.health.latency_ms || 0;
+        if (tObj.flowing && tObj.bps > 0) {
+          subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
+        } else if (ms > 0) {
+          subHtml = `<span class="pop-flow-pill-sub mono">${ms}ms</span>`;
+        }
+        tip = fmtNodeTooltip(nr.health);
+      }
+      return `
+        <button type="button"
+                class="pop-flow-pill ${tObj.flowing ? 'is-flowing' : ''} ${tObj.down ? 'is-down' : ''}"
+                style="--pill-col:${primaryCol}"
+                data-pop-target="${esc(tObj.key)}"
+                data-pop-flow-open="1"
+                data-target-flowing="${tObj.flowing ? '1' : '0'}"
+                data-target-state="${stateAttr}"
+                data-target-bps="${tObj.bps || 0}"
+                data-target-colors="${esc((tObj.colors || []).join(','))}"
+                title="${esc(tip)}">
+          <span class="${dCls}"></span>
+          ${iconHtml}
+          <span class="pop-flow-pill-label">${esc(tObj.label)}</span>
+          ${subHtml}
+        </button>`;
+    }).join('');
+    if (hiddenTargetCount > 0) {
+      rightHtml += `
+        <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="打开主界面查看全部出口">
+          <span class="pop-flow-pill-label">+${hiddenTargetCount} 出口</span>
+        </button>`;
+    }
+    rightEl.innerHTML = rightHtml;
+  }
+
+  drawPopFlowLines(false);
+  requestAnimationFrame(() => drawPopFlowLines(false));
+}
+
+function drawPopFlowLines(force = false) {
+  if (!IS_POPOVER) return;
+  const stage = document.getElementById('popFlowStage');
+  const svg = document.getElementById('popFlowSvg');
+  const hub = document.getElementById('popFlowHub');
+  if (!stage || !svg || !hub || stage.offsetParent === null) return;
+
+  const sRect = stage.getBoundingClientRect();
+  if (sRect.width === 0 || sRect.height === 0) return;
+
+  const st = (status && status.stats) || {};
+  const liveBps = (st.down_bps || 0) + (st.up_bps || 0);
+  const globalTier = flowSpeedTier(liveBps);
+  const dashDur = globalTier === 3 ? '0.78s' : (globalTier === 2 ? '1.1s' : (globalTier === 1 ? '1.45s' : '1.85s'));
+  svg.style.setProperty('--flow-dur', dashDur);
+
+  const running = !!(status && status.core && status.core.running);
+  const hRect = hub.getBoundingClientRect();
+  const hubL = { x: hRect.left - sRect.left, y: hRect.top - sRect.top + hRect.height / 2 };
+  const hubR = { x: hRect.right - sRect.left, y: hRect.top - sRect.top + hRect.height / 2 };
+
+  const leftPills = Array.from(stage.querySelectorAll('.pop-flow-left .pop-flow-pill[data-pop-flow-ep]'));
+  const rightPills = Array.from(stage.querySelectorAll('.pop-flow-right .pop-flow-pill[data-pop-target]'));
+
+  const sigParts = [
+    Math.round(sRect.width), Math.round(sRect.height),
+    Math.round(hubL.x), Math.round(hubL.y), Math.round(hubR.x),
+    running ? 1 : 0,
+    isDarkMode() ? 'd' : 'l',
+    ...leftPills.map(el => {
+      const r = el.getBoundingClientRect();
+      return `l:${el.dataset.popFlowEp}:${Math.round(r.top - sRect.top)}:${Math.round(r.right - sRect.left)}:${el.dataset.epFlowing || 0}:${flowSpeedTier(el.dataset.epBps)}:${el.dataset.epColor || ''}:${el.dataset.epDown || 0}`;
+    }),
+    ...rightPills.map(el => {
+      const r = el.getBoundingClientRect();
+      return `r:${el.dataset.popTarget}:${Math.round(r.top - sRect.top)}:${Math.round(r.left - sRect.left)}:${el.dataset.targetState || ''}:${el.dataset.targetFlowing || 0}:${flowSpeedTier(el.dataset.targetBps)}:${el.dataset.targetColors || ''}`;
+    })
+  ];
+  const sig = sigParts.join('|');
+  if (!force && sig === lastPopFlowSig && svg.childNodes.length > 0) {
+    return;
+  }
+  lastPopFlowSig = sig;
+
+  const cs = getComputedStyle(document.documentElement);
+  const cIdle = cs.getPropertyValue('--line-idle').trim() || '#d4d4d8';
+  const cDown = cs.getPropertyValue('--line-down').trim() || '#ef4444';
+  const cOk = cs.getPropertyValue('--ok').trim() || '#16a34a';
+
+  const els = [];
+  const curveD = (x1, y1, x2, y2) => {
+    const dx = Math.abs(x2 - x1) * 0.55;
+    return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+  };
+  const tierParams = tier => {
+    if (tier >= 3) return { count: 2, dur: 1.0 };
+    if (tier === 2) return { count: 2, dur: 1.38 };
+    if (tier === 1) return { count: 1, dur: 1.7 };
+    return { count: 1, dur: 2.0 };
+  };
+  const packets = (pathD, colors, count, durSec) => {
+    const palette = Array.isArray(colors) && colors.length ? colors : [cOk];
+    const total = Math.max(count, Math.min(palette.length, 2));
+    let out = '';
+    for (let i = 0; i < total; i++) {
+      const col = palette[i % palette.length];
+      const begin = (-(durSec / total) * i).toFixed(2);
+      out += `
+        <circle r="2.4" fill="${col}" opacity="0.96">
+          <animateMotion dur="${durSec.toFixed(2)}s" begin="${begin}s" repeatCount="indefinite" path="${pathD}" />
+        </circle>
+        <circle r="4.8" fill="${col}" opacity="0.22">
+          <animateMotion dur="${durSec.toFixed(2)}s" begin="${begin}s" repeatCount="indefinite" path="${pathD}" />
+        </circle>`;
+    }
+    return out;
+  };
+
+  leftPills.forEach(el => {
+    const r = el.getBoundingClientRect();
+    const x1 = r.right - sRect.left;
+    const y1 = r.top - sRect.top + r.height / 2;
+    const flowing = el.dataset.epFlowing === '1';
+    const down = el.dataset.epDown === '1';
+    const col = el.dataset.epColor || cOk;
+    const tier = flowSpeedTier(el.dataset.epBps);
+    const d = curveD(x1, y1, hubL.x, hubL.y);
+    if (running && flowing && !down) {
+      const p = tierParams(tier);
+      els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="3.6" class="flow-line-glow" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.6" stroke-dasharray="4 3.5" class="flow-line-moving-in" stroke-linecap="round"/>`);
+      els.push(packets(d, [col], p.count, p.dur * 0.92));
+      els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.1" fill="${col}"/>`);
+    } else if (down) {
+      els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.2" stroke-dasharray="2.5 3.5" stroke-linecap="round"/>`);
+    } else {
+      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" opacity="0.88" stroke-linecap="round"/>`);
+    }
+  });
+
+  rightPills.forEach(el => {
+    const r = el.getBoundingClientRect();
+    const x2 = r.left - sRect.left;
+    const y2 = r.top - sRect.top + r.height / 2;
+    const flowing = el.dataset.targetFlowing === '1';
+    const state = el.dataset.targetState;
+    const cols = (el.dataset.targetColors || '').split(',').map(s => s.trim()).filter(Boolean);
+    const primaryCol = cols[0] || cOk;
+    const tier = flowSpeedTier(el.dataset.targetBps);
+    const d = curveD(hubR.x, hubR.y, x2, y2);
+    if (running && flowing) {
+      const p = tierParams(tier);
+      els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="3.8" class="flow-line-glow" stroke-linecap="round"/>`);
+      els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="1.65" stroke-dasharray="4.5 3.5" class="flow-line-moving-out" stroke-linecap="round"/>`);
+      els.push(packets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
+      els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.1" fill="${primaryCol}"/>`);
+    } else if (state === 'active' && running) {
+      els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="1.25" opacity="0.45" stroke-linecap="round"/>`);
+    } else if (state === 'down') {
+      els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.15" stroke-dasharray="2.5 3.5" stroke-linecap="round"/>`);
+    } else {
+      els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" opacity="0.82" stroke-linecap="round"/>`);
+    }
+  });
+
+  svg.setAttribute('viewBox', `0 0 ${sRect.width} ${sRect.height}`);
+  svg.innerHTML = els.join('');
 }
 
 // ============================================================
@@ -1049,6 +1696,8 @@ function renderPopover() {
   // Ports & bound nodes (collapsed by default; click port header to expand/collapse; ONLY real latency shown)
   const nodeById = {};
   nodes.forEach(n => { nodeById[n.node.id] = n; });
+
+  renderPopoverFlowCard(eps, nodes, nodeById, running, st);
 
   const portsWrap = document.getElementById('popPortsWrap');
   const enabledEps = eps.filter(e => e.endpoint.enabled);
@@ -1377,9 +2026,6 @@ function renderAll() {
   }
 }
 
-const FLOW_PALETTE_LIGHT = ['#16a34a', '#0284c7', '#7c3aed', '#d97706', '#e11d48'];
-const FLOW_PALETTE_DARK = ['#22c55e', '#38bdf8', '#a78bfa', '#fbbf24', '#fb7185'];
-
 function flowAccentColor(idx) {
   const pal = isDarkMode() ? FLOW_PALETTE_DARK : FLOW_PALETTE_LIGHT;
   return pal[Math.abs(Number(idx) || 0) % pal.length];
@@ -1426,6 +2072,9 @@ function renderPorts() {
   if (!eps.length) {
     document.getElementById('flowCard').classList.add('hidden');
     document.getElementById('portsList').innerHTML = `<div class="empty">${esc(t('ports.empty'))}</div>`;
+    portsSelectMode = false;
+    selectedPortIds.clear();
+    syncPortsBatchUI();
     return;
   }
   document.getElementById('flowCard').classList.remove('hidden');
@@ -1543,20 +2192,8 @@ function renderPorts() {
     const tags = [protoLabel(ep.protocol), isLan ? t('ports.lan') : t('ports.local'), ep.auth?.enabled ? t('ports.authOn') : ''].filter(Boolean).join(' · ');
 
     let liveBadgeHtml = '';
-    let liveExitHtml = '';
     if (isFlowing) {
       liveBadgeHtml = `<span class="flow-ep-live-badge mono">${esc(fmtLiveFlowBadge(epFlow))}</span>`;
-      const activeNids = (epFlow.active_nodes || []).filter(id => !!nodeById[id]);
-      if (activeNids.length > 0) {
-        const firstNr = nodeById[activeNids[0]];
-        const extra = activeNids.length > 1 ? ` +${activeNids.length - 1}` : '';
-        liveExitHtml = `<div class="flow-ep-exit-line" title="当前实时流量出口节点">→ ${nodeFlagHtml(firstNr.health, 'xs', firstNr.node.country_code)}<span>${esc(firstNr.node.name + extra)}</span></div>`;
-      } else if (epFlow.direct_active) {
-        liveExitHtml = `<div class="flow-ep-exit-line" title="当前命中直连分流规则">→ <span>直连出口</span></div>`;
-      } else if (item.active_node_id && nodeById[item.active_node_id]) {
-        const nr = nodeById[item.active_node_id];
-        liveExitHtml = `<div class="flow-ep-exit-line">→ ${nodeFlagHtml(nr.health, 'xs', nr.node.country_code)}<span>${esc(nr.node.name)}</span></div>`;
-      }
     }
 
     return `
@@ -1575,8 +2212,6 @@ function renderPorts() {
           </div>
           <div class="flow-ep-addr mono">${esc(ep.listen)}:${ep.port}</div>
           <div class="flow-ep-addr">${esc(tags)}</div>
-          ${item.group_name ? `<div class="flow-ep-group-tag">分组 · ${esc(item.group_name)}</div>` : ''}
-          ${liveExitHtml}
         </div>
       </div>`;
   }).join('');
@@ -1628,8 +2263,9 @@ function renderPorts() {
     const primaryCol = cols[0] || flowAccentColor(0);
     const rateTxt = fmtLiveFlowBadge({ flowing: true, down_bps: dn, up_bps: up, active_connections: conns });
     return `
-      <div class="flow-node-row is-flowing is-direct-row"
+      <div class="flow-node-row flow-target-row is-flowing is-direct-row"
            style="--node-flow-col:${primaryCol}"
+           data-flow-anchor="1"
            data-flow-node="__direct__"
            data-flow-state="flowing"
            data-node-flowing="1"
@@ -1682,9 +2318,10 @@ function renderPorts() {
     const flowStateAttr = isFlowing ? 'flowing' : (isServing ? 'active' : (isDown ? 'down' : 'idle'));
 
     return `
-      <div class="flow-node-row ${isFlowing ? 'is-flowing' : ''} ${isServing ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
+      <div class="flow-node-row flow-target-row ${isFlowing ? 'is-flowing' : ''} ${isServing ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
            style="--node-flow-col:${primaryCol}"
            ${focusTargetEp ? `data-overview-focus-ep="${esc(focusTargetEp.endpoint.id)}"` : ''}
+           data-flow-anchor="1"
            data-flow-node="${esc(nid)}"
            data-flow-state="${flowStateAttr}"
            data-node-flowing="${isFlowing ? '1' : '0'}"
@@ -1704,122 +2341,352 @@ function renderPorts() {
       </div>`;
   };
 
-  if (isOverviewMode) {
-    const candidateSet = new Set();
-    (stSummary.live_nodes || []).forEach(n => { if (n.flowing && nodeById[n.node_id]) candidateSet.add(n.node_id); });
-    eps.forEach(item => {
-      if (item.active_node_id && nodeById[item.active_node_id]) candidateSet.add(item.active_node_id);
+  const renderQueueNodeRowHtml = (nid, idx, totalLen, targetItem, isGrpQueue) => {
+    const nr = nodeById[nid];
+    if (!nr) return '';
+    const tep = targetItem.endpoint;
+    const isActive = targetItem.active_node_id === nid && !targetItem.all_down;
+    const isDown = nr.health.status === 'down';
+    const nFlow = liveNodeById[nid];
+    const liveSrc = flowingSourceEpsForNode(nid);
+    const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
+    const nBps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
+    const cols = liveSrc.map(x => epColorById[x.endpoint.id]);
+    const primaryCol = cols[0] || epColorById[tep.id] || flowAccentColor(0);
+
+    const realMS = nr.health.latency_ms || 0;
+    const realStr = realMS > 0 ? `${realMS} ms` : '';
+    let stateText = t('ports.standby');
+    if (isFlowing) {
+      const rateBadge = fmtLiveFlowBadge(nFlow || { flowing: true });
+      stateText = realStr ? `${rateBadge} · ${realStr}` : rateBadge;
+    } else if (isActive) {
+      stateText = realStr ? `${t('ports.serving')} · ${realStr}` : t('ports.serving');
+    } else if (isDown) {
+      stateText = nr.health.last_error ? `${t('ports.down')} · ${nr.health.last_error}` : t('ports.down');
+    } else if (realStr) {
+      stateText = `${t('ports.standby')} · ${realStr}`;
+    }
+    const leadDot = isFlowing
+      ? 'dot ok pulse-ok'
+      : (isActive ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring'));
+    const opsHtml = isGrpQueue
+      ? `
+        ${idx > 0 ? `<button class="chip-op" data-move-group="${esc(tep.group_id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移分组内优先级">↑</button>` : ''}
+        ${idx < totalLen - 1 ? `<button class="chip-op" data-move-group="${esc(tep.group_id)}" data-move-idx="${idx}" data-move-dir="1" title="下移分组内优先级">↓</button>` : ''}`
+      : `
+        ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(tep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移优先级">↑</button>` : ''}
+        ${idx < totalLen - 1 ? `<button class="chip-op" data-move-ep="${esc(tep.id)}" data-move-idx="${idx}" data-move-dir="1" title="下移优先级">↓</button>` : ''}
+        <button class="chip-op" data-unbind-ep="${esc(tep.id)}" data-unbind-node="${esc(nid)}" title="解绑该节点">×</button>`;
+    const flowStateAttr = isFlowing ? 'flowing' : (isActive ? 'active' : (isDown ? 'down' : 'idle'));
+    return `
+      <div class="flow-node-row flow-target-row ${isFlowing ? 'is-flowing' : ''} ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
+           style="--node-flow-col:${primaryCol}"
+           data-flow-anchor="1"
+           data-select-ep="${esc(tep.id)}"
+           data-select-node="${esc(nid)}"
+           data-flow-node="${esc(nid)}"
+           data-flow-state="${flowStateAttr}"
+           data-node-flowing="${isFlowing ? '1' : '0'}"
+           data-node-bps="${nBps}"
+           data-node-colors="${esc(cols.join(','))}"
+           title="${esc(fmtNodeTooltip(nr.health))}">
+        <div class="flow-node-left">
+          <span class="${leadDot}"></span>
+          <span class="flow-node-rank mono">#${idx + 1}</span>
+          ${nodeFlagHtml(nr.health, '', nr.node.country_code)}
+          <span class="flow-node-name">${esc(nr.node.name)}</span>
+          ${isFlowing ? renderPortTagsHtml(nid, false) : ''}
+          <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
+        </div>
+        <div class="flow-node-right">
+          <span class="flow-node-state mono">${esc(stateText)}</span>
+          <span class="node-ops">${opsHtml}</span>
+        </div>
+      </div>`;
+  };
+
+  // Collapsible group block renderer: collapsed by default (flow lines attach to the group row);
+  // manually expanded to reveal all nodes inside the group for viewing and manual switching.
+  const renderFlowGroupBlockHtml = (gid, gname, expandKey, boundEps, showStandbyTags = true) => {
+    const memberIds = nodes.filter(nr => nr.node.group_id === gid).map(nr => nr.node.id);
+    const memberSet = new Set(memberIds);
+    const isExpanded = expandedFlowGroups.has(expandKey);
+
+    let chosenEp = boundEps.find(e => e.endpoint.id === overviewGroupTargetEp[gid]);
+    if (!chosenEp) {
+      chosenEp = boundEps.find(isEndpointFlowing) || boundEps[0];
+    }
+
+    let groupUp = 0;
+    let groupDown = 0;
+    let groupConns = 0;
+    const liveSrcMap = new Map();
+    const nodeBpsInGroup = {};
+    if (running) {
+      liveRoutes.forEach(r => {
+        if (!r.flowing || r.is_direct || !r.node_id || !memberSet.has(r.node_id) || !epById[r.endpoint_id]) return;
+        const up = Number(r.up_bps) || 0;
+        const dn = Number(r.down_bps) || 0;
+        groupUp += up;
+        groupDown += dn;
+        groupConns += Number(r.active_connections) || 0;
+        nodeBpsInGroup[r.node_id] = (nodeBpsInGroup[r.node_id] || 0) + up + dn;
+        liveSrcMap.set(r.endpoint_id, epById[r.endpoint_id]);
+      });
+      boundEps.forEach(item => {
+        const ef = liveEpById[item.endpoint.id];
+        if (ef && ef.flowing && !ef.direct_active && !item.all_down && !liveSrcMap.has(item.endpoint.id)) {
+          liveSrcMap.set(item.endpoint.id, item);
+          groupUp += Number(ef.up_bps) || 0;
+          groupDown += Number(ef.down_bps) || 0;
+          groupConns += Number(ef.active_connections) || 0;
+        }
+      });
+    }
+
+    const liveSrcEps = Array.from(liveSrcMap.values());
+    const liveSrcIdSet = new Set(liveSrcEps.map(x => x.endpoint.id));
+    const isGroupFlowing = !!(running && liveSrcEps.length > 0);
+    const isGroupActive = boundEps.some(e => e.endpoint.enabled && !e.all_down && e.active_node_id);
+    const onlineCnt = memberIds.filter(id => nodeById[id]?.health?.status === 'healthy').length;
+    const isGroupDown = boundEps.every(e => e.all_down) || (memberIds.length > 0 && memberIds.every(id => nodeById[id]?.health?.status === 'down'));
+    const groupBps = groupUp + groupDown;
+    const cols = liveSrcEps.map(x => epColorById[x.endpoint.id]);
+    const primaryCol = cols[0] || (chosenEp ? epColorById[chosenEp.endpoint.id] : flowAccentColor(0));
+
+    // Representative current exit node for the collapsed summary
+    let repNodeId = '';
+    let maxNBps = -1;
+    Object.keys(nodeBpsInGroup).forEach(nid => {
+      if (nodeBpsInGroup[nid] > maxNBps) {
+        maxNBps = nodeBpsInGroup[nid];
+        repNodeId = nid;
+      }
     });
+    if (!repNodeId && chosenEp && chosenEp.active_node_id && nodeById[chosenEp.active_node_id]) {
+      repNodeId = chosenEp.active_node_id;
+    }
+    if (!repNodeId) {
+      const anyActiveEp = boundEps.find(e => e.active_node_id && nodeById[e.active_node_id]);
+      if (anyActiveEp) repNodeId = anyActiveEp.active_node_id;
+    }
+    const repNr = repNodeId ? nodeById[repNodeId] : null;
+    const repMs = repNr ? (repNr.health.latency_ms || 0) : 0;
+    const repLatStr = repMs > 0 ? `${repMs} ms` : '';
+
+    let stateText = t('ports.standby');
+    if (isGroupFlowing) {
+      const rateTxt = fmtLiveFlowBadge({ flowing: true, down_bps: groupDown, up_bps: groupUp, active_connections: groupConns });
+      stateText = repLatStr ? `${rateTxt} · ${repLatStr}` : rateTxt;
+    } else if (isGroupActive) {
+      stateText = repLatStr ? `${t('ports.serving')} · ${repLatStr}` : t('ports.serving');
+    } else if (isGroupDown) {
+      stateText = t('ports.allDown');
+    } else if (memberIds.length === 0) {
+      stateText = '暂无节点';
+    }
+
+    const leadDot = isGroupFlowing
+      ? 'dot ok pulse-ok'
+      : (isGroupActive ? (running ? 'dot ok' : 'dot ink') : (isGroupDown ? 'dot down' : 'dot ring'));
+    const flowStateAttr = isGroupFlowing ? 'flowing' : (isGroupActive ? 'active' : (isGroupDown ? 'down' : 'idle'));
+
+    const portChips = liveSrcEps.map(item => {
+      const col = epColorById[item.endpoint.id];
+      return `<span class="flow-port-tag is-live mono" style="--tag-col:${col}" data-focus-ep="${esc(item.endpoint.id)}" title="${esc(item.endpoint.name)} (:${item.endpoint.port}) 实时流量正经由此分组发出"><i class="flow-port-dot"></i>:${item.endpoint.port}</span>`;
+    });
+    if (showStandbyTags) {
+      boundEps.forEach(item => {
+        if (liveSrcIdSet.has(item.endpoint.id)) return;
+        portChips.push(`<span class="flow-port-tag mono" data-focus-ep="${esc(item.endpoint.id)}" title="端口 ${esc(item.endpoint.name)} (:${item.endpoint.port}) 绑定该分组">:${item.endpoint.port}</span>`);
+      });
+    }
+    const portTagsHtml = portChips.length ? `<span class="flow-port-tags">${portChips.join('')}</span>` : '';
+
+    const curNodeSummaryHtml = repNr
+      ? `<span class="flow-group-cur" title="当前出口节点：${esc(repNr.node.name)}">→ ${nodeFlagHtml(repNr.health, 'xs', repNr.node.country_code)}<span>${esc(repNr.node.name)}</span></span>`
+      : '';
+
+    const anchorAttrs = isExpanded
+      ? ''
+      : `data-flow-anchor="1" data-flow-node="group:${esc(gid)}" data-flow-state="${flowStateAttr}" data-node-flowing="${isGroupFlowing ? '1' : '0'}" data-node-bps="${groupBps}" data-node-colors="${esc(cols.join(','))}"`;
+
+    let childrenHtml = '';
+    if (isExpanded) {
+      const epPickerHtml = boundEps.length > 1
+        ? `<div class="flow-group-ep-picker">
+             <span>手动切换端口：</span>
+             ${boundEps.map(item => {
+               const active = chosenEp && item.endpoint.id === chosenEp.endpoint.id;
+               return `<button type="button" class="flow-group-ep-pill mono ${active ? 'is-active' : ''}" data-overview-group-target-ep="${esc(gid)}" data-target-ep-id="${esc(item.endpoint.id)}">${esc(item.endpoint.name)} :${item.endpoint.port}</button>`;
+             }).join('')}
+           </div>`
+        : '';
+      const rows = memberIds.length
+        ? memberIds.map((nid, idx) => renderQueueNodeRowHtml(nid, idx, memberIds.length, chosenEp, true)).join('')
+        : `<div class="empty">分组「${esc(gname)}」内暂无节点，请前往「节点」页将节点归入该分组</div>`;
+      childrenHtml = `
+        <div class="flow-group-children">
+          ${epPickerHtml}
+          ${rows}
+          <div class="flow-group-bar">
+            <span class="flow-group-bar-left">点击任意节点可手动切换出口 · 默认按组内排序自动故障转移</span>
+            <button type="button" class="ghost-text small" data-jump-group="${esc(gid)}">管理分组排序 ›</button>
+          </div>
+        </div>`;
+    }
+
+    const html = `
+      <div class="flow-group-wrap ${isExpanded ? 'is-expanded' : ''}" data-flow-group-wrap="${esc(gid)}">
+        <div class="flow-group-row ${!isExpanded ? 'flow-target-row' : ''} ${isGroupFlowing ? 'is-flowing' : ''} ${isGroupActive ? 'is-active' : ''} ${isGroupDown ? 'is-down' : ''}"
+             style="--node-flow-col:${primaryCol}"
+             data-toggle-flow-group="${esc(expandKey)}"
+             ${anchorAttrs}
+             title="${isExpanded ? '点击收起分组节点列表' : '点击展开分组内全部节点以查看和手动切换'}">
+          <div class="flow-group-left">
+            <span class="${leadDot}"></span>
+            <span class="flow-group-icon">${GROUP_ICON_SVG}</span>
+            <span class="flow-group-name">${esc(gname)}</span>
+            <span class="flow-group-count mono">${memberIds.length ? `${onlineCnt}/${memberIds.length}` : '0 节点'}</span>
+            ${portTagsHtml}
+            ${!isExpanded ? curNodeSummaryHtml : ''}
+          </div>
+          <div class="flow-group-right">
+            <span class="flow-group-state mono">${esc(stateText)}</span>
+            <button type="button" class="flow-group-toggle-btn" data-toggle-flow-group="${esc(expandKey)}" aria-expanded="${isExpanded ? 'true' : 'false'}">
+              <span>${isExpanded ? '收起' : '展开'}</span>
+              <span class="flow-group-toggle-chev">${CHEVRON_SVG}</span>
+            </button>
+          </div>
+        </div>
+        ${childrenHtml}
+      </div>`;
+
+    return {
+      html,
+      flowing: isGroupFlowing,
+      bps: groupBps,
+      active: isGroupActive,
+      down: isGroupDown
+    };
+  };
+
+  if (isOverviewMode) {
+    // Group-bound endpoints aggregate into collapsible group rows by default;
+    // manual-queue endpoints display individual nodes as before.
+    const epsByGroupId = new Map();
+    const coveredNodeIds = new Set();
     eps.forEach(item => {
-      if (!item.endpoint.enabled) return;
-      (item.effective_node_ids || item.endpoint.node_ids || []).forEach(id => {
-        if (nodeById[id]) candidateSet.add(id);
+      const ep = item.endpoint;
+      if (ep.group_id && item.group_name) {
+        if (!epsByGroupId.has(ep.group_id)) {
+          epsByGroupId.set(ep.group_id, { name: item.group_name, eps: [] });
+        }
+        epsByGroupId.get(ep.group_id).eps.push(item);
+        nodes.forEach(nr => {
+          if (nr.node.group_id === ep.group_id) coveredNodeIds.add(nr.node.id);
+        });
+      }
+    });
+
+    const entries = [];
+    epsByGroupId.forEach((gInfo, gid) => {
+      const blk = renderFlowGroupBlockHtml(gid, gInfo.name, `overview:${gid}`, gInfo.eps, true);
+      entries.push(blk);
+    });
+
+    const standaloneNodeSet = new Set();
+    eps.forEach(item => {
+      const ep = item.endpoint;
+      if (ep.group_id && item.group_name) return;
+      if (item.active_node_id && nodeById[item.active_node_id] && !coveredNodeIds.has(item.active_node_id)) {
+        standaloneNodeSet.add(item.active_node_id);
+      }
+      if (ep.enabled) {
+        (ep.node_ids || []).forEach(id => {
+          if (nodeById[id] && !coveredNodeIds.has(id)) standaloneNodeSet.add(id);
+        });
+      }
+    });
+    (stSummary.live_nodes || []).forEach(n => {
+      if (n.flowing && nodeById[n.node_id] && !coveredNodeIds.has(n.node_id)) {
+        standaloneNodeSet.add(n.node_id);
+      }
+    });
+
+    standaloneNodeSet.forEach(nid => {
+      const nFlow = liveNodeById[nid];
+      const liveSrc = flowingSourceEpsForNode(nid);
+      const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
+      const bps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
+      const active = standbySourceEpsForNode(nid).length > 0;
+      const down = nodeById[nid]?.health?.status === 'down';
+      entries.push({
+        html: renderOverviewNodeRowHtml(nid, false),
+        flowing: isFlowing,
+        bps,
+        active,
+        down
       });
     });
 
-    const orderedIds = Array.from(candidateSet).sort((a, b) => {
-      const fa = liveNodeById[a]?.flowing ? 1 : 0;
-      const fb = liveNodeById[b]?.flowing ? 1 : 0;
-      if (fa !== fb) return fb - fa;
-      const ba = (liveNodeById[a]?.down_bps || 0) + (liveNodeById[a]?.up_bps || 0);
-      const bb = (liveNodeById[b]?.down_bps || 0) + (liveNodeById[b]?.up_bps || 0);
-      if (ba !== bb) return bb - ba;
-      const sa = standbySourceEpsForNode(a).length > 0 ? 1 : 0;
-      const sb = standbySourceEpsForNode(b).length > 0 ? 1 : 0;
-      if (sa !== sb) return sb - sa;
-      const da = nodeById[a]?.health?.status === 'down' ? 1 : 0;
-      const db = nodeById[b]?.health?.status === 'down' ? 1 : 0;
-      if (da !== db) return da - db;
+    entries.sort((a, b) => {
+      if (a.flowing !== b.flowing) return (b.flowing ? 1 : 0) - (a.flowing ? 1 : 0);
+      if (a.bps !== b.bps) return b.bps - a.bps;
+      if (a.active !== b.active) return (b.active ? 1 : 0) - (a.active ? 1 : 0);
+      if (a.down !== b.down) return (a.down ? 1 : 0) - (b.down ? 1 : 0);
       return 0;
     });
 
-    const rowsHtml = orderedIds.map(nid => renderOverviewNodeRowHtml(nid, false)).join('') + renderLiveDirectRowHtml();
+    const rowsHtml = entries.map(x => x.html).join('') + renderLiveDirectRowHtml();
     document.getElementById('flowNodes').innerHTML = rowsHtml || `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
   } else {
     // Focused single-port queue view (still animating live traffic across ALL flowing ports & nodes!)
     const boundSet = new Set(boundIds);
-    const nodeRowsHtml = boundIds.map((nid, idx) => {
-      const nr = nodeById[nid];
-      if (!nr) return '';
-      const isActive = focused.active_node_id === nid && !focused.all_down;
-      const isDown = nr.health.status === 'down';
-      const nFlow = liveNodeById[nid];
-      const liveSrc = flowingSourceEpsForNode(nid);
-      const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
-      const nBps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
-      const cols = liveSrc.map(x => epColorById[x.endpoint.id]);
-      const primaryCol = cols[0] || epColorById[fep.id] || flowAccentColor(0);
+    let primaryHtml = '';
+    if (isGroupBound) {
+      const grpBlk = renderFlowGroupBlockHtml(fep.group_id, focused.group_name, `focus:${fep.id}:${fep.group_id}`, [focused], false);
+      primaryHtml = grpBlk.html;
+    } else {
+      const nodeRowsHtml = boundIds.map((nid, idx) => renderQueueNodeRowHtml(nid, idx, boundIds.length, focused, false)).join('');
+      const emptyNodesHtml = `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
+      primaryHtml = nodeRowsHtml || emptyNodesHtml;
+    }
 
-      const realMS = nr.health.latency_ms || 0;
-      const realStr = realMS > 0 ? `${realMS} ms` : '';
-      let stateText = t('ports.standby');
-      if (isFlowing) {
-        const rateBadge = fmtLiveFlowBadge(nFlow || { flowing: true });
-        stateText = realStr ? `${rateBadge} · ${realStr}` : rateBadge;
-      } else if (isActive) {
-        stateText = realStr ? `${t('ports.serving')} · ${realStr}` : t('ports.serving');
-      } else if (isDown) {
-        stateText = nr.health.last_error ? `${t('ports.down')} · ${nr.health.last_error}` : t('ports.down');
-      } else if (realStr) {
-        stateText = `${t('ports.standby')} · ${realStr}`;
-      }
-      const leadDot = isFlowing
-        ? 'dot ok pulse-ok'
-        : (isActive ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring'));
-      const opsHtml = isGroupBound
-        ? `
-          ${idx > 0 ? `<button class="chip-op" data-move-group="${esc(fep.group_id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移分组内优先级">↑</button>` : ''}
-          ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-group="${esc(fep.group_id)}" data-move-idx="${idx}" data-move-dir="1" title="下移分组内优先级">↓</button>` : ''}`
-        : `
-          ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移优先级">↑</button>` : ''}
-          ${idx < boundIds.length - 1 ? `<button class="chip-op" data-move-ep="${esc(fep.id)}" data-move-idx="${idx}" data-move-dir="1" title="下移优先级">↓</button>` : ''}
-          <button class="chip-op" data-unbind-ep="${esc(fep.id)}" data-unbind-node="${esc(nid)}" title="解绑该节点">×</button>`;
-      const flowStateAttr = isFlowing ? 'flowing' : (isActive ? 'active' : (isDown ? 'down' : 'idle'));
-      return `
-        <div class="flow-node-row ${isFlowing ? 'is-flowing' : ''} ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
-             style="--node-flow-col:${primaryCol}"
-             data-select-ep="${esc(fep.id)}"
-             data-select-node="${esc(nid)}"
-             data-flow-node="${esc(nid)}"
-             data-flow-state="${flowStateAttr}"
-             data-node-flowing="${isFlowing ? '1' : '0'}"
-             data-node-bps="${nBps}"
-             data-node-colors="${esc(cols.join(','))}"
-             title="${esc(fmtNodeTooltip(nr.health))}">
-          <div class="flow-node-left">
-            <span class="${leadDot}"></span>
-            <span class="flow-node-rank mono">#${idx + 1}</span>
-            ${nodeFlagHtml(nr.health, '', nr.node.country_code)}
-            <span class="flow-node-name">${esc(nr.node.name)}</span>
-            ${isFlowing ? renderPortTagsHtml(nid, false) : ''}
-            <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
-          </div>
-          <div class="flow-node-right">
-            <span class="flow-node-state mono">${esc(stateText)}</span>
-            <span class="node-ops">${opsHtml}</span>
-          </div>
-        </div>`;
-    }).join('');
-
-    // Show any OTHER ports' actively flowing exit nodes right below so simultaneous multi-port flow is never hidden.
+    // Show any OTHER ports' actively flowing exits right below (group-bound ports collapse to group rows too).
+    const otherGroupMap = new Map();
+    const otherCoveredNodes = new Set(boundSet);
+    if (running) {
+      flowingEps.forEach(item => {
+        if (item.endpoint.id === fep.id) return;
+        const gid = item.endpoint.group_id;
+        if (gid && item.group_name && gid !== fep.group_id) {
+          if (!otherGroupMap.has(gid)) {
+            otherGroupMap.set(gid, { name: item.group_name, eps: [] });
+          }
+          otherGroupMap.get(gid).eps.push(item);
+          nodes.forEach(nr => {
+            if (nr.node.group_id === gid) otherCoveredNodes.add(nr.node.id);
+          });
+        }
+      });
+    }
+    const extraGroupHtml = Array.from(otherGroupMap.entries())
+      .map(([gid, gInfo]) => renderFlowGroupBlockHtml(gid, gInfo.name, `extra:${gid}`, gInfo.eps, true).html)
+      .join('');
     const extraFlowNodeIds = running
       ? (stSummary.live_nodes || [])
-          .filter(n => n.flowing && nodeById[n.node_id] && !boundSet.has(n.node_id))
+          .filter(n => n.flowing && nodeById[n.node_id] && !otherCoveredNodes.has(n.node_id))
           .map(n => n.node_id)
       : [];
     const directRowHtml = renderLiveDirectRowHtml();
-    const extraFlowHtml = (extraFlowNodeIds.length > 0 || directRowHtml)
-      ? `<div class="flow-other-divider">实时活跃出口</div>${extraFlowNodeIds.map(id => renderOverviewNodeRowHtml(id, true)).join('')}${directRowHtml}`
+    const extraFlowHtml = (extraGroupHtml || extraFlowNodeIds.length > 0 || directRowHtml)
+      ? `<div class="flow-other-divider">实时活跃出口</div>${extraGroupHtml}${extraFlowNodeIds.map(id => renderOverviewNodeRowHtml(id, true)).join('')}${directRowHtml}`
       : '';
 
     let flowNodesFooter = '';
-    if (isGroupBound) {
-      flowNodesFooter = `
-        <div class="flow-group-bar">
-          <span class="flow-group-bar-left">跟随分组「<b>${esc(focused.group_name)}</b>」节点排序自动路由与故障转移</span>
-          <button type="button" class="ghost-text small" data-jump-group="${esc(fep.group_id)}">管理分组排序 ›</button>
-        </div>`;
-    } else if (unboundNodes.length > 0) {
+    if (!isGroupBound && unboundNodes.length > 0) {
       flowNodesFooter = `
         <select class="flow-bind-select" data-bind-select="${esc(fep.id)}">
           <option value="">${esc(t('ports.bindAdd'))}</option>
@@ -1830,12 +2697,7 @@ function renderPorts() {
         </select>`;
     }
 
-    const emptyNodesHtml = isGroupBound
-      ? `<div class="empty">分组「${esc(focused.group_name)}」内暂无节点，请前往「节点」页将节点拖入该分组</div>`
-      : `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
-
-    document.getElementById('flowNodes').innerHTML =
-      (nodeRowsHtml || emptyNodesHtml) + extraFlowHtml + flowNodesFooter;
+    document.getElementById('flowNodes').innerHTML = primaryHtml + extraFlowHtml + flowNodesFooter;
   }
 
   let leadHtml = '';
@@ -1911,9 +2773,15 @@ function renderPorts() {
     </div>`;
 
   const portsListEl = document.getElementById('portsList');
+  const epIdSet = new Set(eps.map(e => e.endpoint.id));
+  Array.from(selectedPortIds).forEach(id => {
+    if (!epIdSet.has(id)) selectedPortIds.delete(id);
+  });
   const canSortPorts = eps.length > 1;
+  portsListEl.classList.toggle('select-mode-list', portsSelectMode);
   portsListEl.innerHTML = eps.map(item => {
     const ep = item.endpoint;
+    const isChecked = portsSelectMode && selectedPortIds.has(ep.id);
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
     const rawHost = isLan ? '127.0.0.1' : ep.listen;
     const hostForCopy = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
@@ -1941,9 +2809,10 @@ function renderPorts() {
     ].filter(Boolean).join(' · ');
 
     return `
-      <div class="group-row clickable ${item.all_down ? 'all-down' : ''}" data-focus-ep="${esc(ep.id)}" data-sort-id="${esc(ep.id)}">
+      <div class="group-row clickable ${item.all_down ? 'all-down' : ''} ${isChecked ? 'is-batch-selected' : ''}" data-focus-ep="${esc(ep.id)}" data-sort-id="${esc(ep.id)}">
         <div class="row-leading">
-          ${canSortPorts ? `<span class="drag-handle" data-stop-prop="1" title="上下拖动调整端口顺序">${DRAG_HANDLE_SVG}</span>` : ''}
+          ${portsSelectMode ? `<input type="checkbox" class="batch-check" data-port-check="${esc(ep.id)}" ${isChecked ? 'checked' : ''} aria-label="选择端口 ${esc(ep.name)}" />` : ''}
+          ${portsSelectMode && canSortPorts ? `<span class="drag-handle" data-stop-prop="1" title="上下拖动调整端口顺序（已选多项时整批拖动）">${DRAG_HANDLE_SVG}</span>` : ''}
           <span class="dot ${dCls}"></span>
           <span class="row-icon ${item.all_down ? 'down' : ''}">${protoIcon}</span>
           <div class="row-main">
@@ -1973,6 +2842,8 @@ function renderPorts() {
       </div>`;
   }).join('');
 
+  syncPortsBatchUI();
+
   attachVerticalDragSort(portsListEl, '.group-row[data-sort-id]', async orderedIds => {
     try {
       await api('POST', '/api/endpoints/reorder', { endpoint_ids: orderedIds });
@@ -1982,10 +2853,70 @@ function renderPorts() {
       toast(err.message);
       await refresh();
     }
+  }, '.drag-handle', {
+    longPressMs: 340,
+    longPressSelector: '.group-row[data-sort-id]',
+    getBatchIds: () => (portsSelectMode ? selectedPortIds : null)
   });
 
   drawFlowLines(false);
   requestAnimationFrame(() => drawFlowLines(false));
+}
+
+function syncPortsBatchUI() {
+  const eps = (status && status.endpoints) || [];
+  const groups = (status && status.groups) || [];
+  const btn = document.getElementById('portsSelectModeBtn');
+  const bar = document.getElementById('portsBatchBar');
+  if (btn) {
+    btn.textContent = portsSelectMode ? '完成' : '多选';
+    btn.classList.toggle('is-select-active', portsSelectMode);
+    btn.classList.toggle('hidden', eps.length === 0);
+  }
+  if (!bar) return;
+  if (!portsSelectMode || eps.length === 0) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+
+  const count = selectedPortIds.size;
+  const total = eps.length;
+  const countEl = document.getElementById('portsSelectedCount');
+  if (countEl) countEl.textContent = `已选 ${count} / ${total}`;
+
+  const allChk = document.getElementById('portsSelectAllChk');
+  if (allChk) {
+    allChk.checked = total > 0 && count === total;
+    allChk.indeterminate = count > 0 && count < total;
+  }
+
+  const selEl = document.getElementById('portsBatchGroupSelect');
+  if (selEl) {
+    const hadOpts = selEl.options.length > 0;
+    const prevVal = selEl.value;
+    const opts = [
+      ...groups.map(g => `<option value="${esc(g.id)}">分组：${esc(g.name)}</option>`),
+      `<option value="__manual__">取消分组绑定（转为手动队列）</option>`
+    ];
+    selEl.innerHTML = opts.join('');
+    if (hadOpts && Array.from(selEl.options).some(o => o.value === prevVal)) {
+      selEl.value = prevVal;
+    }
+  }
+
+  const bindBtn = document.getElementById('portsBatchBindBtn');
+  const delBtn = document.getElementById('portsBatchDeleteBtn');
+  if (bindBtn) bindBtn.disabled = count === 0;
+  if (delBtn) delBtn.disabled = count === 0;
+
+  document.querySelectorAll('#portsList .group-row[data-sort-id]').forEach(row => {
+    const id = row.dataset.sortId;
+    const checked = selectedPortIds.has(id);
+    row.classList.toggle('is-batch-selected', checked);
+    const chk = row.querySelector('input[data-port-check]');
+    if (chk) chk.checked = checked;
+  });
 }
 
 function drawFlowLines(force = false) {
@@ -2010,7 +2941,7 @@ function drawFlowLines(force = false) {
   const hubR = { x: hRect.right - sRect.left, y: hRect.top - sRect.top + hRect.height / 2 };
 
   const epBoxes = Array.from(stage.querySelectorAll('.flow-ep-box'));
-  const nodeRows = Array.from(stage.querySelectorAll('.flow-node-row'));
+  const nodeRows = Array.from(stage.querySelectorAll('.flow-target-row[data-flow-anchor="1"]'));
 
   // Build layout + quantized-tier signature so 1s SSE speed jitter never resets SVG <animateMotion> particles.
   const sigParts = [
@@ -2133,9 +3064,18 @@ function drawFlowLines(force = false) {
   svg.innerHTML = els.join('');
 }
 
-window.addEventListener('resize', () => requestAnimationFrame(() => drawFlowLines(true)));
+window.addEventListener('resize', () => requestAnimationFrame(() => {
+  if (IS_POPOVER) {
+    drawPopFlowLines(true);
+  } else {
+    drawFlowLines(true);
+  }
+}));
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !IS_POPOVER && activeTab === 'ports') {
+  if (document.hidden) return;
+  if (IS_POPOVER) {
+    drawPopFlowLines(true);
+  } else if (activeTab === 'ports') {
     drawFlowLines(true);
   }
 });
@@ -2143,6 +3083,10 @@ if (typeof ResizeObserver !== 'undefined') {
   const stageEl = document.getElementById('flowStage');
   if (stageEl) {
     new ResizeObserver(() => drawFlowLines(true)).observe(stageEl);
+  }
+  const popStageEl = document.getElementById('popFlowStage');
+  if (popStageEl) {
+    new ResizeObserver(() => drawPopFlowLines(true)).observe(popStageEl);
   }
 }
 
@@ -2201,10 +3145,13 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
     ? `${tipPrefix ? tipPrefix + ' ' : ''}${h.country_name || countryCode}${isManualGeo ? ' · 手动指定' : (h.exit_ip ? ` · ${h.geo_source === 'server' ? '服务器 IP' : '出口 IP'} ${h.exit_ip}` : '')}（点击修改国家代码）`
     : '未获取到国家信息 · 点击选择或搜索国家代码';
 
+  const isChecked = nodesSelectMode && selectedNodeIds.has(n.id);
+
   return `
-    <div class="group-row clickable node-item-row" data-node-id="${esc(n.id)}" data-node-group="${esc(n.group_id || '')}">
+    <div class="group-row clickable node-item-row ${isChecked ? 'is-batch-selected' : ''}" data-node-id="${esc(n.id)}" data-node-group="${esc(n.group_id || '')}">
       <div class="row-leading">
-        ${allowDrag ? `<span class="drag-handle node-drag-handle" title="上下拖动排序，或拖入其他分组">${DRAG_HANDLE_SVG}</span>` : ''}
+        ${nodesSelectMode ? `<input type="checkbox" class="batch-check" data-node-check="${esc(n.id)}" ${isChecked ? 'checked' : ''} aria-label="选择节点 ${esc(n.name)}" />` : ''}
+        ${nodesSelectMode && allowDrag ? `<span class="drag-handle node-drag-handle" title="上下拖动排序，或拖入其他分组（已选多项时整批拖动）">${DRAG_HANDLE_SVG}</span>` : ''}
         <span class="dot ${dotClass(h.status)}"></span>
         ${rankIdx >= 0 ? `<span class="node-rank-tag mono">#${rankIdx + 1}</span>` : ''}
         <button type="button" class="row-flag clickable ${isDown ? 'down' : ''} ${hasFlag ? '' : 'is-unknown'} ${isManualGeo && hasFlag ? 'is-manual' : ''}" data-pick-country="${esc(n.id)}" title="${esc(flagTip)}" aria-label="${esc(flagTip)}">${hasFlag ? renderFlagGraphic(countryCode, h.country_flag) : '🌐'}</button>
@@ -2240,12 +3187,16 @@ function attachNodesCrossGroupDrag(rootEl) {
   if (!rootEl || rootEl.dataset.crossDragWired === '1') return;
   rootEl.dataset.crossDragWired = '1';
 
+  const LONG_PRESS_MS = 340;
   let draggingEl = null;
+  let batchRows = [];
+  let batchRowSet = new Set();
   let origGroup = '';
   let targetList = null;
   let targetRow = null;
   let insertAfter = false;
-  let pointerId = null;
+  let lpTimer = null;
+  let lpOrigin = null;
 
   const clearDropState = () => {
     rootEl.querySelectorAll('.node-item-row.drop-before, .node-item-row.drop-after').forEach(el => {
@@ -2256,30 +3207,68 @@ function attachNodesCrossGroupDrag(rootEl) {
     });
   };
 
-  rootEl.addEventListener('pointerdown', e => {
-    const handle = e.target.closest('.node-drag-handle');
-    if (!handle || e.button !== 0) return;
-    const row = handle.closest('.node-item-row[data-node-id]');
-    if (!row || !rootEl.contains(row)) return;
+  const cancelLongPress = () => {
+    if (lpTimer) {
+      clearTimeout(lpTimer);
+      lpTimer = null;
+    }
+    lpOrigin = null;
+  };
+
+  const detachWindowListeners = () => {
+    window.removeEventListener('pointermove', onWindowMove, { passive: false });
+    window.removeEventListener('pointerup', onWindowUp);
+    window.removeEventListener('pointercancel', onWindowUp);
+  };
+
+  const canDragNodesNow = () => {
     const totalRows = rootEl.querySelectorAll('.node-item-row[data-node-id]').length;
     const totalLists = rootEl.querySelectorAll('.node-drop-list[data-drop-group]').length;
-    if (totalRows < 2 && totalLists < 2) return;
+    return totalRows >= 2 || totalLists >= 2;
+  };
 
-    e.preventDefault();
-    e.stopPropagation();
+  const beginDrag = row => {
+    cancelLongPress();
+    if (!canDragNodesNow()) return;
+
     isDraggingUI = true;
     draggingEl = row;
     origGroup = row.dataset.nodeGroup || '';
     targetList = null;
     targetRow = null;
     insertAfter = false;
-    pointerId = e.pointerId;
+
+    batchRows = [row];
+    batchRowSet = new Set([row]);
+    if (nodesSelectMode && selectedNodeIds.size > 1 && selectedNodeIds.has(row.dataset.nodeId)) {
+      const allSelectedRows = Array.from(rootEl.querySelectorAll('.node-item-row[data-node-id]'))
+        .filter(el => selectedNodeIds.has(el.dataset.nodeId));
+      if (allSelectedRows.length > 1) {
+        batchRows = allSelectedRows;
+        batchRowSet = new Set(allSelectedRows);
+      }
+    }
+
+    document.body.classList.add('is-drag-sorting');
+    try { window.getSelection && window.getSelection().removeAllRanges(); } catch {}
     draggingEl.classList.add('is-dragging');
     rootEl.classList.add('is-node-dragging');
-    try { handle.setPointerCapture(pointerId); } catch {}
-  });
+    if (batchRows.length > 1) {
+      draggingEl.dataset.dragBadge = String(batchRows.length);
+      batchRows.forEach(el => {
+        if (el !== draggingEl) el.classList.add('is-dragging-batch');
+      });
+    }
+  };
 
-  rootEl.addEventListener('pointermove', e => {
+  const onWindowMove = e => {
+    if (lpOrigin && !draggingEl) {
+      if (Math.hypot(e.clientX - lpOrigin.x, e.clientY - lpOrigin.y) > 6) {
+        cancelLongPress();
+        detachWindowListeners();
+      }
+      return;
+    }
     if (!draggingEl) return;
     e.preventDefault();
     clearDropState();
@@ -2287,7 +3276,6 @@ function attachNodesCrossGroupDrag(rootEl) {
     targetRow = null;
 
     const y = e.clientY;
-    // Gentle edge auto-scroll when dragging across tall group lists.
     if (y < 76) {
       window.scrollBy(0, -12);
     } else if (y > window.innerHeight - 76) {
@@ -2329,7 +3317,7 @@ function attachNodesCrossGroupDrag(rootEl) {
     }
     if (!targetList) return;
 
-    const rows = Array.from(targetList.querySelectorAll('.node-item-row[data-node-id]')).filter(el => el !== draggingEl);
+    const rows = Array.from(targetList.querySelectorAll('.node-item-row[data-node-id]')).filter(el => !batchRowSet.has(el));
     for (const row of rows) {
       const r = row.getBoundingClientRect();
       if (y >= r.top - 6 && y <= r.bottom + 6) {
@@ -2356,40 +3344,54 @@ function attachNodesCrossGroupDrag(rootEl) {
         targetList.classList.add('is-drop-target');
       }
     }
-  });
+  };
 
-  const finishDrag = async () => {
+  const onWindowUp = async () => {
+    cancelLongPress();
+    detachWindowListeners();
     if (!draggingEl) return;
+
     const moved = draggingEl;
-    const prevGroup = origGroup;
+    const movedList = batchRows.length ? [...batchRows] : [moved];
+    const prevGroups = new Set(movedList.map(el => el.dataset.nodeGroup || ''));
     const dropList = targetList;
     const refRow = targetRow;
     const after = insertAfter;
 
+    document.body.classList.remove('is-drag-sorting');
     moved.classList.remove('is-dragging');
+    delete moved.dataset.dragBadge;
+    movedList.forEach(el => el.classList.remove('is-dragging-batch'));
     rootEl.classList.remove('is-node-dragging');
     clearDropState();
+
     draggingEl = null;
+    batchRows = [];
+    batchRowSet = new Set();
     targetList = null;
     targetRow = null;
-    pointerId = null;
     isDraggingUI = false;
+    suppressNextClickUntil = Date.now() + 380;
 
     if (!dropList) return;
     const nextGroup = dropList.dataset.dropGroup || '';
+    const emptyEl = dropList.querySelector('.node-group-empty');
+    if (emptyEl) emptyEl.remove();
 
-    if (refRow && refRow !== moved && dropList.contains(refRow)) {
+    if (refRow && !movedList.includes(refRow) && dropList.contains(refRow)) {
       if (after) {
-        refRow.after(moved);
+        let anchor = refRow;
+        movedList.forEach(el => {
+          anchor.after(el);
+          anchor = el;
+        });
       } else {
-        refRow.before(moved);
+        movedList.forEach(el => refRow.before(el));
       }
-    } else if (moved.parentElement !== dropList) {
-      const emptyEl = dropList.querySelector('.node-group-empty');
-      if (emptyEl) emptyEl.remove();
-      dropList.appendChild(moved);
+    } else {
+      movedList.forEach(el => dropList.appendChild(el));
     }
-    moved.dataset.nodeGroup = nextGroup;
+    movedList.forEach(el => { el.dataset.nodeGroup = nextGroup; });
 
     // Collect canonical node order + group assignments across all drop lists.
     const nextPayload = [];
@@ -2415,11 +3417,13 @@ function attachNodesCrossGroupDrag(rootEl) {
 
     try {
       await api('POST', '/api/nodes/reorder', { nodes: nextPayload });
-      if (nextGroup !== prevGroup) {
+      const groupChanged = prevGroups.size > 1 || !prevGroups.has(nextGroup);
+      if (groupChanged) {
         const gObj = ((status && status.groups) || []).find(g => g.id === nextGroup);
-        toast(gObj ? `已移入分组「${gObj.name}」并同步路由排序` : '已移回「未分组」');
+        const cntTxt = movedList.length > 1 ? ` ${movedList.length} 个节点` : '';
+        toast(gObj ? `已将${cntTxt || '节点'}移入分组「${gObj.name}」并同步路由排序` : `已将${cntTxt || '节点'}移回「未分组」`);
       } else {
-        toast('已更新节点顺序');
+        toast(movedList.length > 1 ? `已更新 ${movedList.length} 个节点顺序` : '已更新节点顺序');
       }
       await refresh();
     } catch (err) {
@@ -2428,8 +3432,107 @@ function attachNodesCrossGroupDrag(rootEl) {
     }
   };
 
-  rootEl.addEventListener('pointerup', finishDrag);
-  rootEl.addEventListener('pointercancel', finishDrag);
+  rootEl.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || !canDragNodesNow()) return;
+
+    const handle = e.target.closest('.node-drag-handle');
+    if (handle && rootEl.contains(handle)) {
+      const row = handle.closest('.node-item-row[data-node-id]');
+      if (!row || !rootEl.contains(row)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      beginDrag(row);
+      window.addEventListener('pointermove', onWindowMove, { passive: false });
+      window.addEventListener('pointerup', onWindowUp);
+      window.addEventListener('pointercancel', onWindowUp);
+      return;
+    }
+
+    // Long-press on a node row (excluding interactive controls) starts drag seamlessly.
+    if (e.target.closest(DRAG_INTERACTIVE_SELECTOR)) return;
+    const row = e.target.closest('.node-item-row[data-node-id]');
+    if (!row || !rootEl.contains(row)) return;
+
+    cancelLongPress();
+    lpOrigin = { x: e.clientX, y: e.clientY, row };
+    window.addEventListener('pointermove', onWindowMove, { passive: false });
+    window.addEventListener('pointerup', onWindowUp);
+    window.addEventListener('pointercancel', onWindowUp);
+    lpTimer = setTimeout(() => {
+      if (!lpOrigin) return;
+      beginDrag(lpOrigin.row);
+    }, LONG_PRESS_MS);
+  });
+}
+
+function syncNodesBatchUI() {
+  const list = (status && status.nodes) || [];
+  const groups = (status && status.groups) || [];
+  const btn = document.getElementById('nodesSelectModeBtn');
+  const bar = document.getElementById('nodesBatchBar');
+  if (btn) {
+    btn.textContent = nodesSelectMode ? '完成' : '多选';
+    btn.classList.toggle('is-select-active', nodesSelectMode);
+    btn.classList.toggle('hidden', list.length === 0);
+  }
+  if (!bar) return;
+  if (!nodesSelectMode || list.length === 0) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+
+  const count = selectedNodeIds.size;
+  const total = list.length;
+  const countEl = document.getElementById('nodesSelectedCount');
+  if (countEl) countEl.textContent = `已选 ${count} / ${total}`;
+
+  const allChk = document.getElementById('nodesSelectAllChk');
+  if (allChk) {
+    allChk.checked = total > 0 && count === total;
+    allChk.indeterminate = count > 0 && count < total;
+  }
+
+  const selEl = document.getElementById('nodesBatchGroupSelect');
+  if (selEl) {
+    const hadOpts = selEl.options.length > 0;
+    const prevVal = selEl.value;
+    const opts = [
+      ...groups.map(g => `<option value="${esc(g.id)}">分组：${esc(g.name)}</option>`),
+      `<option value="">未分组（移出分组）</option>`
+    ];
+    selEl.innerHTML = opts.join('');
+    if (hadOpts && Array.from(selEl.options).some(o => o.value === prevVal)) {
+      selEl.value = prevVal;
+    }
+  }
+
+  const moveBtn = document.getElementById('nodesBatchMoveBtn');
+  const delBtn = document.getElementById('nodesBatchDeleteBtn');
+  if (moveBtn) moveBtn.disabled = count === 0;
+  if (delBtn) delBtn.disabled = count === 0;
+
+  document.querySelectorAll('#nodesList .node-item-row[data-node-id]').forEach(row => {
+    const id = row.dataset.nodeId;
+    const checked = selectedNodeIds.has(id);
+    row.classList.toggle('is-batch-selected', checked);
+    const chk = row.querySelector('input[data-node-check]');
+    if (chk) chk.checked = checked;
+  });
+
+  // Sync per-group select checkboxes (checked / indeterminate).
+  document.querySelectorAll('#nodesList input[data-group-check]').forEach(gChk => {
+    const gid = gChk.dataset.groupCheck;
+    const dropKey = gid === '__ungrouped__' ? '' : gid;
+    const listEl = document.querySelector(`#nodesList .node-drop-list[data-drop-group="${CSS.escape(dropKey)}"]`);
+    const ids = listEl
+      ? Array.from(listEl.querySelectorAll('.node-item-row[data-node-id]')).map(el => el.dataset.nodeId)
+      : [];
+    const hit = ids.filter(id => selectedNodeIds.has(id)).length;
+    gChk.disabled = ids.length === 0;
+    gChk.checked = ids.length > 0 && hit === ids.length;
+    gChk.indeterminate = hit > 0 && hit < ids.length;
+  });
 }
 
 function renderNodes() {
@@ -2439,6 +3542,16 @@ function renderNodes() {
   const groups = status.groups || [];
   const eps = status.endpoints || [];
   const prog = status.probe_progress || {};
+
+  // Scrub deleted node IDs from current multi-selection.
+  const nodeIdSet = new Set(list.map(nr => nr.node.id));
+  Array.from(selectedNodeIds).forEach(id => {
+    if (!nodeIdSet.has(id)) selectedNodeIds.delete(id);
+  });
+  if (!list.length && nodesSelectMode) {
+    nodesSelectMode = false;
+    selectedNodeIds.clear();
+  }
 
   // Update batch progress bar & cancel button
   const progBar = document.getElementById('probeProgressBar');
@@ -2457,12 +3570,15 @@ function renderNodes() {
     cancelBtn.classList.add('hidden');
   }
 
+  wrap.classList.toggle('select-mode-list', nodesSelectMode);
+
   if (!list.length && !groups.length) {
     wrap.innerHTML = `<div class="surface empty">${esc(t('nodes.empty'))}</div>`;
+    syncNodesBatchUI();
     return;
   }
 
-  // No groups yet: render clean single surface list with node drag-reorder & clickable country icons.
+  // No groups yet: render clean single surface list with long-press / multi-select drag-reorder & clickable country icons.
   if (!groups.length) {
     const canDrag = list.length > 1;
     wrap.innerHTML = `
@@ -2470,6 +3586,7 @@ function renderNodes() {
         ${list.map(nr => renderNodeRowHtml(nr, eps, prog, -1, canDrag)).join('')}
       </div>`;
     attachNodesCrossGroupDrag(wrap);
+    syncNodesBatchUI();
     return;
   }
 
@@ -2497,12 +3614,13 @@ function renderNodes() {
       .join('');
     const rowsHtml = members.length
       ? members.map((nr, idx) => renderNodeRowHtml(nr, eps, prog, idx, true)).join('')
-      : `<div class="node-group-empty">暂无节点，可将节点拖动到此处，或点击右侧「编辑分组」归类节点</div>`;
+      : `<div class="node-group-empty">暂无节点，可长按或拖动节点到此处，或点击右侧「编辑分组」归类节点</div>`;
     return `
       <div class="surface node-group-card ${collapsed ? 'is-collapsed' : ''}" data-group-id="${esc(g.id)}" data-sort-id="${esc(g.id)}">
         <div class="node-group-head">
           <div class="node-group-head-left">
-            ${canDragGroups ? `<span class="drag-handle group-drag-handle" title="上下拖动调整分组顺序">${DRAG_HANDLE_SVG}</span>` : ''}
+            ${nodesSelectMode ? `<span class="node-group-check-wrap" data-stop-prop="1"><input type="checkbox" class="batch-check" data-group-check="${esc(g.id)}" title="全选 / 取消全选该分组内节点" aria-label="选择分组 ${esc(g.name)} 内全部节点" /></span>` : ''}
+            ${nodesSelectMode && canDragGroups ? `<span class="drag-handle group-drag-handle" title="上下拖动调整分组顺序">${DRAG_HANDLE_SVG}</span>` : ''}
             <button type="button" class="node-group-toggle" data-toggle-group="${esc(g.id)}" aria-expanded="${collapsed ? 'false' : 'true'}">
               <span class="node-group-chev">${CHEVRON_SVG}</span>
               <span class="node-group-name">${esc(g.name)}</span>
@@ -2529,12 +3647,13 @@ function renderNodes() {
     <div class="surface node-group-card is-ungrouped ${ungrouped.length === 0 ? 'is-ungrouped-hidden' : ''} ${ungroupedCollapsed ? 'is-collapsed' : ''}" data-group-id="">
       <div class="node-group-head">
         <div class="node-group-head-left">
+          ${nodesSelectMode ? `<span class="node-group-check-wrap" data-stop-prop="1"><input type="checkbox" class="batch-check" data-group-check="__ungrouped__" title="全选 / 取消全选未分组节点" aria-label="选择全部未分组节点" /></span>` : ''}
           <button type="button" class="node-group-toggle" data-toggle-group="__ungrouped__" aria-expanded="${ungroupedCollapsed ? 'false' : 'true'}">
             <span class="node-group-chev">${CHEVRON_SVG}</span>
             <span class="node-group-name">未分组</span>
           </button>
           <span class="pill-badge mono">${ungrouped.length} 节点</span>
-          <span class="small muted">拖动节点 ⋮⋮ 可归入上方分组或调整顺序</span>
+          <span class="small muted">长按节点可归入上方分组或调整顺序</span>
         </div>
       </div>
       <div class="node-group-body">
@@ -2561,10 +3680,14 @@ function renderNodes() {
         toast(err.message);
         await refresh();
       }
-    }, '.group-drag-handle');
+    }, '.group-drag-handle', {
+      longPressMs: 340,
+      longPressSelector: '.node-group-head'
+    });
   }
 
   attachNodesCrossGroupDrag(wrap);
+  syncNodesBatchUI();
 }
 
 // ============================================================
@@ -4078,6 +5201,27 @@ document.getElementById('popSettingsBtn').addEventListener('click', () => openSt
 document.getElementById('popHeatCard').addEventListener('click', () => openStandaloneWindow('stats'));
 document.getElementById('popOpenStatsBtn').addEventListener('click', () => openStandaloneWindow('stats'));
 document.getElementById('popOpenNodesBtn').addEventListener('click', () => openStandaloneWindow('nodes'));
+document.getElementById('popOpenFlowBtn').addEventListener('click', () => openStandaloneWindow('ports'));
+document.getElementById('popFlowCard').addEventListener('click', e => {
+  const epBtn = e.target.closest('[data-pop-flow-ep]');
+  if (epBtn) {
+    const epId = epBtn.dataset.popFlowEp;
+    const card = document.querySelector(`#popPortsWrap .pop-port-card[data-pop-port-card="${CSS.escape(epId)}"]`);
+    if (card) {
+      expandedPopPorts.add(epId);
+      card.classList.add('is-expanded');
+      const head = card.querySelector('[data-pop-toggle-ep]');
+      if (head) head.setAttribute('aria-expanded', 'true');
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      return;
+    }
+    openStandaloneWindow('ports');
+    return;
+  }
+  if (e.target.closest('[data-pop-flow-open]')) {
+    openStandaloneWindow('ports');
+  }
+});
 document.getElementById('popUpdatePill').addEventListener('click', () => openStandaloneWindow('system'));
 document.getElementById('popQuitBtn').addEventListener('click', () => {
   if (!postNative({ action: 'quit' })) {
@@ -4451,8 +5595,22 @@ document.getElementById('modalBackdrop').addEventListener('click', e => {
   if (e.target.id === 'modalBackdrop') closeModal();
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !document.getElementById('modalBackdrop').classList.contains('hidden')) {
+  if (e.key !== 'Escape') return;
+  if (!document.getElementById('modalBackdrop').classList.contains('hidden')) {
     closeModal();
+    return;
+  }
+  if (portsSelectMode) {
+    portsSelectMode = false;
+    selectedPortIds.clear();
+    lastSelectedPortId = '';
+    renderPorts();
+  }
+  if (nodesSelectMode) {
+    nodesSelectMode = false;
+    selectedNodeIds.clear();
+    lastSelectedNodeId = '';
+    renderNodes();
   }
 });
 
@@ -4582,6 +5740,14 @@ document.getElementById('flowCard').addEventListener('click', async e => {
     return;
   }
 
+  const pickGrpEpBtn = e.target.closest('[data-overview-group-target-ep]');
+  if (pickGrpEpBtn) {
+    e.stopPropagation();
+    overviewGroupTargetEp[pickGrpEpBtn.dataset.overviewGroupTargetEp] = pickGrpEpBtn.dataset.targetEpId;
+    renderPorts();
+    return;
+  }
+
   const focusEp = e.target.closest('[data-focus-ep]');
   if (focusEp) {
     e.stopPropagation();
@@ -4593,6 +5759,22 @@ document.getElementById('flowCard').addEventListener('click', async e => {
       focusedEndpointId = targetId;
     }
     renderPorts();
+    return;
+  }
+
+  const toggleGrpRow = e.target.closest('[data-toggle-flow-group]');
+  if (toggleGrpRow) {
+    e.stopPropagation();
+    const key = toggleGrpRow.dataset.toggleFlowGroup;
+    if (expandedFlowGroups.has(key)) {
+      expandedFlowGroups.delete(key);
+    } else {
+      expandedFlowGroups.add(key);
+    }
+    lastFlowSig = '';
+    renderPorts();
+    drawFlowLines(true);
+    requestAnimationFrame(() => drawFlowLines(true));
     return;
   }
 
@@ -4698,9 +5880,126 @@ document.getElementById('flowCard').addEventListener('change', async e => {
   await refresh();
 });
 
-// 代理端口列表交互
+// 代理端口列表交互（支持多选批量绑定分组/排序/删除 + 长按排序防误触）
+function togglePortSelection(epId, forceState = null, shiftKey = false) {
+  const orderedIds = Array.from(document.querySelectorAll('#portsList .group-row[data-sort-id]')).map(el => el.dataset.sortId);
+  const nextChecked = forceState === null ? !selectedPortIds.has(epId) : !!forceState;
+  if (shiftKey && lastSelectedPortId && orderedIds.includes(lastSelectedPortId) && orderedIds.includes(epId)) {
+    const a = orderedIds.indexOf(lastSelectedPortId);
+    const b = orderedIds.indexOf(epId);
+    const [lo, hi] = a < b ? [a, b] : [b, a];
+    for (let i = lo; i <= hi; i++) {
+      if (nextChecked) selectedPortIds.add(orderedIds[i]);
+      else selectedPortIds.delete(orderedIds[i]);
+    }
+  } else {
+    if (nextChecked) selectedPortIds.add(epId);
+    else selectedPortIds.delete(epId);
+  }
+  lastSelectedPortId = epId;
+  syncPortsBatchUI();
+}
+
+function setPortsSelectMode(enabled) {
+  portsSelectMode = !!enabled;
+  if (!portsSelectMode) {
+    selectedPortIds.clear();
+    lastSelectedPortId = '';
+  }
+  renderPorts();
+}
+
+document.getElementById('portsSelectModeBtn').addEventListener('click', () => setPortsSelectMode(!portsSelectMode));
+document.getElementById('portsSelectDoneBtn').addEventListener('click', () => setPortsSelectMode(false));
+
+document.getElementById('portsSelectAllChk').addEventListener('change', e => {
+  const eps = (status && status.endpoints) || [];
+  if (e.target.checked) {
+    eps.forEach(item => selectedPortIds.add(item.endpoint.id));
+  } else {
+    selectedPortIds.clear();
+  }
+  syncPortsBatchUI();
+});
+
+document.getElementById('portsBatchBindBtn').addEventListener('click', async e => {
+  const ids = Array.from(selectedPortIds);
+  if (!ids.length) return;
+  const selEl = document.getElementById('portsBatchGroupSelect');
+  const rawVal = selEl ? selEl.value : '';
+  const targetGroupId = rawVal === '__manual__' ? '' : rawVal;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await api('POST', '/api/endpoints/batch-bind-group', {
+      endpoint_ids: ids,
+      group_id: targetGroupId
+    });
+    if (targetGroupId) {
+      toast(`已将 ${res.count || ids.length} 个代理端口绑定至分组「${res.group_name || targetGroupId}」`);
+    } else {
+      toast(`已将 ${res.count || ids.length} 个代理端口切换为手动指定节点模式`);
+    }
+    selectedPortIds.clear();
+    lastSelectedPortId = '';
+    await refresh();
+  } catch (err) {
+    toast(err.message || '批量绑定分组失败');
+  } finally {
+    btn.disabled = selectedPortIds.size === 0;
+  }
+});
+
+document.getElementById('portsBatchDeleteBtn').addEventListener('click', () => {
+  const ids = Array.from(selectedPortIds);
+  if (!ids.length) return;
+  const eps = (status && status.endpoints) || [];
+  const names = ids.map(id => {
+    const found = eps.find(x => x.endpoint.id === id);
+    return found ? `${found.endpoint.name} (:${found.endpoint.port})` : id;
+  });
+  const preview = names.slice(0, 5).join('、') + (names.length > 5 ? ` 等共 ${names.length} 个` : '');
+  openModal(`批量删除 ${ids.length} 个代理端口`, `
+    <div class="stack-sm">
+      <div class="backup-preview-box is-warn">
+        确定要永久删除以下 <b>${ids.length}</b> 个代理端口吗？删除后将立即停止对应本地监听端口并重载内核：<br/>
+        <span class="mono">${esc(preview)}</span>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn sm" onclick="closeModal()">取消</button>
+        <button type="button" class="btn sm danger-outline" id="confirmBatchDelPortsBtn">确认删除 ${ids.length} 个端口</button>
+      </div>
+    </div>`);
+  document.getElementById('confirmBatchDelPortsBtn').addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '删除中…';
+    try {
+      await api('POST', '/api/endpoints/batch-delete', { endpoint_ids: ids });
+      closeModal();
+      selectedPortIds.clear();
+      lastSelectedPortId = '';
+      if (ids.includes(focusedEndpointId)) focusedEndpointId = '';
+      toast(`已批量删除 ${ids.length} 个代理端口`);
+      await refresh();
+    } catch (err) {
+      toast(err.message || '批量删除端口失败');
+      btn.disabled = false;
+      btn.textContent = `确认删除 ${ids.length} 个端口`;
+    }
+  });
+});
+
 document.getElementById('portsList').addEventListener('click', async e => {
+  if (Date.now() < suppressNextClickUntil) return;
   if (e.target.closest('[data-stop-prop]')) return;
+
+  const portChk = e.target.closest('input[data-port-check]');
+  if (portChk) {
+    e.stopPropagation();
+    togglePortSelection(portChk.dataset.portCheck, portChk.checked, e.shiftKey);
+    return;
+  }
 
   const copyBtn = e.target.closest('[data-copy]');
   if (copyBtn) { copyText(copyBtn.dataset.copy); return; }
@@ -4722,6 +6021,10 @@ document.getElementById('portsList').addEventListener('click', async e => {
 
   const focusRow = e.target.closest('[data-focus-ep]');
   if (focusRow) {
+    if (portsSelectMode) {
+      togglePortSelection(focusRow.dataset.focusEp, null, e.shiftKey);
+      return;
+    }
     focusedEndpointId = focusRow.dataset.focusEp;
     renderPorts();
   }
@@ -4744,8 +6047,143 @@ document.getElementById('portsList').addEventListener('change', async e => {
   }
 });
 
-// 节点列表交互（支持国旗点击选国家、分组折叠/编辑/删除、单项/逐项测速与节点管理）
+// 节点批量多选交互
+function toggleNodeSelection(nodeId, forceState = null, shiftKey = false) {
+  const orderedIds = Array.from(document.querySelectorAll('#nodesList .node-item-row[data-node-id]')).map(el => el.dataset.nodeId);
+  const nextChecked = forceState === null ? !selectedNodeIds.has(nodeId) : !!forceState;
+  if (shiftKey && lastSelectedNodeId && orderedIds.includes(lastSelectedNodeId) && orderedIds.includes(nodeId)) {
+    const a = orderedIds.indexOf(lastSelectedNodeId);
+    const b = orderedIds.indexOf(nodeId);
+    const [lo, hi] = a < b ? [a, b] : [b, a];
+    for (let i = lo; i <= hi; i++) {
+      if (nextChecked) selectedNodeIds.add(orderedIds[i]);
+      else selectedNodeIds.delete(orderedIds[i]);
+    }
+  } else {
+    if (nextChecked) selectedNodeIds.add(nodeId);
+    else selectedNodeIds.delete(nodeId);
+  }
+  lastSelectedNodeId = nodeId;
+  syncNodesBatchUI();
+}
+
+function setNodesSelectMode(enabled) {
+  nodesSelectMode = !!enabled;
+  if (!nodesSelectMode) {
+    selectedNodeIds.clear();
+    lastSelectedNodeId = '';
+  }
+  renderNodes();
+}
+
+document.getElementById('nodesSelectModeBtn').addEventListener('click', () => setNodesSelectMode(!nodesSelectMode));
+document.getElementById('nodesSelectDoneBtn').addEventListener('click', () => setNodesSelectMode(false));
+
+document.getElementById('nodesSelectAllChk').addEventListener('change', e => {
+  const list = (status && status.nodes) || [];
+  if (e.target.checked) {
+    list.forEach(nr => selectedNodeIds.add(nr.node.id));
+  } else {
+    selectedNodeIds.clear();
+  }
+  syncNodesBatchUI();
+});
+
+document.getElementById('nodesBatchMoveBtn').addEventListener('click', async e => {
+  const ids = Array.from(selectedNodeIds);
+  if (!ids.length) return;
+  const selEl = document.getElementById('nodesBatchGroupSelect');
+  const targetGroupId = selEl ? selEl.value : '';
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  try {
+    const res = await api('POST', '/api/nodes/batch-move', {
+      node_ids: ids,
+      group_id: targetGroupId
+    });
+    if (targetGroupId) {
+      toast(`已将 ${res.count || ids.length} 个节点移入分组「${res.group_name || targetGroupId}」`);
+    } else {
+      toast(`已将 ${res.count || ids.length} 个节点移回「未分组」`);
+    }
+    selectedNodeIds.clear();
+    lastSelectedNodeId = '';
+    await refresh();
+  } catch (err) {
+    toast(err.message || '批量移动节点失败');
+  } finally {
+    btn.disabled = selectedNodeIds.size === 0;
+  }
+});
+
+document.getElementById('nodesBatchDeleteBtn').addEventListener('click', () => {
+  const ids = Array.from(selectedNodeIds);
+  if (!ids.length) return;
+  const list = (status && status.nodes) || [];
+  const names = ids.map(id => {
+    const found = list.find(x => x.node.id === id);
+    return found ? found.node.name : id;
+  });
+  const preview = names.slice(0, 6).join('、') + (names.length > 6 ? ` 等共 ${names.length} 个` : '');
+  openModal(`批量删除 ${ids.length} 个节点`, `
+    <div class="stack-sm">
+      <div class="backup-preview-box is-warn">
+        确定要永久删除以下 <b>${ids.length}</b> 个节点吗？端口中对这些节点的手动绑定引用也会一并清理并重载内核：<br/>
+        <span class="mono">${esc(preview)}</span>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn sm" onclick="closeModal()">取消</button>
+        <button type="button" class="btn sm danger-outline" id="confirmBatchDelNodesBtn">确认删除 ${ids.length} 个节点</button>
+      </div>
+    </div>`);
+  document.getElementById('confirmBatchDelNodesBtn').addEventListener('click', async ev => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '删除中…';
+    try {
+      await api('POST', '/api/nodes/batch-delete', { node_ids: ids });
+      closeModal();
+      selectedNodeIds.clear();
+      lastSelectedNodeId = '';
+      toast(`已批量删除 ${ids.length} 个节点`);
+      await refresh();
+    } catch (err) {
+      toast(err.message || '批量删除节点失败');
+      btn.disabled = false;
+      btn.textContent = `确认删除 ${ids.length} 个节点`;
+    }
+  });
+});
+
+// 节点列表交互（支持国旗点击选国家、分组折叠/编辑/删除、多选勾选、单项/逐项测速与节点管理）
 document.getElementById('nodesList').addEventListener('click', async e => {
+  if (Date.now() < suppressNextClickUntil) return;
+
+  const grpChk = e.target.closest('input[data-group-check]');
+  if (grpChk) {
+    e.stopPropagation();
+    const gid = grpChk.dataset.groupCheck;
+    const dropKey = gid === '__ungrouped__' ? '' : gid;
+    const listEl = document.querySelector(`#nodesList .node-drop-list[data-drop-group="${CSS.escape(dropKey)}"]`);
+    const ids = listEl
+      ? Array.from(listEl.querySelectorAll('.node-item-row[data-node-id]')).map(el => el.dataset.nodeId)
+      : [];
+    if (grpChk.checked) {
+      ids.forEach(id => selectedNodeIds.add(id));
+    } else {
+      ids.forEach(id => selectedNodeIds.delete(id));
+    }
+    syncNodesBatchUI();
+    return;
+  }
+
+  const nodeChk = e.target.closest('input[data-node-check]');
+  if (nodeChk) {
+    e.stopPropagation();
+    toggleNodeSelection(nodeChk.dataset.nodeCheck, nodeChk.checked, e.shiftKey);
+    return;
+  }
+
   const pickBtn = e.target.closest('[data-pick-country]');
   if (pickBtn) {
     e.stopPropagation();
@@ -4886,6 +6324,13 @@ document.getElementById('nodesList').addEventListener('click', async e => {
     toast('已删除节点');
     await refresh();
     return;
+  }
+  if (nodesSelectMode) {
+    const row = e.target.closest('.node-item-row[data-node-id]');
+    if (row && !e.target.closest('button[data-edit-node]')) {
+      toggleNodeSelection(row.dataset.nodeId, null, e.shiftKey);
+      return;
+    }
   }
   const editBtn = e.target.closest('[data-edit-node]');
   if (editBtn) {

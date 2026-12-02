@@ -401,11 +401,11 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
     self.windowWebView = [self createPinnedWebViewIn:self.window.contentView];
 
-    // Create compact Magpie-style anchored menu bar Popover (424x496).
+    // Create compact Magpie-style anchored menu bar Popover (424x568).
     // IMPORTANT: Never overwrite popoverVC.view.frame after NSPopover takes ownership;
     // NSPopover positions popoverVC.view at (13, 13) inside NSPopoverFrame and mutating
     // its origin to (0, 0) causes a 13pt translucent gap on the top and right edges.
-    NSSize popSz = NSMakeSize(424.0, 496.0);
+    NSSize popSz = NSMakeSize(424.0, 568.0);
     self.popoverVC = [[NSViewController alloc] init];
     self.popoverVC.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, popSz.width, popSz.height)];
 
@@ -721,7 +721,7 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 - (NSSize)computePopoverSize {
     NSScreen *scr = self.statusItem.button.window.screen ?: [NSScreen mainScreen];
     CGFloat w = 424.0;
-    CGFloat h = 496.0;
+    CGFloat h = 568.0;
     if (scr) {
         NSRect vis = scr.visibleFrame;
         if (vis.size.width > 320.0) {

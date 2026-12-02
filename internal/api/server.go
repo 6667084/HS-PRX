@@ -585,6 +585,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/nodes", s.handleListNodes)
 	mux.HandleFunc("POST /api/nodes", s.handleAddNode)
 	mux.HandleFunc("POST /api/nodes/reorder", s.handleReorderNodes)
+	mux.HandleFunc("POST /api/nodes/batch-delete", s.handleBatchDeleteNodes)
+	mux.HandleFunc("POST /api/nodes/batch-move", s.handleBatchMoveNodes)
 	mux.HandleFunc("PUT /api/nodes/{id}", s.handleUpdateNode)
 	mux.HandleFunc("PUT /api/nodes/{id}/country", s.handleSetNodeCountry)
 	mux.HandleFunc("DELETE /api/nodes/{id}", s.handleDeleteNode)
@@ -599,6 +601,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/endpoints", s.handleListEndpoints)
 	mux.HandleFunc("POST /api/endpoints", s.handleAddEndpoint)
 	mux.HandleFunc("POST /api/endpoints/reorder", s.handleReorderEndpoints)
+	mux.HandleFunc("POST /api/endpoints/batch-delete", s.handleBatchDeleteEndpoints)
+	mux.HandleFunc("POST /api/endpoints/batch-bind-group", s.handleBatchBindEndpointsGroup)
 	mux.HandleFunc("PUT /api/endpoints/{id}", s.handleUpdateEndpoint)
 	mux.HandleFunc("DELETE /api/endpoints/{id}", s.handleDeleteEndpoint)
 	mux.HandleFunc("POST /api/endpoints/{id}/select", s.handleSelectEndpointNode)
@@ -1634,6 +1638,135 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
+func dedupeTrimmedIDs(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, s := range raw {
+		id := strings.TrimSpace(s)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func (s *Server) handleBatchDeleteNodes(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NodeIDs []string `json:"node_ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeTrimmedIDs(req.NodeIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "请先选择要删除的节点")
+		return
+	}
+	delSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		delSet[id] = struct{}{}
+	}
+	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		existing := make(map[string]struct{}, len(c.Nodes))
+		for _, n := range c.Nodes {
+			existing[n.ID] = struct{}{}
+		}
+		for _, id := range ids {
+			if _, ok := existing[id]; !ok {
+				return fmt.Errorf("未找到节点 %q", id)
+			}
+		}
+		remaining := make([]config.Node, 0, len(c.Nodes)-len(ids))
+		for _, n := range c.Nodes {
+			if _, remove := delSet[n.ID]; !remove {
+				remaining = append(remaining, n)
+			}
+		}
+		c.Nodes = remaining
+		for i := range c.Endpoints {
+			filtered := make([]string, 0, len(c.Endpoints[i].NodeIDs))
+			for _, nid := range c.Endpoints[i].NodeIDs {
+				if _, remove := delSet[nid]; !remove {
+					filtered = append(filtered, nid)
+				}
+			}
+			c.Endpoints[i].NodeIDs = filtered
+		}
+		return nil
+	}, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": ids,
+		"count":   len(ids),
+	})
+}
+
+func (s *Server) handleBatchMoveNodes(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		NodeIDs []string `json:"node_ids"`
+		GroupID string   `json:"group_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeTrimmedIDs(req.NodeIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "请先选择要移动的节点")
+		return
+	}
+	targetGroupID := strings.TrimSpace(req.GroupID)
+	moveSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		moveSet[id] = struct{}{}
+	}
+	var targetGroupName string
+	mutate := func(c *config.Config) error {
+		if targetGroupID != "" {
+			grp, ok := c.FindGroup(targetGroupID)
+			if !ok {
+				return fmt.Errorf("未找到分组 %q", targetGroupID)
+			}
+			targetGroupName = grp.Name
+		}
+		existing := make(map[string]struct{}, len(c.Nodes))
+		for _, n := range c.Nodes {
+			existing[n.ID] = struct{}{}
+		}
+		for _, id := range ids {
+			if _, ok := existing[id]; !ok {
+				return fmt.Errorf("未找到节点 %q", id)
+			}
+		}
+		for i := range c.Nodes {
+			if _, ok := moveSet[c.Nodes[i].ID]; ok {
+				c.Nodes[i].GroupID = targetGroupID
+			}
+		}
+		return nil
+	}
+	_, err := s.engine.UpdateConfigSmart(r.Context(), mutate, effectiveQueuesChanged)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"moved":      ids,
+		"count":      len(ids),
+		"group_id":   targetGroupID,
+		"group_name": targetGroupName,
+	})
+}
+
 func (s *Server) handleNodeURI(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	n, ok := s.engine.Config().FindNode(id)
@@ -1960,6 +2093,116 @@ func (s *Server) handleDeleteEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Server) handleBatchDeleteEndpoints(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EndpointIDs []string `json:"endpoint_ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeTrimmedIDs(req.EndpointIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "请先选择要删除的代理端口")
+		return
+	}
+	delSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		delSet[id] = struct{}{}
+	}
+	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		existing := make(map[string]struct{}, len(c.Endpoints))
+		for _, ep := range c.Endpoints {
+			existing[ep.ID] = struct{}{}
+		}
+		for _, id := range ids {
+			if _, ok := existing[id]; !ok {
+				return fmt.Errorf("未找到代理端口 %q", id)
+			}
+		}
+		remaining := make([]config.Endpoint, 0, len(c.Endpoints)-len(ids))
+		for _, ep := range c.Endpoints {
+			if _, remove := delSet[ep.ID]; !remove {
+				remaining = append(remaining, ep)
+			}
+		}
+		c.Endpoints = remaining
+		return nil
+	}, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": ids,
+		"count":   len(ids),
+	})
+}
+
+func (s *Server) handleBatchBindEndpointsGroup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		EndpointIDs []string `json:"endpoint_ids"`
+		GroupID     string   `json:"group_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ids := dedupeTrimmedIDs(req.EndpointIDs)
+	if len(ids) == 0 {
+		writeError(w, http.StatusBadRequest, "请先选择要配置的代理端口")
+		return
+	}
+	targetGroupID := strings.TrimSpace(req.GroupID)
+	epSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		epSet[id] = struct{}{}
+	}
+	var targetGroupName string
+	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		if targetGroupID != "" {
+			grp, ok := c.FindGroup(targetGroupID)
+			if !ok {
+				return fmt.Errorf("未找到分组 %q", targetGroupID)
+			}
+			targetGroupName = grp.Name
+		}
+		existing := make(map[string]struct{}, len(c.Endpoints))
+		for _, ep := range c.Endpoints {
+			existing[ep.ID] = struct{}{}
+		}
+		for _, id := range ids {
+			if _, ok := existing[id]; !ok {
+				return fmt.Errorf("未找到代理端口 %q", id)
+			}
+		}
+		for i := range c.Endpoints {
+			if _, ok := epSet[c.Endpoints[i].ID]; !ok {
+				continue
+			}
+			if targetGroupID != "" {
+				c.Endpoints[i].GroupID = targetGroupID
+				c.Endpoints[i].NodeIDs = nil
+			} else {
+				effective := c.EffectiveEndpointNodeIDs(c.Endpoints[i])
+				c.Endpoints[i].GroupID = ""
+				c.Endpoints[i].NodeIDs = effective
+			}
+		}
+		return nil
+	}, true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"updated":    ids,
+		"count":      len(ids),
+		"group_id":   targetGroupID,
+		"group_name": targetGroupName,
+	})
 }
 
 func (s *Server) handleSelectEndpointNode(w http.ResponseWriter, r *http.Request) {

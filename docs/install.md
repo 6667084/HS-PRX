@@ -10,10 +10,10 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
 
 ### 方式 1（首选 · M 系列芯片最高效率）：单架构原生 `.dmg`
 
-- **Apple Silicon（M1 / M2 / M3 / M4+）**：直接下载 **`HS-PRX-1.8.0-macos-arm64.dmg`**。
+- **Apple Silicon（M1 / M2 / M3 / M4+）**：直接下载 **`HS-PRX-1.8.1-macos-arm64.dmg`**。
   - 主程序与内置 `sing-box` 均为纯原生单架构 `arm64` Mach-O 二进制，不含 `x86_64` 胖二进制冗余切片，零 Rosetta 2、体积减半、启动与运行效率最高。
   - 可在终端执行 `uname -m` 确认架构：输出 `arm64` 即为 M 系列芯片。
-- **Intel Mac（`x86_64`）**：下载 **`HS-PRX-1.8.0-macos-amd64.dmg`**。
+- **Intel Mac（`x86_64`）**：下载 **`HS-PRX-1.8.1-macos-amd64.dmg`**。
 
 安装步骤：
 1. 双击打开对应的 `.dmg`（M 系列芯片认准 `arm64.dmg`）。
@@ -29,8 +29,8 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
 
 ### 方式 2（跨芯片分发 / 一键含命令行）：通用版 `.dmg` 或 `.pkg`
 
-- 如需在同时存在 Apple Silicon 与 Intel 的多台 Mac 上统一分发，可选择 `HS-PRX-1.8.0-macos-universal.dmg`。
-- 如希望通过安装向导一步同时安装 `/Applications/HS-PRX.app` 与 `/usr/local/bin/hs-prx` 命令，可双击安装 `HS-PRX-1.8.0-macos-universal.pkg`（原生支持 `arm64` 与 `x86_64`，无需 Rosetta 2）。
+- 如需在同时存在 Apple Silicon 与 Intel 的多台 Mac 上统一分发，可选择 `HS-PRX-1.8.1-macos-universal.dmg`。
+- 如希望通过安装向导一步同时安装 `/Applications/HS-PRX.app` 与 `/usr/local/bin/hs-prx` 命令，可双击安装 `HS-PRX-1.8.1-macos-universal.pkg`（原生支持 `arm64` 与 `x86_64`，无需 Rosetta 2）。
 
 ### 已安装旧版本如何升级？（全部配置自动保留）
 
@@ -39,7 +39,7 @@ HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.con
 - **从 `v1.5.0` 及以上版本升级（推荐 · 应用内一键升级）**：
   - 打开 **HS-PRX → 设置 → HS-PRX 应用程序**，点击 **一键升级**（或在终端执行 `hs-prx update app`）；
   - 程序会自动经代理或直连下载对应芯片的纯原生更新包，完成 SHA-256 与版本双重校验后原子替换应用并自动重启。
-- **从更早的旧版本（`v1.2.x` / `v1.3.0` / `v1.4.0`）升级到最新 `v1.8.0`**：
+- **从更早的旧版本（`v1.2.x` / `v1.3.0` / `v1.4.0`）升级到最新 `v1.8.1`**：
   - **方法 A（终端一行命令原地升级，自动停止旧版并重启最新版）**：
     ```bash
     # 若需通过本机已运行的 HS-PRX 代理下载，可直接附加 HTTPS_PROXY=http://127.0.0.1:23333
@@ -47,7 +47,7 @@ HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.con
     ```
   - **方法 B（图形化覆盖替换）**：
     1. 右键退出正在运行的旧版 HS-PRX；
-    2. 下载最新 `HS-PRX-1.8.0-macos-arm64.dmg`（Intel 下载 `amd64.dmg`），将 `HS-PRX.app` 拖入「应用程序」并点击 **替换**，重新打开即可。
+    2. 下载最新 `HS-PRX-1.8.1-macos-arm64.dmg`（Intel 下载 `amd64.dmg`），将 `HS-PRX.app` 拖入「应用程序」并点击 **替换**，重新打开即可。
 
 ### 首次打开提示「无法验证开发者 / 已损坏」如何放行？
 
@@ -124,23 +124,23 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 ```bash
 # 桌面环境（自动安装 libgtk-3 与 libwebkit2gtk-4.1 依赖）
 sudo apt update
-sudo apt install ./hs-prx-desktop_1.8.0_amd64.deb    # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx-desktop_1.8.1_amd64.deb    # ARM64 请换为 arm64.deb
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo apt install ./hs-prx_1.8.0_amd64.deb            # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx_1.8.1_amd64.deb            # ARM64 请换为 arm64.deb
 ```
 
 ### Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE（`.rpm`）
 
 ```bash
 # 桌面环境（Fedora / RHEL / Rocky）
-sudo dnf install ./hs-prx-desktop-1.8.0-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-desktop-1.8.1-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo dnf install ./hs-prx-1.8.0-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-1.8.1-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
 
 # openSUSE 用户可使用 zypper
-sudo zypper install --allow-unsigned-rpm ./hs-prx-1.8.0-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./hs-prx-1.8.1-1.x86_64.rpm
 ```
 
 ### Linux 配置系统重启自动启动

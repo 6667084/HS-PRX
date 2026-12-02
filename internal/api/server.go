@@ -570,6 +570,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/language", s.handlePutLanguage)
 	mux.HandleFunc("GET /api/desktop", s.handleGetDesktop)
 	mux.HandleFunc("PUT /api/desktop", s.handlePutDesktop)
+	mux.HandleFunc("POST /api/desktop/power-network", s.handleDesktopPowerNetwork)
 
 	mux.HandleFunc("GET /api/geo/countries", s.handleListCountries)
 
@@ -954,6 +955,34 @@ func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, saved.Desktop)
+}
+
+func (s *Server) handleDesktopPowerNetwork(w http.ResponseWriter, r *http.Request) {
+	if s.isExternalWebRequest(r) {
+		writeError(w, http.StatusForbidden, "仅本地桌面客户端可上报电源与网络状态事件")
+		return
+	}
+	var req struct {
+		Event string `json:"event"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	switch strings.TrimSpace(req.Event) {
+	case "sleep":
+		s.engine.HandleSystemSleep()
+	case "wake":
+		s.engine.HandleSystemWake()
+	case "network_online":
+		s.engine.HandleNetworkPathChanged(true)
+	case "network_offline":
+		s.engine.HandleNetworkPathChanged(false)
+	default:
+		writeError(w, http.StatusBadRequest, "不支持的事件类型")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.engine.Monitor().NetworkState())
 }
 
 func (s *Server) handleListCountries(w http.ResponseWriter, r *http.Request) {

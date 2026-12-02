@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.8.0"
+	Version   = "1.8.1"
 	BuildMode = "cli"
 )
 
@@ -55,6 +55,7 @@ type StatusSnapshot struct {
 	Capabilities           RuntimeCapabilities   `json:"capabilities"`
 	Desktop                config.DesktopConfig  `json:"desktop"`
 	Core                   singbox.Status        `json:"core"`
+	HostNetwork            health.NetworkState   `json:"host_network"`
 	Routing                config.RoutingConfig  `json:"routing"`
 	DNS                    config.DNSConfig      `json:"dns"`
 	DNSStatus              []DNSServerStatus     `json:"dns_status,omitempty"`
@@ -152,6 +153,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 
 	prober := &health.SingboxProber{Manager: coreMgr}
 	monitor := health.NewMonitor(cfg, prober, coreMgr, notifier)
+	monitor.SetNetworkChecker(health.NewSystemNetworkChecker())
 	monitor.SetGeoCache(geoip.NewCache(paths.DataDir))
 
 	eng := &Engine{
@@ -712,6 +714,21 @@ func (e *Engine) CancelActiveProbe() {
 	e.monitor.CancelActiveProbe()
 }
 
+// HandleSystemSleep notifies the health monitor that the host is entering sleep (e.g. macOS lid close).
+func (e *Engine) HandleSystemSleep() {
+	e.monitor.NotifySystemSleep()
+}
+
+// HandleSystemWake notifies the health monitor that the host has woken from sleep and grants a grace window.
+func (e *Engine) HandleSystemWake() {
+	e.monitor.NotifySystemWake(15 * time.Second)
+}
+
+// HandleNetworkPathChanged propagates real-time OS network availability changes (e.g. macOS NWPathMonitor).
+func (e *Engine) HandleNetworkPathChanged(online bool) {
+	e.monitor.NotifyNetworkPathChanged(online)
+}
+
 func (e *Engine) handleCoreCrash(exitErr error) {
 	// Immediately pause health probing so missing core does not produce false "All Nodes Down" alerts.
 	e.monitor.SetPaused(true)
@@ -820,6 +837,8 @@ func (e *Engine) Status() StatusSnapshot {
 		groupNames[g.ID] = g.Name
 	}
 
+	hostNet := e.monitor.NetworkState()
+
 	epsRT := make([]EndpointRuntime, 0, len(cfg.Endpoints))
 	var criticalDown []string
 	for _, ep := range cfg.Endpoints {
@@ -830,8 +849,8 @@ func (e *Engine) Status() StatusSnapshot {
 				activeName = n.Name
 			}
 		}
-		// Only enabled endpoints contribute to active outage aggregation.
-		if ep.Enabled && st.AllDown {
+		// Only enabled endpoints contribute to active outage aggregation while the host is online.
+		if ep.Enabled && st.AllDown && hostNet.Online {
 			criticalDown = append(criticalDown, fmt.Sprintf("%s (:%d)", ep.Name, ep.Port))
 		}
 		redactedEP := ep
@@ -845,7 +864,7 @@ func (e *Engine) Status() StatusSnapshot {
 			ActiveNodeID:     st.ActiveNodeID,
 			ActiveNodeName:   activeName,
 			ManualPinned:     st.ManualPinned,
-			AllDown:          ep.Enabled && st.AllDown,
+			AllDown:          ep.Enabled && st.AllDown && hostNet.Online,
 			LastSwitchAt:     st.LastSwitchAt,
 			LastSwitchMsg:    st.LastSwitchMsg,
 		})
@@ -882,6 +901,7 @@ func (e *Engine) Status() StatusSnapshot {
 		Capabilities:           caps,
 		Desktop:                cfg.Desktop,
 		Core:                   e.core.Status(),
+		HostNetwork:            hostNet,
 		Routing:                cfg.Routing,
 		DNS:                    cfg.DNS,
 		DNSStatus:              dnsStatus,

@@ -1002,6 +1002,12 @@ func TestCodexAuditSecurityAndPersistenceFixes(t *testing.T) {
 		t.Fatalf("expected 403 for external Web critical test alert, got %d", rCrit.StatusCode)
 	}
 
+	rPwrWeb := doReq(webClient, http.MethodPost, "/api/desktop/power-network", `{"event":"network_offline"}`)
+	rPwrWeb.Body.Close()
+	if rPwrWeb.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for external Web POST /api/desktop/power-network, got %d", rPwrWeb.StatusCode)
+	}
+
 	// 3. External Web PUT /api/alerts can set WebhookURL while preserving host desktop_notify & critical_popup!
 	rAlerts := doReq(webClient, http.MethodPut, "/api/alerts", fmt.Sprintf(`{"desktop_notify":false,"critical_popup":false,"webhook_url":%q}`, whSrv.URL))
 	var savedAlerts config.AlertConfig
@@ -1035,6 +1041,25 @@ func TestCodexAuditSecurityAndPersistenceFixes(t *testing.T) {
 	rInitDesk.Body.Close()
 	if rInitDesk.StatusCode != http.StatusOK {
 		t.Fatalf("desktop init failed: %d", rInitDesk.StatusCode)
+	}
+
+	// Desktop client can report OS sleep/wake/network-offline events and set TW country cleanly.
+	rPwrOff := doReq(deskClient, http.MethodPost, "/api/desktop/power-network", `{"event":"network_offline"}`)
+	rPwrOff.Body.Close()
+	if rPwrOff.StatusCode != http.StatusOK || eng.Monitor().NetworkState().Online {
+		t.Fatalf("expected desktop power-network network_offline to mark host offline: code=%d state=%+v", rPwrOff.StatusCode, eng.Monitor().NetworkState())
+	}
+	rPwrOn := doReq(deskClient, http.MethodPost, "/api/desktop/power-network", `{"event":"network_online"}`)
+	rPwrOn.Body.Close()
+	if rPwrOn.StatusCode != http.StatusOK {
+		t.Fatalf("expected desktop power-network network_online 200, got %d", rPwrOn.StatusCode)
+	}
+	rTW := doReq(deskClient, http.MethodPut, "/api/nodes/n1/country", `{"country_code":"TW"}`)
+	var twResp map[string]string
+	_ = json.NewDecoder(rTW.Body).Decode(&twResp)
+	rTW.Body.Close()
+	if rTW.StatusCode != http.StatusOK || twResp["country_code"] != "TW" || twResp["country_name"] != "中国台湾" || twResp["country_flag"] != "🇹🇼" {
+		t.Fatalf("unexpected TW country update response: code=%d body=%+v", rTW.StatusCode, twResp)
 	}
 
 	rOff := doReq(deskClient, http.MethodPut, "/api/web", `{"enabled":false}`)

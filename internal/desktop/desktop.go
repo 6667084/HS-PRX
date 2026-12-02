@@ -13,6 +13,7 @@ import (
 
 	"github.com/6667084/HS-PRX/internal/app"
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
 )
 
@@ -42,7 +43,17 @@ func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
 		Desktop:     snap.Desktop,
 	}
 	if snap.Core.Running {
-		if len(snap.CriticalDown) > 0 {
+		if !snap.HostNetwork.Online && snap.HostNetwork.Reason != "" {
+			m.Badge = "stopped"
+			switch snap.HostNetwork.Reason {
+			case health.NetReasonSystemWake:
+				m.StatusLine = "HS-PRX · 唤醒恢复网络中"
+			case health.NetReasonSystemSleep:
+				m.StatusLine = "HS-PRX · 系统休眠中"
+			default:
+				m.StatusLine = "HS-PRX · 等待网络连接"
+			}
+		} else if len(snap.CriticalDown) > 0 {
 			m.Badge = "down"
 			m.StatusLine = "HS-PRX · 全部节点故障"
 		} else {

@@ -48,6 +48,10 @@
     </header>
 
     <div class="pop-body">
+      <div class="pop-offline hidden" id="popOfflineBar">
+        <span class="dot warn"></span>
+        <span id="popOfflineText"></span>
+      </div>
       <div class="pop-critical hidden" id="popCriticalBar">
         <span class="dot down pulse"></span>
         <span id="popCriticalText"></span>
@@ -187,6 +191,13 @@
     </header>
 
     <div class="shell-body">
+      <div class="offline-bar hidden" id="offlineBar">
+        <div class="critical-left">
+          <span class="dot warn"></span>
+          <span id="offlineText"></span>
+        </div>
+        <button class="btn sm" id="offlineProbeBtn">重新检测</button>
+      </div>
       <div class="critical-bar hidden" id="criticalBar">
         <div class="critical-left">
           <span class="dot down pulse"></span>

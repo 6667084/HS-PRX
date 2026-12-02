@@ -19,6 +19,9 @@
   --ok: #16a34a;
   --ok-bg: rgba(22, 163, 74, 0.09);
   --warn: #d97706;
+  --warn-bg: #fffbeb;
+  --warn-border: #fde68a;
+  --warn-ink: #92400e;
   --down: #dc2626;
   --down-bg: #fef2f2;
   --down-border: #fecaca;
@@ -62,6 +65,9 @@
     --ok: #22c55e;
     --ok-bg: rgba(34, 197, 94, 0.14);
     --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.12);
+    --warn-border: rgba(251, 191, 36, 0.34);
+    --warn-ink: #fcd34d;
     --down: #f87171;
     --down-bg: rgba(239, 68, 68, 0.12);
     --down-border: rgba(248, 113, 113, 0.35);
@@ -103,6 +109,9 @@
   --ok: #22c55e;
   --ok-bg: rgba(34, 197, 94, 0.14);
   --warn: #f59e0b;
+  --warn-bg: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(251, 191, 36, 0.34);
+  --warn-ink: #fcd34d;
   --down: #f87171;
   --down-bg: rgba(239, 68, 68, 0.12);
   --down-border: rgba(248, 113, 113, 0.35);
@@ -435,6 +444,19 @@ body.ui-ready .switch-track::after {
 }
 
 /* Critical All-Down Banner */
+.offline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-ink);
+  border-radius: var(--radius);
+  padding: 11px 16px;
+  margin-bottom: 16px;
+  font-weight: 540;
+}
 .critical-bar {
   display: flex;
   align-items: center;
@@ -1453,6 +1475,18 @@ body.ui-ready .pop-icon-btn {
   flex-direction: column;
   gap: 8px;
 }
+.pop-offline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--warn-ink);
+  font-size: 11.5px;
+  font-weight: 540;
+}
 .pop-critical {
   display: flex;
   align-items: center;
@@ -2135,7 +2169,7 @@ body.ui-ready .pop-node-row {
 }
 
 /* ============================================================
-   Country Flag Badges (Auto GeoIP)
+   Country Flag Badges (Offline Vector SVG + Auto GeoIP)
    ============================================================ */
 .node-flag {
   display: inline-flex;
@@ -2144,14 +2178,112 @@ body.ui-ready .pop-node-row {
   font-size: 14px;
   line-height: 1;
   flex-shrink: 0;
+  vertical-align: middle;
   font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
 }
 .node-flag.sm {
   font-size: 13px;
 }
+.node-flag.xs {
+  font-size: 11px;
+}
+.node-flag.inline {
+  margin-right: 4px;
+  vertical-align: -1.5px;
+}
 .node-flag.is-unknown {
   opacity: 0.55;
   font-size: 12px;
+}
+.flag-svg-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 12.75px;
+  border-radius: 2.5px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--surface-subtle);
+  box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, 0.12);
+}
+.flag-svg-wrap::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .flag-svg-wrap::after {
+    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.22);
+  }
+}
+:root[data-theme="dark"] .flag-svg-wrap::after {
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.22);
+}
+.flag-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.flag-code-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 12.75px;
+  border-radius: 2.5px;
+  font: 700 8.5px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+  background: var(--pill-bg);
+  border: 0.5px solid var(--border-strong);
+  flex-shrink: 0;
+}
+.node-flag.sm .flag-svg-wrap,
+.node-flag.sm .flag-code-badge {
+  width: 15px;
+  height: 11.25px;
+  border-radius: 2px;
+}
+.node-flag.sm .flag-code-badge {
+  font-size: 7.5px;
+}
+.node-flag.xs .flag-svg-wrap,
+.node-flag.xs .flag-code-badge {
+  width: 13px;
+  height: 9.75px;
+  border-radius: 2px;
+}
+.node-flag.xs .flag-code-badge {
+  font-size: 7px;
+}
+.row-flag .flag-svg-wrap,
+.row-flag .flag-code-badge {
+  width: 21px;
+  height: 15.75px;
+  border-radius: 3px;
+}
+.row-flag .flag-code-badge {
+  font-size: 9.5px;
+}
+.country-item-flag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+}
+.country-item-flag .flag-svg-wrap,
+.country-item-flag .flag-code-badge {
+  width: 22px;
+  height: 16.5px;
+  border-radius: 3px;
+}
+.country-item-flag .flag-code-badge {
+  font-size: 9.5px;
 }
 .row-flag {
   position: relative;

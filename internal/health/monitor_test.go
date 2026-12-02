@@ -517,3 +517,198 @@ func TestManualCountryOverrideAndGroupBoundRoutingOrder(t *testing.T) {
 		t.Fatalf("deleting group with identical effective queue must preserve manual pin n-us3, got %+v", epSt)
 	}
 }
+
+type fakeNetworkChecker struct {
+	mu             sync.RWMutex
+	localOnline    bool
+	localReason    string
+	internetOnline bool
+	internetReason string
+	osPathCalls    []bool
+	internetCalls  int
+}
+
+func (f *fakeNetworkChecker) HasLocalNetwork() (bool, string) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.localOnline {
+		return true, NetReasonOnline
+	}
+	r := f.localReason
+	if r == "" {
+		r = NetReasonNoInterface
+	}
+	return false, r
+}
+
+func (f *fakeNetworkChecker) CheckInternetReachable(_ context.Context) (bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.internetCalls++
+	if !f.localOnline {
+		r := f.localReason
+		if r == "" {
+			r = NetReasonNoInterface
+		}
+		return false, r
+	}
+	if f.internetOnline {
+		return true, NetReasonOnline
+	}
+	r := f.internetReason
+	if r == "" {
+		r = NetReasonNoInternet
+	}
+	return false, r
+}
+
+func (f *fakeNetworkChecker) SetOSPathOnline(online bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.osPathCalls = append(f.osPathCalls, online)
+	f.localOnline = online
+}
+
+func (f *fakeNetworkChecker) setState(localOK, internetOK bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localOnline = localOK
+	f.internetOnline = internetOK
+}
+
+func TestHostOfflineAndSleepWakeSuppressAllDownAlerts(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "US-NTT-1", Server: "1.1.1.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n2", Name: "US-NTT-2", Server: "2.2.2.2", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].Name = "US-NTT"
+	cfg.Endpoints[0].Port = 1666
+	cfg.Endpoints[0].NodeIDs = []string{"n1", "n2"}
+	cfg.Health.FailThreshold = 2
+	cfg.Health.RecoverThreshold = 1
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n1": true, "n2": true},
+		lat: map[string]int64{"n1": 35, "n2": 45},
+	}
+	switcher := &fakeSwitcher{selected: map[string]string{"ep-default": "n1"}}
+	disp := notify.NewDispatcher()
+	disp.SetSuppressOS(true)
+	nc := &fakeNetworkChecker{localOnline: true, internetOnline: true}
+
+	mon := NewMonitor(cfg, prober, switcher, disp)
+	mon.SetNetworkChecker(nc)
+	ctx := context.Background()
+
+	// Initial healthy state.
+	mon.ProbeAll(ctx)
+	if !mon.NetworkState().Online {
+		t.Fatalf("expected initial host network online")
+	}
+
+	countCritical := func() int {
+		n := 0
+		for _, ev := range disp.Events(50) {
+			if ev.Type == notify.TypeAllDown && ev.Severity == notify.SeverityCritical {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 1. User turns off Wi-Fi (no local interface/route) -> MUST NOT trigger AllDown or critical popup.
+	nc.setState(false, false)
+	prober.set("n1", false, 0)
+	prober.set("n2", false, 0)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	if ns := mon.NetworkState(); ns.Online || ns.Reason != NetReasonNoInterface {
+		t.Fatalf("expected offline no_interface, got %+v", ns)
+	}
+	if mon.EndpointStatuses()["ep-default"].AllDown || countCritical() != 0 {
+		t.Fatalf("Wi-Fi off must never trigger AllDown critical alert: ep=%+v crit=%d", mon.EndpointStatuses()["ep-default"], countCritical())
+	}
+
+	// 2. Wi-Fi connected to router/captive portal without internet -> MUST NOT trigger AllDown.
+	nc.setState(true, false)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	mon.ProbeAllWithMode(ctx, ProbeModeReal)
+	if ns := mon.NetworkState(); ns.Online || ns.Reason != NetReasonNoInternet {
+		t.Fatalf("expected offline no_internet, got %+v", ns)
+	}
+	if mon.EndpointStatuses()["ep-default"].AllDown || countCritical() != 0 {
+		t.Fatalf("host no-internet must never trigger AllDown critical alert: ep=%+v crit=%d", mon.EndpointStatuses()["ep-default"], countCritical())
+	}
+
+	// 3. Lid-close sleep + wake grace window suppresses transient failures even if internet check flips true early.
+	nc.setState(true, true)
+	mon.NotifySystemSleep()
+	mon.ProbeAll(ctx)
+	mon.NotifySystemWake(10 * time.Second)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	if mon.EndpointStatuses()["ep-default"].AllDown || countCritical() != 0 {
+		t.Fatalf("sleep/wake grace must suppress AllDown critical alert: ep=%+v crit=%d", mon.EndpointStatuses()["ep-default"], countCritical())
+	}
+
+	// First healthy probe clears wake grace and restores online immediately.
+	prober.set("n1", true, 30)
+	mon.ProbeAll(ctx)
+	if ns := mon.NetworkState(); !ns.Online || ns.Reason != NetReasonOnline {
+		t.Fatalf("expected online after healthy probe post-wake, got %+v", ns)
+	}
+
+	// 4. Genuine node outage while host internet IS reachable -> MUST trigger critical AllDown alert!
+	prober.set("n1", false, 0)
+	prober.set("n2", false, 0)
+	mon.ProbeAll(ctx)
+	mon.ProbeAll(ctx)
+	if !mon.EndpointStatuses()["ep-default"].AllDown || countCritical() != 1 {
+		t.Fatalf("real all-nodes outage while online must trigger 1 critical alert: ep=%+v crit=%d", mon.EndpointStatuses()["ep-default"], countCritical())
+	}
+}
+
+func TestSystemNetworkCheckerDirectProbesAndCaptivePortalRejection(t *testing.T) {
+	portalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://192.168.1.1/login", http.StatusFound)
+	}))
+	defer portalSrv.Close()
+
+	ok204Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ok204Srv.Close()
+
+	// Captive portal redirect alone must be treated as offline.
+	nc := NewSystemNetworkChecker()
+	nc.routeCheckFn = func() bool { return true }
+	nc.probeTimeout = time.Second
+	nc.internetChecks = []ConnectivityProbe{
+		{URL: portalSrv.URL, ExpectStatus: http.StatusNoContent},
+	}
+	if ok, reason := nc.CheckInternetReachable(context.Background()); ok || reason != NetReasonNoInternet {
+		t.Fatalf("expected captive portal redirect to be treated as offline, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Valid 204 direct endpoint proves host internet reachability.
+	nc.ResetCache()
+	nc.internetChecks = []ConnectivityProbe{
+		{URL: portalSrv.URL, ExpectStatus: http.StatusNoContent},
+		{URL: ok204Srv.URL, ExpectStatus: http.StatusNoContent},
+	}
+	if ok, reason := nc.CheckInternetReachable(context.Background()); !ok || reason != NetReasonOnline {
+		t.Fatalf("expected valid 204 endpoint to report online, got ok=%v reason=%q", ok, reason)
+	}
+
+	// OS path monitor reporting offline immediately short-circuits without network requests.
+	nc.SetOSPathOnline(false)
+	if ok, reason := nc.HasLocalNetwork(); ok || reason != NetReasonNoInterface {
+		t.Fatalf("expected OS path offline -> no_interface, got ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := nc.CheckInternetReachable(context.Background()); ok || reason != NetReasonNoInterface {
+		t.Fatalf("expected OS path offline to short-circuit internet check, got ok=%v reason=%q", ok, reason)
+	}
+}

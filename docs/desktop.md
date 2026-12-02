@@ -5,8 +5,8 @@
 ## 一、macOS 桌面应用（Magpie 风格菜单栏吸附）
 
 ### 1. 系统安装包选择
-- **Apple Silicon M 系列芯片（M1 / M2 / M3 / M4+ · 首选最高效率）**：直接安装纯原生单架构 `HS-PRX-1.8.0-macos-arm64.dmg`（主程序与内置 `sing-box` 均为纯 `arm64`，无 `x86_64` 冗余切片，体积减半、启动与常驻效率最高）。
-- **Intel Mac**：安装纯原生 `HS-PRX-1.8.0-macos-amd64.dmg`。
+- **Apple Silicon M 系列芯片（M1 / M2 / M3 / M4+ · 首选最高效率）**：直接安装纯原生单架构 `HS-PRX-1.8.1-macos-arm64.dmg`（主程序与内置 `sing-box` 均为纯 `arm64`，无 `x86_64` 冗余切片，体积减半、启动与常驻效率最高）。
+- **Intel Mac**：安装纯原生 `HS-PRX-1.8.1-macos-amd64.dmg`。
 - **跨架构 / 一键含命令行**：另提供通用版 `.dmg` 与 `.pkg`（一键安装 `/Applications/HS-PRX.app` 并自动链接 `/usr/local/bin/hs-prx`），详见 [安装与卸载指南](install.md)。
 
 ### 2. 顶部菜单栏吸附与状态栏隐藏（Magpie 风格双视图）
@@ -17,8 +17,10 @@
   - 支持随时点击界面右上角按钮或在「设置 → 窗口、状态栏与开机自启」中切换为可自由缩放的**独立原生窗口**（共享同一 `WKWebView`，切换零重载、零断连）。
   - 支持独立控制 **隐藏程序坞（Dock）图标**、**隐藏顶部菜单栏图标**（开启时自动恢复程序坞图标并切回独立窗口，确保随时可重新打开）与 **隐藏界面顶部状态信息**。
 
-### 3. 原生系统通知与强提醒机制
+### 3. 原生系统通知、休眠断网防误报与强提醒机制
 - **macOS 原生通知中心（`UserNotifications.framework`）**：首次打开 `HS-PRX.app` 时自动请求 macOS 系统通知权限，并在 **系统设置 → 通知** 中显示 **HS-PRX** 条目；节点切换、DNS 故障切换与恢复均以原生前台/后台横幅推送（点击通知直接展开界面），全部节点故障时发送 `Time-Sensitive` 高优先级通知并同步触发原生 `NSAlert` 置顶强提醒弹窗。设置页实时显示通知授权状态并支持一键重新请求或直达系统通知设置。
+- **macOS 休眠唤醒与 Wi-Fi 状态实时感知**：桌面应用内置 `NSWorkspaceWillSleepNotification` / `NSWorkspaceDidWakeNotification` 休眠唤醒监听与 `Network.framework` (`NWPathMonitor`) 实时网络路径监测，并结合直连公网核验；笔记本合盖休眠、关闭 Wi-Fi、首次开机尚未连网或宽带断网期间自动暂停故障告警，界面展示温和的“等待网络连接”提示而不误弹全节点故障弹窗，联网恢复后自动重测恢复。
+- **离线矢量地区旗帜图标**：前端界面统一内置离线矢量 SVG 旗帜图标，同时对 macOS 原生菜单栏文本进行字体可用性检测与安全降级，彻底解决国行 macOS 隐藏中国台湾（`TW`）旗帜 Emoji 导致的图标空白问题。
 - **Linux 原生通知中心**：桌面版调用 Freedesktop `notify-send`（绑定 `HS-PRX` 应用图标与 `hs-prx.desktop` 入口）向 GNOME / KDE 系统通知中心发送通知，全部节点故障触发 `GtkMessageDialog` 置顶强弹窗。
 
 ### 4. 开机自动启动（自动弹窗获取权限）

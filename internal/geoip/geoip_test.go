@@ -19,6 +19,7 @@ func TestCountryFlagAndName(t *testing.T) {
 		{"us", "🇺🇸", "美国"},
 		{"JP", "🇯🇵", "日本"},
 		{"hk", "🇭🇰", "中国香港"},
+		{"tw", "🇹🇼", "中国台湾"},
 		{"SG", "🇸🇬", "新加坡"},
 		{"UK", "🇬🇧", "英国"},
 		{"DE", "🇩🇪", "德国"},
@@ -137,6 +138,10 @@ func TestCountryCatalogAndManualInfo(t *testing.T) {
 	info, ok := ManualInfo("uk")
 	if !ok || info.CountryCode != "GB" || info.Flag != "🇬🇧" || info.CountryName != "英国" || info.Source != SourceManual {
 		t.Fatalf("unexpected ManualInfo(uk): ok=%v info=%+v", ok, info)
+	}
+	infoTW, okTW := ManualInfo("tw")
+	if !okTW || infoTW.CountryCode != "TW" || infoTW.Flag != "🇹🇼" || infoTW.CountryName != "中国台湾" || infoTW.Source != SourceManual {
+		t.Fatalf("unexpected ManualInfo(tw): ok=%v info=%+v", okTW, infoTW)
 	}
 	if _, ok := ManualInfo("XX"); ok {
 		t.Fatalf("expected reserved code XX to be rejected")

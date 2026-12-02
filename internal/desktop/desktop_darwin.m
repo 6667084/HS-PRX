@@ -1,6 +1,8 @@
 //go:build darwin && desktop
 
 #import <Cocoa/Cocoa.h>
+#import <CoreText/CoreText.h>
+#import <Network/Network.h>
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #include <stdatomic.h>
@@ -9,7 +11,70 @@ extern void hsPrxDarwinSetRoutingMode(char *mode);
 extern void hsPrxDarwinProbeNow(void);
 extern void hsPrxDarwinUpdateDesktop(int popoverMode, int hideDockIcon, int hideMenuBarIcon);
 extern void hsPrxDarwinOnNotifyPermChanged(void);
+extern void hsPrxDarwinOnSystemSleep(void);
+extern void hsPrxDarwinOnSystemWake(void);
+extern void hsPrxDarwinOnNetworkPathChanged(int online);
 extern void hsPrxDarwinOnQuit(void);
+
+// Detect whether the host macOS Apple Color Emoji font renders the TW flag emoji in color
+// (China mainland macOS devices hide the glyph, rendering blank or monochrome missing boxes).
+static BOOL hsPrxSystemSupportsTWFlagEmoji(void) {
+    static dispatch_once_t onceToken;
+    static BOOL supported = YES;
+    dispatch_once(&onceToken, ^{
+        const int sz = 20;
+        uint8_t pixels[sz * sz * 4];
+        memset(pixels, 0, sizeof(pixels));
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) {
+            supported = NO;
+            return;
+        }
+        CGContextRef ctx = CGBitmapContextCreate(pixels, sz, sz, 8, sz * 4, cs,
+                                                 kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            supported = NO;
+            return;
+        }
+        NSFont *font = [NSFont fontWithName:@"Apple Color Emoji" size:16.0] ?: [NSFont systemFontOfSize:16.0];
+        NSDictionary *attrs = @{ NSFontAttributeName: font };
+        NSAttributedString *astr = [[NSAttributedString alloc] initWithString:@"\U0001F1F9\U0001F1FC" attributes:attrs];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)astr);
+        if (line) {
+            CGContextSetTextPosition(ctx, 1.0, 3.0);
+            CTLineDraw(line, ctx);
+            CFRelease(line);
+        }
+        CGContextRelease(ctx);
+
+        int coloredPixels = 0;
+        for (int i = 0; i < sz * sz; i++) {
+            uint8_t r = pixels[i * 4 + 0];
+            uint8_t g = pixels[i * 4 + 1];
+            uint8_t b = pixels[i * 4 + 2];
+            uint8_t a = pixels[i * 4 + 3];
+            if (a > 32) {
+                int drg = r > g ? r - g : g - r;
+                int dgb = g > b ? g - b : b - g;
+                int drb = r > b ? r - b : b - r;
+                if (drg > 18 || dgb > 18 || drb > 18) {
+                    coloredPixels++;
+                }
+            }
+        }
+        supported = (coloredPixels >= 12);
+    });
+    return supported;
+}
+
+static NSString *hsPrxSanitizeNativeTrayText(NSString *text) {
+    if (text.length == 0) return @"";
+    if (!hsPrxSystemSupportsTWFlagEmoji()) {
+        return [text stringByReplacingOccurrencesOfString:@"\U0001F1F9\U0001F1FC" withString:@"[TW]"];
+    }
+    return text;
+}
 
 // Notification authorization status shared with Go:
 // -1 = unsupported (non-.app bare binary)
@@ -131,6 +196,8 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @property (strong, nonatomic) NSStatusItem *statusItem;
 @property (strong, nonatomic) id globalMouseMonitor;
 @property (strong, nonatomic) id localKeyMonitor;
+@property (strong, nonatomic) nw_path_monitor_t pathMonitor;
+@property (strong, nonatomic) dispatch_queue_t pathQueue;
 
 @property (copy, nonatomic) NSString *initialURL;
 @property (copy, nonatomic) NSString *windowTitle;
@@ -377,6 +444,19 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
                                                  name:NSApplicationDidResignActiveNotification
                                                object:nil];
 
+    // Observe macOS lid-close sleep / wake & real-time Wi-Fi/NIC path transitions so offline
+    // states and wake recovery windows never trigger false "All Nodes Down" alerts.
+    NSNotificationCenter *wsNC = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wsNC addObserver:self
+             selector:@selector(onSystemWillSleep:)
+                 name:NSWorkspaceWillSleepNotification
+               object:nil];
+    [wsNC addObserver:self
+             selector:@selector(onSystemDidWake:)
+                 name:NSWorkspaceDidWakeNotification
+               object:nil];
+    [self startNetworkPathMonitor];
+
     if (!self.startMinimized) {
         if (self.popoverMode && !self.hideMenuBarIcon) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -390,10 +470,52 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     }
 }
 
+- (void)startNetworkPathMonitor {
+    [self stopNetworkPathMonitor];
+    if (@available(macOS 10.14, *)) {
+        nw_path_monitor_t monitor = nw_path_monitor_create();
+        if (!monitor) return;
+        dispatch_queue_t q = dispatch_queue_create("com.hsprx.netpath", DISPATCH_QUEUE_SERIAL);
+        self.pathQueue = q;
+        self.pathMonitor = monitor;
+        nw_path_monitor_set_queue(monitor, q);
+        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+            nw_path_status_t st = nw_path_get_status(path);
+            int online = (st == nw_path_status_satisfied) ? 1 : 0;
+            hsPrxDarwinOnNetworkPathChanged(online);
+        });
+        nw_path_monitor_start(monitor);
+    }
+}
+
+- (void)stopNetworkPathMonitor {
+    if (@available(macOS 10.14, *)) {
+        if (self.pathMonitor) {
+            nw_path_monitor_cancel(self.pathMonitor);
+            self.pathMonitor = nil;
+        }
+        self.pathQueue = nil;
+    }
+}
+
+- (void)onSystemWillSleep:(NSNotification *)notification {
+    if (!self.quitting) {
+        hsPrxDarwinOnSystemSleep();
+    }
+}
+
+- (void)onSystemDidWake:(NSNotification *)notification {
+    if (!self.quitting) {
+        hsPrxDarwinOnSystemWake();
+    }
+}
+
 - (void)dealloc {
+    [self stopNetworkPathMonitor];
     [self removePopoverMonitors];
     [self.popoverWebView.configuration.userContentController removeScriptMessageHandlerForName:@"hsprx"];
     [self.windowWebView.configuration.userContentController removeScriptMessageHandlerForName:@"hsprx"];
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -588,7 +710,8 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     if (!self.statusItem.button) return;
     NSMenu *menu = [[NSMenu alloc] init];
 
-    NSArray<NSString *> *rows = [self.trayLines componentsSeparatedByString:@"\n"];
+    NSString *safeLines = hsPrxSanitizeNativeTrayText(self.trayLines);
+    NSArray<NSString *> *rows = [safeLines componentsSeparatedByString:@"\n"];
     for (NSString *row in rows) {
         if (row.length == 0) continue;
         NSMenuItem *info = [[NSMenuItem alloc] initWithTitle:row action:nil keyEquivalent:@""];
@@ -739,6 +862,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 - (void)applicationWillTerminate:(NSNotification *)notification {
     if (!self.quitting) {
         self.quitting = YES;
+        [self stopNetworkPathMonitor];
         [self removePopoverMonitors];
         hsPrxDarwinOnQuit();
     }
@@ -773,6 +897,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 - (void)quitApp:(id)sender {
     if (self.quitting) return;
     self.quitting = YES;
+    [self stopNetworkPathMonitor];
     if (self.alertOpen) {
         [NSApp abortModal];
     }
@@ -806,7 +931,8 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     if (self.statusItem && self.statusItem.button) {
         self.statusItem.button.image = hsPrxCreateStatusBarImage(self.trayBadge);
         self.statusItem.button.title = @"";
-        self.statusItem.button.toolTip = [NSString stringWithFormat:@"%@\n点击展开界面 · 右键打开快捷菜单", self.trayLines];
+        NSString *safeLines = hsPrxSanitizeNativeTrayText(self.trayLines);
+        self.statusItem.button.toolTip = [NSString stringWithFormat:@"%@\n点击展开界面 · 右键打开快捷菜单", safeLines];
     }
 
     BOOL wasPopoverOpen = self.popover.isShown;

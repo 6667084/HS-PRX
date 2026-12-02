@@ -56,11 +56,12 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 - `healthy` → 单次失败置为 `degraded`；连续失败达 `fail_threshold` 置为 `down`。
 - `down` → 滞回保护：必须连续成功达 `recover_threshold`（默认 `2`）才恢复为 `healthy`，防止抖动节点反复切回。
 
-### 端口切换与自动恢复
+### 端口切换、本机断网防误报与自动恢复
 
-1. **毫秒级故障转移**：当前活跃节点进入 `down` 后，按队列顺序查找下一个可用节点（优先 `healthy`），通过 `sing-box` Clash API `PUT /proxies/pool-<id>` 实时热切，不重启内核、不中断端口连接，并发送**系统通知**。
-2. **全节点故障强提醒**：若端口绑定的全部节点均处于 `down`，标记端口为 `all_down`（同一次故障周期仅弹窗一次，不刷屏），弹出**系统置顶强提醒对话框**（macOS `NSAlert` / `osascript`，Linux `GtkMessageDialog` / `zenity`），并同步推送界面红色告警栏、SSE 事件流、日志与可选 Webhook。
-3. **高优先级自动恢复**：开启 `auto_recover`（默认开启）时，只要队列中更高优先级的节点恢复为 `healthy`，立即自动切回并发送恢复通知。
+1. **本机网络与休眠唤醒防误报**：在记录全部节点失败或触发全节点故障强提醒前，监控器依次执行三层核验——① 本机网卡与内核默认路由快速零流量检测（以及 macOS 原生 `NWPathMonitor` 路径事件）；② `NSWorkspaceWillSleep/DidWake` 系统休眠/唤醒通知与挂钟/单调钟双时钟跳变检测（自动开启唤醒与开机启动宽限期）；③ 绕过任何代理（`Proxy: nil`）并发直连多源公网连通性核验（拒绝 Captive Portal 302 劫持）。若确认为本机未连 Wi-Fi、路由器断网或休眠恢复中，自动将 `host_network.online` 置为 `false`、暂停故障累计并抑制全部节点故障弹窗，恢复联网后自动重测恢复。
+2. **毫秒级故障转移**：当前活跃节点进入 `down` 后，按队列顺序查找下一个可用节点（优先 `healthy`），通过 `sing-box` Clash API `PUT /proxies/pool-<id>` 实时热切，不重启内核、不中断端口连接，并发送**系统通知**。
+3. **全节点故障强提醒**：仅在本机公网可达且端口绑定的全部节点均处于 `down` 时，标记端口为 `all_down`（同一次故障周期仅弹窗一次，不刷屏），弹出**系统置顶强提醒对话框**（macOS `NSAlert` / `osascript`，Linux `GtkMessageDialog` / `zenity`），并同步推送界面红色告警栏、SSE 事件流、日志与可选 Webhook。
+4. **高优先级自动恢复**：开启 `auto_recover`（默认开启）时，只要队列中更高优先级的节点恢复为 `healthy`，立即自动切回并发送恢复通知。
 
 ---
 

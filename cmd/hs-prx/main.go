@@ -457,6 +457,9 @@ func cmdStatus(ctx *cliContext) int {
 		}
 		fmt.Printf("HS-PRX v%s | core: %s | routing: %s | remote_dns: %v\n",
 			snap.Version, coreStr, snap.Routing.Mode, snap.Core.RemoteDNSEnabled)
+		if !snap.HostNetwork.Online && snap.HostNetwork.Reason != "" {
+			fmt.Printf("HOST NETWORK: offline (%s) - %s\n", snap.HostNetwork.Reason, snap.HostNetwork.Message)
+		}
 		if len(snap.CriticalDown) > 0 {
 			fmt.Printf("CRITICAL ALL DOWN: %s\n", strings.Join(snap.CriticalDown, ", "))
 		}

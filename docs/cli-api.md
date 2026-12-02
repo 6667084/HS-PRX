@@ -56,9 +56,10 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `POST /api/auth/login` / `POST /api/auth/logout` | 使用账号密码（或令牌）登录签发 `HttpOnly` 会话 Cookie（含单 IP 防暴力破解限流），或退出并吊销当前会话 |
 | `PUT /api/auth/credentials` | 校验当前密码（或 CLI 令牌）后在线修改 Web 管理账号与密码，并自动使其他浏览器旧会话失效 |
 | `PUT /api/web` | 实时开关外部浏览器 Web 管理界面（`{"enabled":true\|false}`；关闭时自动吊销外部浏览器登录会话，不影响原生桌面端与命令行） |
-| `GET /api/status` | 聚合运行快照（内核、端口、节点真实延迟与 TCP Ping、分流、窗口配置、更新状态与告警事件） |
+| `GET /api/status` | 聚合运行快照（内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、窗口配置、更新状态与告警事件） |
 | `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效） |
 | `GET /api/desktop` / `PUT /api/desktop` | 读写窗口与状态栏设置（`popover_mode`、`hide_dock_icon`、`hide_menu_bar_icon`、`hide_status_bar`） |
+| `POST /api/desktop/power-network` | 供本地桌面客户端上报系统休眠/唤醒与网络路径切换事件（`sleep\|wake\|network_online\|network_offline`，外部 Web 拒绝访问） |
 | `GET /api/geo/countries` | 获取完整 ISO 3166-1 alpha-2 国家/地区代码目录（含国旗、中英文名与常用地区标识） |
 | `GET /api/groups` / `POST /api/groups` / `PUT /api/groups/{id}` / `DELETE /api/groups/{id}` | 节点分组增删改查（删除分组仅移回未分组并无缝保留端口路由） |
 | `POST /api/groups/reorder` | 原子调整节点分组排列顺序（`{"group_ids":["grp-2","grp-1"]}`） |

@@ -59,17 +59,17 @@
 
 前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 下载对应系统的原生安装包（所有安装包均附带 `SHA256SUMS.txt` 校验文件，并内置 `sing-box` 内核与默认规则集）：
 
-> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.8.0-macos-arm64.dmg`** —— 主程序与内置 `sing-box` 均为纯原生 `arm64` 单架构二进制，不含 x86_64 冗余切片、零 Rosetta 2、体积减半，冷启动与常驻运行效率最高。
+> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.8.1-macos-arm64.dmg`** —— 主程序与内置 `sing-box` 均为纯原生 `arm64` 单架构二进制，不含 x86_64 冗余切片、零 Rosetta 2、体积减半，冷启动与常驻运行效率最高。
 
 | 系统与硬件 | 推荐安装包 | 说明 |
 |---|---|---|
-| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.8.0-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
-| **macOS · Intel 芯片** | `HS-PRX-1.8.0-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
-| **macOS · 通用版 / 一键含命令行** | `HS-PRX-1.8.0-macos-universal.dmg` / `.pkg` | 跨架构分发用通用包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
-| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.8.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 内置内核与规则 + 桌面图标 + 命令行 + systemd 服务 |
-| **Debian / Ubuntu 服务器版** | `hs-prx_1.8.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖 + 内置内核与规则 + systemd 服务，适合云服务器与无头环境 |
-| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.8.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含内置内核与规则、应用菜单入口、图标与 systemd 服务） |
-| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.8.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，含内置内核与规则，零图形库依赖 |
+| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.8.1-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
+| **macOS · Intel 芯片** | `HS-PRX-1.8.1-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，内置 `sing-box` 与规则集，拖入「应用程序」即用 |
+| **macOS · 通用版 / 一键含命令行** | `HS-PRX-1.8.1-macos-universal.dmg` / `.pkg` | 跨架构分发用通用包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
+| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.8.1_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 内置内核与规则 + 桌面图标 + 命令行 + systemd 服务 |
+| **Debian / Ubuntu 服务器版** | `hs-prx_1.8.1_amd64.deb` / `arm64.deb` | 纯静态零图形依赖 + 内置内核与规则 + systemd 服务，适合云服务器与无头环境 |
+| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.8.1-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含内置内核与规则、应用菜单入口、图标与 systemd 服务） |
+| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.8.1-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，含内置内核与规则，零图形库依赖 |
 
 > 详细安装步骤、旧版本升级方式、macOS 首次放行说明、校验与卸载方法请参阅 **[安装与卸载指南](docs/install.md)**。
 
@@ -88,10 +88,10 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 | 模块 | 能力说明 |
 |---|---|
 | **Magpie 风格菜单栏吸附与状态栏控制** | 默认隐藏程序坞图标、常驻顶部菜单栏，左键点击图标直接下拉展开完整界面，右键弹出快捷菜单；支持一键弹出为独立窗口，也支持按需隐藏程序坞、顶部菜单栏图标或界面顶栏状态信息（含防失联保护）。 |
-| **AnyTLS 协议全面接入** | 支持 `anytls://` 链接批量粘贴、Base64 / Clash YAML / 在线订阅地址导入及手动配置（SNI、ALPN、uTLS 指纹、跳过证书校验、会话复用参数）。 |
+| **AnyTLS 协议全面接入与离线矢量地区图标** | 支持 `anytls://` 链接批量粘贴、Base64 / Clash YAML / 在线订阅地址导入、节点分组与手动/自动 GeoIP 归属地识别；前端内置离线矢量 SVG 旗帜图标，在国行 macOS（含中国台湾 `TW` 节点）、Linux 与 Windows 浏览器中均稳定清晰显示，无缺失空白。 |
 | **真实延迟 + TCP Ping 双测速** | 并发实测每个节点的端到端**真实代理延迟**（经 AnyTLS 节点请求探测地址）与直连服务器的 **TCP Ping 握手延迟**，快速区分链路问题与认证/TLS 问题。 |
 | **多端口独立代理与认证** | 开箱自带 `127.0.0.1:23333` 混合端口（同时支持 HTTP 与 SOCKS5），可任意新增多端口（混合 / HTTP / SOCKS5）、切换本机或 `0.0.0.0` 局域网监听、开启账号密码认证与行内一键启停。 |
-| **故障转移 + 自动恢复 + 强提醒弹窗** | 每个端口绑定有序节点队列（如 `#1 香港 → #2 日本 → #3 新加坡`）：主节点异常时毫秒级热切至下一节点、端口不中断；高优先级节点恢复后自动切回；切换/恢复发系统通知，**全部节点故障时弹出系统置顶强提醒弹窗**（无桌面自动降级为界面告警、日志与 Webhook）。 |
+| **故障转移 + 自动恢复 + 断网防误报强提醒** | 每个端口绑定有序节点队列（如 `#1 香港 → #2 日本 → #3 新加坡`）：主节点异常时毫秒级热切至下一节点、端口不中断；高优先级节点恢复后自动切回；支持本机路由 / 直连公网连通性核验与 macOS 休眠唤醒 / `NWPathMonitor` 感知，**本机断网、关闭 Wi-Fi 或合盖休眠唤醒期间绝不误报为节点故障**，仅在排除本机断网后的真实全节点故障时弹出系统置顶强提醒弹窗（无桌面自动降级为界面告警、日志与 Webhook）。 |
 | **智能三模式分流** | 支持 **绕过中国大陆（默认）**、**白名单**、**黑名单** 三种模式与 `domain:`、`full:`、`keyword:`、`regexp:`、IP/CIDR 规则；所有模式下未匹配流量一律默认走代理。 |
 | **全链路多厂商加密 DNS 防泄露与提速** | 内置 Cloudflare (`1.1.1.1`) / Google (`8.8.8.8`) / Quad9 (`9.9.9.9`) / AdGuard (`94.140.14.14`) 4 家纯 IP DoH 候选池（支持新增 `h3://`/`tls://`/`https://`），全部经活跃代理出口加密解析；支持经代理测速全部厂商与一键优选最快厂商，主厂商连续异常自动故障切换，默认开启 RFC 8767 乐观缓存（8192 条 · 0ms 命中），彻底兼顾稳定性、防泄露与访问速度。 |
 | **原生系统通知与强提醒弹窗** | macOS 调用原生 `UserNotifications` 框架（首次启动自动弹出系统通知权限授权、支持前台横幅与 Time-Sensitive 紧急通知、全节点故障同步弹出 `NSAlert` 强提醒）；Linux 调用 Freedesktop 原生通知中心（`notify-send` 绑定桌面图标与入口）；设置页实时展示通知权限状态并可一键请求授权或直达系统通知设置。 |
@@ -146,7 +146,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 ### 方式一：图形桌面端（推荐）
 
 1. **安装并启动（开箱即用）**：
-   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.8.0-macos-arm64.dmg`**，拖入「应用程序」打开（Intel Mac 下载 `amd64.dmg`）。
+   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.8.1-macos-arm64.dmg`**，拖入「应用程序」打开（Intel Mac 下载 `amd64.dmg`）。
    - **Linux**：安装 `.deb` 或 `.rpm` 桌面包，从应用菜单启动 **HS-PRX**（或终端执行 `hs-prx`）。
    - 启动后图标吸附在顶部菜单栏，**点击顶部图标即可直接展开完整界面**；程序已内置 `sing-box` 内核与 3 套 `.srs` 规则集，无需先下载即可直接运行。
 2. **导入节点并测速**：切到 **节点** 页 → 点击 **导入链接 / 订阅** → 粘贴一个或多个 `anytls://...` 链接 → 选择绑定到 `默认端口 (:23333)` → 点击 **立即导入** → 点击 **全部测速** 同时查看每个节点的**真实延迟**与 **TCP Ping**。节点连通后会自动检查并保持内核与规则集最新。

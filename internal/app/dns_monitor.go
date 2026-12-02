@@ -139,6 +139,9 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	if e.isShuttingDown() {
 		return
 	}
+	if !e.monitor.NetworkState().Online {
+		return
+	}
 	cfg := e.Config()
 	if !cfg.DNS.AutoFailover {
 		return

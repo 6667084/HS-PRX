@@ -396,12 +396,18 @@ type Monitor struct {
 	prober       Prober
 	switcher     Switcher
 	notifier     *notify.Dispatcher
+	netChecker   NetworkChecker
+	network      NetworkState
+	systemSleep  bool
+	wakeGraceEnd time.Time
+	startupGrace time.Time
 	nodes        map[string]*NodeStatus
 	endpoints    map[string]*EndpointStatus
 	onStateDelta func()
 	paused       bool
 	progress     ProbeProgress
 
+	wakeSignal  chan struct{}
 	loopMu      sync.Mutex
 	loopCancel  context.CancelFunc
 	probeMu     sync.Mutex
@@ -422,13 +428,226 @@ func NewMonitor(cfg config.Config, prober Prober, switcher Switcher, notifier *n
 		prober:      prober,
 		switcher:    switcher,
 		notifier:    notifier,
+		network:     NetworkState{Online: true},
 		nodes:       map[string]*NodeStatus{},
 		endpoints:   map[string]*EndpointStatus{},
+		wakeSignal:  make(chan struct{}, 1),
 		geoSem:      make(chan struct{}, 4),
 		geoInFlight: map[string]bool{},
 	}
 	m.UpdateConfig(cfg)
 	return m
+}
+
+// SetNetworkChecker attaches a local network / direct internet reachability checker so
+// host Wi-Fi disconnects, ISP outages, and sleep/wake transitions never trigger false node-down alerts.
+func (m *Monitor) SetNetworkChecker(nc NetworkChecker) {
+	m.mu.Lock()
+	m.netChecker = nc
+	m.mu.Unlock()
+}
+
+// NetworkState returns the latest observed host network connectivity state.
+func (m *Monitor) NetworkState() NetworkState {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.network
+}
+
+func (m *Monitor) triggerWakeSignal() {
+	select {
+	case m.wakeSignal <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Monitor) resetPendingFailuresLocked() {
+	for _, st := range m.nodes {
+		if st == nil {
+			continue
+		}
+		if st.Status != StatusDown {
+			st.ConsecutiveFails = 0
+		}
+	}
+}
+
+func (m *Monitor) markHostOffline(reason string) bool {
+	if reason == "" {
+		reason = NetReasonNoInternet
+	}
+	m.mu.Lock()
+	changed := m.network.Online || m.network.Reason != reason
+	m.network = NetworkState{
+		Online:    false,
+		Reason:    reason,
+		Message:   NetworkMessage(reason),
+		UpdatedAt: time.Now(),
+	}
+	m.resetPendingFailuresLocked()
+	m.mu.Unlock()
+	return changed
+}
+
+func (m *Monitor) markHostOnline() bool {
+	m.mu.Lock()
+	changed := !m.network.Online || m.network.Reason != NetReasonOnline
+	m.network = NetworkState{
+		Online:    true,
+		Reason:    NetReasonOnline,
+		Message:   "",
+		UpdatedAt: time.Now(),
+	}
+	m.systemSleep = false
+	m.wakeGraceEnd = time.Time{}
+	m.startupGrace = time.Time{}
+	m.mu.Unlock()
+	return changed
+}
+
+func (m *Monitor) isSystemSleeping() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.systemSleep
+}
+
+func (m *Monitor) inWakeOrStartupGrace() bool {
+	now := time.Now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return now.Before(m.wakeGraceEnd) || now.Before(m.startupGrace)
+}
+
+func (m *Monitor) getNetChecker() NetworkChecker {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.netChecker
+}
+
+// NotifySystemSleep pauses fault accumulation when the host is about to sleep (e.g. macOS lid close).
+func (m *Monitor) NotifySystemSleep() {
+	m.mu.Lock()
+	m.systemSleep = true
+	m.network = NetworkState{
+		Online:    false,
+		Reason:    NetReasonSystemSleep,
+		Message:   NetworkMessage(NetReasonSystemSleep),
+		UpdatedAt: time.Now(),
+	}
+	m.resetPendingFailuresLocked()
+	m.mu.Unlock()
+	m.fireDelta()
+}
+
+// NotifySystemWake ends sleep mode, opens a grace window for Wi-Fi / DHCP / route recovery,
+// and nudges the monitor loop to re-verify connectivity once the network settles.
+func (m *Monitor) NotifySystemWake(grace time.Duration) {
+	if grace <= 0 {
+		grace = 15 * time.Second
+	}
+	nc := m.getNetChecker()
+	if resetter, ok := nc.(interface{ ResetCache() }); ok {
+		resetter.ResetCache()
+	}
+
+	now := time.Now()
+	m.mu.Lock()
+	m.systemSleep = false
+	if end := now.Add(grace); end.After(m.wakeGraceEnd) {
+		m.wakeGraceEnd = end
+	}
+	m.network = NetworkState{
+		Online:    false,
+		Reason:    NetReasonSystemWake,
+		Message:   NetworkMessage(NetReasonSystemWake),
+		UpdatedAt: now,
+	}
+	m.resetPendingFailuresLocked()
+	m.mu.Unlock()
+
+	m.fireDelta()
+	m.triggerWakeSignal()
+}
+
+// NotifyNetworkPathChanged propagates real-time OS network path events (e.g. macOS NWPathMonitor).
+func (m *Monitor) NotifyNetworkPathChanged(online bool) {
+	nc := m.getNetChecker()
+	if updater, ok := nc.(interface{ SetOSPathOnline(bool) }); ok {
+		updater.SetOSPathOnline(online)
+	}
+
+	if !online {
+		changed := m.markHostOffline(NetReasonNoInterface)
+		if changed {
+			m.fireDelta()
+		}
+		return
+	}
+
+	now := time.Now()
+	m.mu.Lock()
+	wasOffline := !m.network.Online
+	m.systemSleep = false
+	// Brief settle window while Wi-Fi finishes DHCP/DNS/route convergence; cleared immediately on first healthy probe.
+	if end := now.Add(8 * time.Second); end.After(m.wakeGraceEnd) {
+		m.wakeGraceEnd = end
+	}
+	m.resetPendingFailuresLocked()
+	m.mu.Unlock()
+
+	if wasOffline {
+		m.triggerWakeSignal()
+		m.fireDelta()
+	}
+}
+
+// shouldSuppressFaultsAfterAllFailed checks whether an all-failed probe batch is actually caused
+// by local host disconnection, sleep, or wake/startup network convergence rather than proxy node outages.
+func (m *Monitor) shouldSuppressFaultsAfterAllFailed(ctx context.Context) bool {
+	if m.isSystemSleeping() {
+		return true
+	}
+	nc := m.getNetChecker()
+	inGrace := m.inWakeOrStartupGrace()
+	if nc != nil {
+		if online, reason := nc.CheckInternetReachable(ctx); !online {
+			if m.markHostOffline(reason) {
+				m.fireDelta()
+			}
+			return true
+		}
+		// Host internet IS reachable. During an explicit sleep/wake/startup grace window,
+		// still avoid counting transient first-second failures while sing-box sockets recover.
+		if inGrace {
+			return true
+		}
+		if m.markHostOnline() {
+			m.fireDelta()
+		}
+		return false
+	}
+	return inGrace
+}
+
+// shouldSuppressAllDown acts as the final safety gate before marking any endpoint AllDown
+// and triggering critical OS popups/notifications.
+func (m *Monitor) shouldSuppressAllDown(ctx context.Context) bool {
+	if m.isSystemSleeping() || m.inWakeOrStartupGrace() {
+		return true
+	}
+	nc := m.getNetChecker()
+	if nc != nil {
+		if online, reason := nc.CheckInternetReachable(ctx); !online {
+			if m.markHostOffline(reason) {
+				m.fireDelta()
+			}
+			return true
+		}
+		if m.markHostOnline() {
+			m.fireDelta()
+		}
+	}
+	return !m.NetworkState().Online
 }
 
 // SetGeoCache attaches a persistent GeoIP cache and pre-populates known node country flags immediately.
@@ -849,6 +1068,16 @@ func (m *Monitor) Start(ctx context.Context) {
 	m.geoCtx, m.geoCancel = context.WithCancel(runCtx)
 	m.geoMu.Unlock()
 
+	// Give boot / login Wi-Fi association a startup grace window when host network checking is enabled
+	// (cleared immediately as soon as any node probe succeeds).
+	if m.getNetChecker() != nil {
+		m.mu.Lock()
+		if end := time.Now().Add(15 * time.Second); end.After(m.startupGrace) {
+			m.startupGrace = end
+		}
+		m.mu.Unlock()
+	}
+
 	go func() {
 		select {
 		case <-runCtx.Done():
@@ -856,32 +1085,69 @@ func (m *Monitor) Start(ctx context.Context) {
 		case <-time.After(400 * time.Millisecond):
 		}
 		m.ProbeAll(runCtx)
-		m.RefreshGeoForAll()
+		if m.NetworkState().Online {
+			m.RefreshGeoForAll()
+		}
 
-		lastTick := time.Now()
+		lastMono := time.Now()
+		lastWall := lastMono.Round(0)
 		for {
 			m.mu.RLock()
 			interval := time.Duration(m.cfg.Health.IntervalSec) * time.Second
+			isOfflineOrGrace := !m.network.Online || m.systemSleep || time.Now().Before(m.wakeGraceEnd) || time.Now().Before(m.startupGrace)
 			m.mu.RUnlock()
 			if interval < time.Second {
 				interval = 5 * time.Second
 			}
-			timer := time.NewTimer(interval)
+			waitDur := interval
+			if isOfflineOrGrace && waitDur > 3*time.Second {
+				waitDur = 3 * time.Second
+			}
+
+			timer := time.NewTimer(waitDur)
 			select {
 			case <-runCtx.Done():
 				timer.Stop()
 				return
-			case now := <-timer.C:
-				// Detect host sleep/wake clock jumps and wait a brief grace window for Wi-Fi/NIC recovery.
-				if now.Sub(lastTick) > interval*2+5*time.Second {
+			case <-m.wakeSignal:
+				timer.Stop()
+				// Brief settle delay after OS wake / Wi-Fi reconnect so DHCP & routing stabilize.
+				select {
+				case <-runCtx.Done():
+					return
+				case <-time.After(1500 * time.Millisecond):
+				}
+				lastMono = time.Now()
+				lastWall = lastMono.Round(0)
+				if !m.isSystemSleeping() {
+					m.ProbeAll(runCtx)
+					if m.NetworkState().Online {
+						m.RefreshGeoForAll()
+					}
+				}
+			case nowMono := <-timer.C:
+				nowWall := nowMono.Round(0)
+				wallDelta := nowWall.Sub(lastWall)
+				monoDelta := nowMono.Sub(lastMono)
+				// Detect host sleep/wake via BOTH wall clock (macOS suspends monotonic clocks during deep sleep!)
+				// and monotonic clock jumps, then grant a grace window for Wi-Fi/NIC recovery.
+				if wallDelta > waitDur+8*time.Second || wallDelta < -5*time.Second || monoDelta > waitDur*2+5*time.Second {
+					m.NotifySystemWake(15 * time.Second)
 					select {
 					case <-runCtx.Done():
 						return
-					case <-time.After(3 * time.Second):
+					case <-time.After(2 * time.Second):
 					}
 				}
-				lastTick = time.Now()
-				m.ProbeAll(runCtx)
+				lastMono = time.Now()
+				lastWall = lastMono.Round(0)
+				if !m.isSystemSleeping() {
+					wasOffline := !m.NetworkState().Online
+					m.ProbeAll(runCtx)
+					if wasOffline && m.NetworkState().Online {
+						m.RefreshGeoForAll()
+					}
+				}
 			}
 		}
 	}()
@@ -1073,8 +1339,24 @@ func (m *Monitor) ProbeNodeWithMode(ctx context.Context, nodeID, rawMode string)
 		if paused {
 			return m.snapshotNode(n.ID), ErrCoreNotRunning
 		}
+		if m.isSystemSleeping() {
+			return m.snapshotNode(n.ID), errors.New("系统休眠中，已暂停检测")
+		}
+		if nc := m.getNetChecker(); nc != nil {
+			if localOK, reason := nc.HasLocalNetwork(); !localOK {
+				if m.markHostOffline(reason) {
+					m.fireDelta()
+				}
+				return m.snapshotNode(n.ID), errors.New(NetworkMessage(reason))
+			}
+		}
 		realMS, realErr := m.prober.Probe(ctx, n.ID, cfg.Health.ProbeURL, timeout)
 		if isIgnorableProbeErr(ctx, realErr) {
+			return m.snapshotNode(n.ID), realErr
+		}
+		if realErr == nil {
+			m.markHostOnline()
+		} else if m.shouldSuppressFaultsAfterAllFailed(ctx) {
 			return m.snapshotNode(n.ID), realErr
 		}
 		m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
@@ -1114,9 +1396,15 @@ func (m *Monitor) ProbeNodeWithMode(ctx context.Context, nodeID, rawMode string)
 		if !paused {
 			realMS, realErr := m.prober.Probe(ctx, n.ID, cfg.Health.ProbeURL, timeout)
 			if !isIgnorableProbeErr(ctx, realErr) {
-				m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
-				m.evaluateEndpoints(ctx, gen)
-				realOK = realErr == nil
+				if realErr == nil {
+					m.markHostOnline()
+					m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
+					m.evaluateEndpoints(ctx, gen)
+					realOK = true
+				} else if !m.shouldSuppressFaultsAfterAllFailed(ctx) {
+					m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
+					m.evaluateEndpoints(ctx, gen)
+				}
 			}
 			if realErr != nil {
 				firstErr = realErr
@@ -1191,12 +1479,29 @@ func (m *Monitor) ProbeNodeWithMode(ctx context.Context, nodeID, rawMode string)
 		return NodeStatus{}, ErrCoreNotRunning
 	}
 
+	if m.isSystemSleeping() {
+		return m.snapshotNode(n.ID), errors.New("系统休眠中，已暂停检测")
+	}
+	if nc := m.getNetChecker(); nc != nil {
+		if localOK, reason := nc.HasLocalNetwork(); !localOK {
+			if m.markHostOffline(reason) {
+				m.fireDelta()
+			}
+			return m.snapshotNode(n.ID), errors.New(NetworkMessage(reason))
+		}
+	}
+
 	sample := m.probeNodePair(ctx, n, cfg.Health.ProbeURL, timeout)
 	if isIgnorableProbeErr(ctx, sample.realErr) {
 		if sample.tcpTested {
 			m.recordTCPPingResult(n.ID, sample.tcpMS, sample.tcpErr, gen)
 		}
 		m.fireDelta()
+		return m.snapshotNode(n.ID), sample.realErr
+	}
+	if sample.realErr == nil {
+		m.markHostOnline()
+	} else if m.shouldSuppressFaultsAfterAllFailed(ctx) {
 		return m.snapshotNode(n.ID), sample.realErr
 	}
 
@@ -1285,8 +1590,16 @@ func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[stri
 		return m.NodeStatuses()
 
 	case ProbeModeReal:
-		if paused {
+		if paused || m.isSystemSleeping() {
 			return m.NodeStatuses()
+		}
+		if nc := m.getNetChecker(); nc != nil {
+			if localOK, reason := nc.HasLocalNetwork(); !localOK {
+				if m.markHostOffline(reason) {
+					m.fireDelta()
+				}
+				return m.NodeStatuses()
+			}
 		}
 		m.probeMu.Lock()
 		defer m.probeMu.Unlock()
@@ -1310,6 +1623,22 @@ func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[stri
 		}
 		wg.Wait()
 		if ctx.Err() != nil {
+			return m.NodeStatuses()
+		}
+		anyRealOK := false
+		nonIgnorable := 0
+		for _, r := range results {
+			if isIgnorableProbeErr(ctx, r.realErr) {
+				continue
+			}
+			nonIgnorable++
+			if r.realErr == nil {
+				anyRealOK = true
+			}
+		}
+		if anyRealOK {
+			m.markHostOnline()
+		} else if nonIgnorable > 0 && m.shouldSuppressFaultsAfterAllFailed(ctx) {
 			return m.NodeStatuses()
 		}
 		applied := false
@@ -1389,9 +1718,15 @@ func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[stri
 					break
 				}
 				if !isIgnorableProbeErr(bCtx, realErr) {
-					m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
-					m.evaluateEndpoints(bCtx, gen)
-					realOK = realErr == nil
+					if realErr == nil {
+						m.markHostOnline()
+						m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
+						m.evaluateEndpoints(bCtx, gen)
+						realOK = true
+					} else if !m.shouldSuppressFaultsAfterAllFailed(bCtx) {
+						m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
+						m.evaluateEndpoints(bCtx, gen)
+					}
 				}
 			}
 
@@ -1455,8 +1790,16 @@ func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[stri
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
 
-	if paused {
+	if paused || m.isSystemSleeping() {
 		return m.NodeStatuses()
+	}
+	if nc := m.getNetChecker(); nc != nil {
+		if localOK, reason := nc.HasLocalNetwork(); !localOK {
+			if m.markHostOffline(reason) {
+				m.fireDelta()
+			}
+			return m.NodeStatuses()
+		}
 	}
 
 	results := make([]probeSample, len(enabled))
@@ -1480,6 +1823,23 @@ func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[stri
 
 	// Discard stale batch if caller canceled, core stopped, or config reloaded mid-probe.
 	if ctx.Err() != nil {
+		return m.NodeStatuses()
+	}
+
+	anyRealOK := false
+	nonIgnorable := 0
+	for _, r := range results {
+		if isIgnorableProbeErr(ctx, r.realErr) {
+			continue
+		}
+		nonIgnorable++
+		if r.realErr == nil {
+			anyRealOK = true
+		}
+	}
+	if anyRealOK {
+		m.markHostOnline()
+	} else if nonIgnorable > 0 && m.shouldSuppressFaultsAfterAllFailed(ctx) {
 		return m.NodeStatuses()
 	}
 
@@ -1767,6 +2127,11 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 
 	for _, act := range actions {
 		if act.allDown {
+			// Final safety gate: never raise "All Nodes Down" critical alerts when the host
+			// has no Wi-Fi/internet connection or is waking from system sleep.
+			if m.shouldSuppressAllDown(ctx) {
+				continue
+			}
 			m.mu.Lock()
 			if m.cfgGen != expectedGen {
 				m.mu.Unlock()
@@ -1875,7 +2240,7 @@ func formatRecoveredMessage(_ string, ep config.Endpoint, fromName, toName strin
 
 func formatAllDownMessage(_ string, ep config.Endpoint) (string, string) {
 	return fmt.Sprintf("HS-PRX 严重告警：全部节点故障 (:%d)", ep.Port),
-		fmt.Sprintf("端口 %s (:%d) 绑定的全部 AnyTLS 节点均已故障，请检查节点状态或网络连接。", ep.Name, ep.Port)
+		fmt.Sprintf("端口 %s (:%d) 绑定的全部 AnyTLS 节点均已故障（已排除本机断网），请检查节点服务状态或配置。", ep.Name, ep.Port)
 }
 
 func nodeDisplayName(nodes map[string]config.Node, id string) string {

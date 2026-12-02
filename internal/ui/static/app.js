@@ -423,26 +423,301 @@ function fmtRate(bps) {
   return `${fmtBytes(bps)}/s`;
 }
 
-function nodeFlagHtml(h, sizeClass = '') {
-  const flag = (h && h.country_flag) || '';
+// ============================================================
+// Offline Vector Country Flags (Guaranteed rendering across CN macOS, Linux & Windows)
+// ============================================================
+const FLAG_STAR_5 = (cx, cy, r, fill) => {
+  const pts = [];
+  for (let i = 0; i < 10; i++) {
+    const a = (-90 + i * 36) * Math.PI / 180;
+    const rad = i % 2 === 0 ? r : r * 0.4;
+    pts.push(`${(cx + rad * Math.cos(a)).toFixed(2)},${(cy + rad * Math.sin(a)).toFixed(2)}`);
+  }
+  return `<polygon points="${pts.join(' ')}" fill="${fill}"/>`;
+};
+
+const COUNTRY_FLAG_SVGS = (() => {
+  const h2 = (a, b) => `<rect width="24" height="9" fill="${a}"/><rect y="9" width="24" height="9" fill="${b}"/>`;
+  const h3 = (a, b, c) => `<rect width="24" height="6" fill="${a}"/><rect y="6" width="24" height="6" fill="${b}"/><rect y="12" width="24" height="6" fill="${c}"/>`;
+  const v3 = (a, b, c) => `<rect width="8" height="18" fill="${a}"/><rect x="8" width="8" height="18" fill="${b}"/><rect x="16" width="8" height="18" fill="${c}"/>`;
+  const nordic = (bg, outer, inner) =>
+    `<rect width="24" height="18" fill="${bg}"/>` +
+    `<rect x="6.5" width="4.2" height="18" fill="${outer}"/><rect y="6.9" width="24" height="4.2" fill="${outer}"/>` +
+    (inner ? `<rect x="7.5" width="2.2" height="18" fill="${inner}"/><rect y="7.9" width="24" height="2.2" fill="${inner}"/>` : '');
+  const miniUnion =
+    `<rect width="12" height="9" fill="#012169"/>` +
+    `<path d="M0,0 L12,9 M12,0 L0,9" stroke="#fff" stroke-width="1.9"/>` +
+    `<path d="M0,0 L12,9 M12,0 L0,9" stroke="#c8102e" stroke-width="0.9"/>` +
+    `<path d="M6,0 V9 M0,4.5 H12" stroke="#fff" stroke-width="2.7"/>` +
+    `<path d="M6,0 V9 M0,4.5 H12" stroke="#c8102e" stroke-width="1.5"/>`;
+
+  // Exact 12-ray White Sun on Blue Sky for TW (center 6,4.5)
+  const twRays = [];
+  for (let i = 0; i < 24; i++) {
+    const a = (-90 + i * 15) * Math.PI / 180;
+    const rad = i % 2 === 0 ? 3.2 : 1.7;
+    twRays.push(`${(6 + rad * Math.cos(a)).toFixed(2)},${(4.5 + rad * Math.sin(a)).toFixed(2)}`);
+  }
+  const twSvg =
+    `<rect width="24" height="18" fill="#fe0000"/>` +
+    `<rect width="12" height="9" fill="#000095"/>` +
+    `<polygon points="${twRays.join(' ')}" fill="#fff"/>` +
+    `<circle cx="6" cy="4.5" r="1.92" fill="#000095"/>` +
+    `<circle cx="6" cy="4.5" r="1.48" fill="#fff"/>`;
+
+  // Five-petal bauhinia flower for HK (center 12,9)
+  let hkPetals = '';
+  for (let i = 0; i < 5; i++) {
+    const deg = i * 72;
+    hkPetals += `<g transform="rotate(${deg} 12 9)"><path d="M12,9 C10.4,6.7 10.6,4.3 12.6,3.4 C14.1,4.5 13.7,7.0 12,9 Z" fill="#fff"/><circle cx="12.2" cy="5.7" r="0.45" fill="#de2910"/></g>`;
+  }
+
+  // US stripes + star field
+  let usStripes = `<rect width="24" height="18" fill="#fff"/>`;
+  for (let i = 0; i < 13; i += 2) {
+    usStripes += `<rect y="${(i * 18 / 13).toFixed(2)}" width="24" height="${(18 / 13 + 0.08).toFixed(2)}" fill="#b22234"/>`;
+  }
+  let usStars = `<rect width="10.5" height="9.7" fill="#3c3b6e"/>`;
+  for (let r = 0; r < 5; r++) {
+    const cols = r % 2 === 0 ? 4 : 3;
+    const y = 1.45 + r * 1.72;
+    const xStart = r % 2 === 0 ? 1.45 : 2.6;
+    for (let c = 0; c < cols; c++) {
+      usStars += `<circle cx="${(xStart + c * 2.52).toFixed(2)}" cy="${y.toFixed(2)}" r="0.52" fill="#fff"/>`;
+    }
+  }
+
+  return {
+    // Popular proxy regions
+    TW: twSvg,
+    HK: `<rect width="24" height="18" fill="#de2910"/>${hkPetals}`,
+    MO: `<rect width="24" height="18" fill="#00785e"/>` +
+        `${FLAG_STAR_5(12, 3.8, 1.35, '#ffde00')}${FLAG_STAR_5(9.1, 4.9, 0.85, '#ffde00')}${FLAG_STAR_5(14.9, 4.9, 0.85, '#ffde00')}${FLAG_STAR_5(7.3, 6.8, 0.8, '#ffde00')}${FLAG_STAR_5(16.7, 6.8, 0.8, '#ffde00')}` +
+        `<path d="M12,6.4 C10.4,8.2 10.6,10.5 12,11.6 C13.4,10.5 13.6,8.2 12,6.4 Z" fill="#fff"/>` +
+        `<path d="M11.4,11.6 C9.0,10.9 7.8,9.4 7.7,8.1 C9.3,8.5 10.6,9.8 11.4,11.6 Z" fill="#fff"/>` +
+        `<path d="M12.6,11.6 C15.0,10.9 16.2,9.4 16.3,8.1 C14.7,8.5 13.4,9.8 12.6,11.6 Z" fill="#fff"/>` +
+        `<path d="M6.8,12.6 Q12,11.5 17.2,12.6" stroke="#fff" stroke-width="0.8" fill="none"/>` +
+        `<path d="M8.4,14.1 H15.6 M10.2,15.4 H13.8" stroke="#fff" stroke-width="0.7" stroke-linecap="round"/>`,
+    CN: `<rect width="24" height="18" fill="#de2910"/>` +
+        `${FLAG_STAR_5(4.8, 5.1, 2.35, '#ffde00')}` +
+        `${FLAG_STAR_5(8.9, 2.5, 0.78, '#ffde00')}${FLAG_STAR_5(10.3, 4.3, 0.78, '#ffde00')}${FLAG_STAR_5(10.2, 6.5, 0.78, '#ffde00')}${FLAG_STAR_5(8.8, 8.2, 0.78, '#ffde00')}`,
+    JP: `<rect width="24" height="18" fill="#fff"/><circle cx="12" cy="9" r="5.1" fill="#bc002d"/>`,
+    SG: `<rect width="24" height="9" fill="#ef3340"/><rect y="9" width="24" height="9" fill="#fff"/>` +
+        `<circle cx="5.4" cy="4.5" r="2.8" fill="#fff"/><circle cx="6.5" cy="4.5" r="2.4" fill="#ef3340"/>` +
+        `${FLAG_STAR_5(8.1, 2.8, 0.65, '#fff')}${FLAG_STAR_5(9.5, 4.0, 0.65, '#fff')}${FLAG_STAR_5(8.9, 5.7, 0.65, '#fff')}${FLAG_STAR_5(7.1, 5.7, 0.65, '#fff')}${FLAG_STAR_5(6.6, 4.0, 0.65, '#fff')}`,
+    US: usStripes + usStars,
+    KR: `<rect width="24" height="18" fill="#fff"/>` +
+        `<circle cx="12" cy="9" r="4.1" fill="#cd2e3a"/>` +
+        `<path d="M7.9,9 A4.1,4.1 0 0,0 16.1,9 A2.05,2.05 0 0,0 12,9 A2.05,2.05 0 0,1 7.9,9 Z" fill="#0047a0"/>` +
+        `<g stroke="#18181b" stroke-width="0.95" stroke-linecap="butt">` +
+        `<path d="M3.2,5.3 L5.6,2.8 M4.4,6.4 L6.8,3.9 M5.6,7.5 L8.0,5.0"/>` +
+        `<path d="M16.0,5.0 L18.4,7.5 M17.2,3.9 L19.6,6.4 M18.4,2.8 L20.8,5.3"/>` +
+        `<path d="M3.2,12.7 L5.6,15.2 M4.4,11.6 L6.8,14.1 M5.6,10.5 L8.0,13.0"/>` +
+        `<path d="M16.0,13.0 L18.4,10.5 M17.2,14.1 L19.6,11.6 M18.4,15.2 L20.8,12.7"/>` +
+        `</g>`,
+    GB: `<rect width="24" height="18" fill="#012169"/>` +
+        `<path d="M0,0 L24,18 M24,0 L0,18" stroke="#fff" stroke-width="3.6"/>` +
+        `<path d="M0,0 L24,18 M24,0 L0,18" stroke="#c8102e" stroke-width="1.6"/>` +
+        `<path d="M12,0 V18 M0,9 H24" stroke="#fff" stroke-width="5.2"/>` +
+        `<path d="M12,0 V18 M0,9 H24" stroke="#c8102e" stroke-width="3.0"/>`,
+    DE: h3('#18181b', '#dd0000', '#ffce00'),
+    NL: h3('#ae1c28', '#fff', '#21468b'),
+    FR: v3('#002395', '#fff', '#ed2939'),
+    CA: `<rect width="24" height="18" fill="#fff"/><rect width="5.6" height="18" fill="#d80621"/><rect x="18.4" width="5.6" height="18" fill="#d80621"/>` +
+        `<path d="M12,3.6 L13.1,6.5 L15.1,5.7 L14.4,8.2 L16.2,8.8 L14.8,10.2 L15.2,11.5 L12.6,11.1 L12.6,14.4 H11.4 V11.1 L8.8,11.5 L9.2,10.2 L7.8,8.8 L9.6,8.2 L8.9,5.7 L10.9,6.5 Z" fill="#d80621"/>`,
+    AU: `<rect width="24" height="18" fill="#00008b"/>${miniUnion}` +
+        `${FLAG_STAR_5(6, 13.6, 1.85, '#fff')}${FLAG_STAR_5(18, 4.2, 1.05, '#fff')}${FLAG_STAR_5(15.2, 8.2, 1.05, '#fff')}${FLAG_STAR_5(20.6, 7.6, 1.05, '#fff')}${FLAG_STAR_5(18, 13.8, 1.15, '#fff')}${FLAG_STAR_5(19.3, 10.6, 0.72, '#fff')}`,
+
+    // Common global proxy / datacenter regions
+    NZ: `<rect width="24" height="18" fill="#00247d"/>${miniUnion}` +
+        `${FLAG_STAR_5(18.2, 4.2, 1.2, '#fff')}${FLAG_STAR_5(18.2, 4.2, 0.78, '#cc142b')}` +
+        `${FLAG_STAR_5(15.3, 8.2, 1.1, '#fff')}${FLAG_STAR_5(15.3, 8.2, 0.7, '#cc142b')}` +
+        `${FLAG_STAR_5(20.8, 7.5, 1.0, '#fff')}${FLAG_STAR_5(20.8, 7.5, 0.65, '#cc142b')}` +
+        `${FLAG_STAR_5(18.2, 13.8, 1.3, '#fff')}${FLAG_STAR_5(18.2, 13.8, 0.85, '#cc142b')}`,
+    IT: v3('#009246', '#fff', '#ce2b37'),
+    BE: v3('#18181b', '#fae042', '#ed2939'),
+    IE: v3('#169b62', '#fff', '#ff883e'),
+    RO: v3('#002b7f', '#fcd116', '#ce1126'),
+    PE: v3('#d91023', '#fff', '#d91023'),
+    NG: v3('#008751', '#fff', '#008751'),
+    RU: h3('#fff', '#0039a6', '#d52b1e'),
+    UA: h2('#005bbb', '#ffd500'),
+    PL: h2('#fff', '#dc143c'),
+    ID: h2('#ce1126', '#fff'),
+    MC: h2('#ce1126', '#fff'),
+    AT: h3('#ed2939', '#fff', '#ed2939'),
+    LU: h3('#ed2939', '#fff', '#00a1de'),
+    HU: h3('#ce2939', '#fff', '#477050'),
+    BG: h3('#fff', '#00966e', '#d62612'),
+    EE: h3('#0072ce', '#18181b', '#fff'),
+    LT: h3('#fdb913', '#006a44', '#c1272d'),
+    LV: `<rect width="24" height="18" fill="#9e3039"/><rect y="7.2" width="24" height="3.6" fill="#fff"/>`,
+    AM: h3('#d90012', '#0033a0', '#f2a800'),
+    CH: `<rect width="24" height="18" fill="#d52b1e"/><rect x="10.2" y="3.8" width="3.6" height="10.4" fill="#fff"/><rect x="6.8" y="7.2" width="10.4" height="3.6" fill="#fff"/>`,
+    SE: nordic('#006aa7', '#fecc00', ''),
+    FI: nordic('#fff', '#003580', ''),
+    DK: nordic('#c8102e', '#fff', ''),
+    NO: nordic('#ba0c2f', '#fff', '#00205b'),
+    IS: nordic('#02529c', '#fff', '#dc1e35'),
+    ES: `<rect width="24" height="18" fill="#aa151b"/><rect y="4.5" width="24" height="9" fill="#f1bf00"/><rect x="5.6" y="7.1" width="2.8" height="3.8" rx="0.6" fill="#aa151b" opacity="0.88"/>`,
+    PT: `<rect width="9.6" height="18" fill="#006600"/><rect x="9.6" width="14.4" height="18" fill="#ff0000"/><circle cx="9.6" cy="9" r="3.1" fill="#ffde00"/><rect x="8.1" y="7.4" width="3" height="3.2" rx="0.8" fill="#da291c"/><rect x="8.8" y="8.1" width="1.6" height="1.8" rx="0.4" fill="#fff"/>`,
+    VN: `<rect width="24" height="18" fill="#da251d"/>${FLAG_STAR_5(12, 9, 4.4, '#ffde00')}`,
+    TH: `<rect width="24" height="18" fill="#a51931"/><rect y="3" width="24" height="12" fill="#f4f5f8"/><rect y="6" width="24" height="6" fill="#2d2a4a"/>`,
+    MY: `<rect width="24" height="18" fill="#fff"/>` +
+        `<rect y="0" width="24" height="1.5" fill="#cc0001"/><rect y="3" width="24" height="1.5" fill="#cc0001"/><rect y="6" width="24" height="1.5" fill="#cc0001"/><rect y="9" width="24" height="1.5" fill="#cc0001"/><rect y="12" width="24" height="1.5" fill="#cc0001"/><rect y="15" width="24" height="1.5" fill="#cc0001"/>` +
+        `<rect width="12" height="10.2" fill="#010066"/><circle cx="5.1" cy="5.1" r="2.8" fill="#fc0"/><circle cx="6.1" cy="5.1" r="2.3" fill="#010066"/>${FLAG_STAR_5(8.5, 5.1, 1.5, '#fc0')}`,
+    PH: `<rect width="24" height="9" fill="#0038a8"/><rect y="9" width="24" height="9" fill="#ce1126"/><polygon points="0,0 10.5,9 0,18" fill="#fff"/><circle cx="3.8" cy="9" r="1.8" fill="#fcd116"/>`,
+    IN: `${h3('#ff9933', '#fff', '#138808')}<circle cx="12" cy="9" r="2.1" fill="none" stroke="#000080" stroke-width="0.65"/><circle cx="12" cy="9" r="0.6" fill="#000080"/>`,
+    TR: `<rect width="24" height="18" fill="#e30a17"/><circle cx="9.6" cy="9" r="4.1" fill="#fff"/><circle cx="10.8" cy="9" r="3.3" fill="#e30a17"/>${FLAG_STAR_5(15.2, 9, 1.7, '#fff')}`,
+    BR: `<rect width="24" height="18" fill="#009c3b"/><polygon points="12,2.4 21.4,9 12,15.6 2.6,9" fill="#ffdf00"/><circle cx="12" cy="9" r="3.5" fill="#002776"/><path d="M8.7,8.4 Q12,7.3 15.3,9.7" stroke="#fff" stroke-width="0.85" fill="none"/>`,
+    AR: `${h3('#74acdf', '#fff', '#74acdf')}<circle cx="12" cy="9" r="1.8" fill="#f6b40e"/>`,
+    MX: `${v3('#006847', '#fff', '#ce1126')}<circle cx="12" cy="9.2" r="1.75" fill="#8c5a2b"/>`,
+    CL: `<rect width="24" height="9" fill="#fff"/><rect y="9" width="24" height="9" fill="#d52b1e"/><rect width="9" height="9" fill="#0039a6"/>${FLAG_STAR_5(4.5, 4.5, 2.2, '#fff')}`,
+    CO: `<rect width="24" height="9" fill="#fcd116"/><rect y="9" width="24" height="4.5" fill="#003893"/><rect y="13.5" width="24" height="4.5" fill="#ce1126"/>`,
+    ZA: `<rect width="24" height="9" fill="#e03c31"/><rect y="9" width="24" height="9" fill="#001489"/>` +
+        `<path d="M0,0 L9.8,9 L0,18 M9.2,9 H24" stroke="#fff" stroke-width="4.4" fill="none"/>` +
+        `<path d="M0,0 L9.8,9 L0,18 M9.2,9 H24" stroke="#007749" stroke-width="2.7" fill="none"/>` +
+        `<polygon points="0,3.2 6.2,9 0,14.8" fill="#ffb81c"/><polygon points="0,4.8 4.4,9 0,13.2" fill="#18181b"/>`,
+    IL: `<rect width="24" height="18" fill="#fff"/><rect y="2" width="24" height="2.4" fill="#0038b8"/><rect y="13.6" width="24" height="2.4" fill="#0038b8"/>` +
+        `<polygon points="12,5.9 14.7,10.7 9.3,10.7" fill="none" stroke="#0038b8" stroke-width="0.75"/>` +
+        `<polygon points="12,12.1 14.7,7.3 9.3,7.3" fill="none" stroke="#0038b8" stroke-width="0.75"/>`,
+    AE: `<rect width="24" height="6" fill="#00732f"/><rect y="6" width="24" height="6" fill="#fff"/><rect y="12" width="24" height="6" fill="#18181b"/><rect width="6.2" height="18" fill="#ff0000"/>`,
+    SA: `<rect width="24" height="18" fill="#006c35"/><path d="M6.5,7.2 H17.5 M7.8,9.2 H16.2 M6.2,12.2 H17.8" stroke="#fff" stroke-width="1.05" stroke-linecap="round"/>`,
+    QA: `<rect width="24" height="18" fill="#8d1b3d"/><polygon points="0,0 7.2,0 9.4,2 7.2,4 9.4,6 7.2,8 9.4,10 7.2,12 9.4,14 7.2,16 9.4,18 0,18" fill="#fff"/>`,
+    GR: `<rect width="24" height="18" fill="#0d5eaf"/>` +
+        `<rect y="2" width="24" height="2" fill="#fff"/><rect y="6" width="24" height="2" fill="#fff"/><rect y="10" width="24" height="2" fill="#fff"/><rect y="14" width="24" height="2" fill="#fff"/>` +
+        `<rect width="10" height="10" fill="#0d5eaf"/><rect x="4" width="2" height="10" fill="#fff"/><rect y="4" width="10" height="2" fill="#fff"/>`,
+    CZ: `<rect width="24" height="9" fill="#fff"/><rect y="9" width="24" height="9" fill="#d7141a"/><polygon points="0,0 11,9 0,18" fill="#11457e"/>`,
+    SK: `${h3('#fff', '#0b4ea2', '#ee1c25')}<rect x="5.2" y="5.6" width="3.8" height="5.2" rx="1.6" fill="#ee1c25" stroke="#fff" stroke-width="0.5"/>`,
+    SI: `${h3('#fff', '#005da4', '#ed1c24')}<rect x="4.6" y="4.2" width="3.4" height="3.8" rx="1.2" fill="#005da4" stroke="#fff" stroke-width="0.45"/>`,
+    HR: `${h3('#ff0000', '#fff', '#171796')}<rect x="9.6" y="6.2" width="4.8" height="5.4" rx="1.2" fill="#ff0000" stroke="#fff" stroke-width="0.5"/>`,
+    RS: `${h3('#c6363c', '#0c4076', '#fff')}<rect x="6.5" y="6" width="3.2" height="4.8" rx="1" fill="#c6363c" stroke="#f5c542" stroke-width="0.5"/>`,
+    PK: `<rect width="24" height="18" fill="#01411c"/><rect width="6.2" height="18" fill="#fff"/><circle cx="15" cy="9" r="3.9" fill="#fff"/><circle cx="16.2" cy="8.1" r="3.4" fill="#01411c"/>${FLAG_STAR_5(17.1, 7.2, 1.35, '#fff')}`,
+    BD: `<rect width="24" height="18" fill="#006a4e"/><circle cx="10.8" cy="9" r="4.6" fill="#f42a41"/>`,
+    KZ: `<rect width="24" height="18" fill="#00afca"/><circle cx="12.6" cy="8.5" r="2.7" fill="#fec50c"/><rect x="1.8" y="2" width="1.6" height="14" fill="#fec50c" opacity="0.9"/>`,
+    EG: `${h3('#ce1126', '#fff', '#18181b')}<circle cx="12" cy="9" r="1.5" fill="#c09300"/>`,
+    GE: `<rect width="24" height="18" fill="#fff"/><rect x="10.2" width="3.6" height="18" fill="#ff0000"/><rect y="7.2" width="24" height="3.6" fill="#ff0000"/>` +
+        `<rect x="4.1" y="2.8" width="2" height="2" fill="#ff0000"/><rect x="17.9" y="2.8" width="2" height="2" fill="#ff0000"/><rect x="4.1" y="13.2" width="2" height="2" fill="#ff0000"/><rect x="17.9" y="13.2" width="2" height="2" fill="#ff0000"/>`,
+    CY: `<rect width="24" height="18" fill="#fff"/><path d="M8,10.5 Q12,6.2 16.5,8.2 Q14.2,11.6 9.5,11.6 Z" fill="#d57800"/><path d="M9.5,13.5 Q12,12.5 14.5,13.5" stroke="#4e5b31" stroke-width="0.9" fill="none"/>`,
+    MT: `<rect width="12" height="18" fill="#fff"/><rect x="12" width="12" height="18" fill="#cf142b"/><rect x="2.6" y="2.6" width="2.8" height="2.8" fill="#d4d4d8" stroke="#cf142b" stroke-width="0.4"/>`
+  };
+})();
+
+const flagEmojiSupportCache = new Map();
+
+function normalizeCountryCodeClient(raw) {
+  const c = String(raw || '').trim().toUpperCase();
+  const norm = c === 'UK' ? 'GB' : c;
+  if (!/^[A-Z]{2}$/.test(norm)) return '';
+  if (['XX', 'ZZ', 'T1', 'A1', 'A2', 'O1'].includes(norm)) return '';
+  return norm;
+}
+
+// Detects whether the host OS/browser renders a given 2-letter flag emoji in color
+// (returns false on China mainland macOS for TW, on Windows for all flag emojis, and on fontless Linux).
+function canRenderFlagEmoji(code) {
+  const cc = normalizeCountryCodeClient(code);
+  if (!cc) return false;
+  if (flagEmojiSupportCache.has(cc)) return flagEmojiSupportCache.get(cc);
+  let supported = false;
+  try {
+    const emoji = codeToFlagEmoji(cc);
+    const canvas = document.createElement('canvas');
+    canvas.width = 24;
+    canvas.height = 18;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (ctx && emoji) {
+      ctx.clearRect(0, 0, 24, 18);
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      ctx.font = '14px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif';
+      ctx.fillText(emoji, 12, 10);
+      const data = ctx.getImageData(0, 0, 24, 18).data;
+      let colored = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const a = data[i + 3];
+        if (a > 32) {
+          const r = data[i], g = data[i + 1], b = data[i + 2];
+          if (Math.abs(r - g) > 18 || Math.abs(g - b) > 18 || Math.abs(r - b) > 18) {
+            colored++;
+          }
+        }
+      }
+      supported = colored >= 12;
+    }
+  } catch {
+    supported = false;
+  }
+  flagEmojiSupportCache.set(cc, supported);
+  return supported;
+}
+
+// Returns a plain-text-safe prefix for <option>, tooltip title, and toast messages (never outputs missing boxes).
+function countryFlagText(code, flag) {
+  const cc = normalizeCountryCodeClient(code);
+  const f = flag || (cc ? codeToFlagEmoji(cc) : '');
+  if (cc && canRenderFlagEmoji(cc) && f) {
+    return f;
+  }
+  if (cc) {
+    return `[${cc}]`;
+  }
+  return f || '';
+}
+
+// Renders the crisp inner graphic for any ISO-2 country code:
+// 1) Built-in offline vector SVG flag when available (guaranteed consistent across macOS CN/US, Linux, Windows)
+// 2) Native color emoji for rare territories if the host font actually renders it in color
+// 3) Clean 4:3 ISO-2 badge fallback so a country icon is NEVER blank or a tofu box.
+function renderFlagGraphic(code, flag) {
+  const cc = normalizeCountryCodeClient(code);
+  if (cc && COUNTRY_FLAG_SVGS[cc]) {
+    return `<span class="flag-svg-wrap" aria-hidden="true"><svg class="flag-svg" viewBox="0 0 24 18" preserveAspectRatio="none">${COUNTRY_FLAG_SVGS[cc]}</svg></span>`;
+  }
+  const emoji = flag || (cc ? codeToFlagEmoji(cc) : '');
+  if (cc && emoji && canRenderFlagEmoji(cc)) {
+    return esc(emoji);
+  }
+  if (cc) {
+    return `<span class="flag-code-badge" aria-hidden="true">${esc(cc)}</span>`;
+  }
+  if (emoji) {
+    return esc(emoji);
+  }
+  return '🌐';
+}
+
+function countryFlagHtml(code, flag, sizeClass = '', tip = '') {
+  const cc = normalizeCountryCodeClient(code);
+  const hasGeo = !!(cc || flag);
+  const titleAttr = tip ? ` title="${esc(tip)}"` : '';
+  if (hasGeo) {
+    return `<span class="node-flag ${sizeClass}"${titleAttr}>${renderFlagGraphic(cc, flag)}</span>`;
+  }
+  return `<span class="node-flag is-unknown ${sizeClass}"${titleAttr}>🌐</span>`;
+}
+
+function nodeFlagHtml(h, sizeClass = '', fallbackCode = '') {
+  const code = normalizeCountryCodeClient((h && h.country_code) || fallbackCode || '');
+  const flag = (h && h.country_flag) || (code ? codeToFlagEmoji(code) : '');
   const name = (h && h.country_name) || '';
   const ip = (h && h.exit_ip) || '';
   const srcLabel = h && h.geo_source === 'manual' ? '手动指定' : (h && h.geo_source === 'server' ? '服务器 IP' : '出口 IP');
-  const tip = flag
-    ? `${flag} ${name || h.country_code}${h.geo_source === 'manual' ? ' · 手动指定' : (ip ? ` · ${srcLabel} ${ip}` : '')}`
+  const txtPrefix = countryFlagText(code, flag);
+  const tip = (code || flag)
+    ? `${txtPrefix ? txtPrefix + ' ' : ''}${name || code}${h && h.geo_source === 'manual' ? ' · 手动指定' : (ip ? ` · ${srcLabel} ${ip}` : '')}`
     : '归属地未识别';
-  if (flag) {
-    return `<span class="node-flag ${sizeClass}" title="${esc(tip)}">${esc(flag)}</span>`;
-  }
-  return `<span class="node-flag is-unknown ${sizeClass}" title="${esc(tip)}">🌐</span>`;
+  return countryFlagHtml(code, flag, sizeClass, tip);
 }
 
 function fmtNodeTooltip(h) {
   const parts = [];
-  if (h && h.country_flag) {
+  const code = normalizeCountryCodeClient(h && h.country_code);
+  if (h && (code || h.country_flag)) {
     const srcLabel = h.geo_source === 'manual' ? '手动' : (h.geo_source === 'server' ? '服务器' : '出口');
     const detail = h.geo_source === 'manual' ? ' (手动指定)' : (h.exit_ip ? ` (${srcLabel} ${h.exit_ip})` : '');
-    parts.push(`${h.country_flag} ${h.country_name || h.country_code}${detail}`);
+    const txtPrefix = countryFlagText(code, h.country_flag);
+    parts.push(`${txtPrefix ? txtPrefix + ' ' : ''}${h.country_name || code}${detail}`);
   }
   if (h.latency_ms > 0) parts.push(`真实延迟：${h.latency_ms} ms`);
   else if (h.last_error) parts.push(`真实延迟：失败（${h.last_error}）`);
@@ -659,21 +934,38 @@ window.hsprxOnWindowShow = () => {
   }).catch(() => {});
 };
 
+function isHostOffline(st) {
+  return !!(st && st.host_network && st.host_network.online === false && st.host_network.reason);
+}
+
 // ============================================================
 // Menu Bar Popover Renderer (Magpie-inspired compact collapsible view)
 // ============================================================
 function renderPopover() {
   if (!status || !IS_POPOVER) return;
 
-  const hasCrit = !!(status.critical_down && status.critical_down.length > 0);
+  const hostOffline = isHostOffline(status);
+  const hasCrit = !hostOffline && !!(status.critical_down && status.critical_down.length > 0);
   const running = !!status.core.running;
   const nodes = status.nodes || [];
   const eps = status.endpoints || [];
   const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
   const st = status.stats || {};
 
-  document.getElementById('popCoreDot').className = 'dot ' + (running ? (hasCrit ? 'down' : 'ok') : '');
-  document.getElementById('popCoreState').textContent = running ? (hasCrit ? '节点故障' : '运行中') : '已停止';
+  document.getElementById('popCoreDot').className = 'dot ' + (running ? (hostOffline ? 'warn' : (hasCrit ? 'down' : 'ok')) : '');
+  document.getElementById('popCoreState').textContent = running
+    ? (hostOffline ? (status.host_network.reason === 'system_wake' ? '恢复网络' : '等待网络') : (hasCrit ? '节点故障' : '运行中'))
+    : '已停止';
+
+  const offBar = document.getElementById('popOfflineBar');
+  if (offBar) {
+    if (hostOffline) {
+      offBar.classList.remove('hidden');
+      document.getElementById('popOfflineText').textContent = status.host_network.message || '当前未连接网络，已暂停节点故障告警';
+    } else {
+      offBar.classList.add('hidden');
+    }
+  }
 
   const critBar = document.getElementById('popCriticalBar');
   if (hasCrit) {
@@ -741,7 +1033,7 @@ function renderPopover() {
         const aLat = aMS > 0 ? `${aMS} ms` : (activeNr.health.status === 'down' ? '故障' : '—');
         const aCls = latencyTierClass(aMS, activeNr.health.status === 'down');
         summaryHtml = `
-          ${nodeFlagHtml(activeNr.health, 'sm')}
+          ${nodeFlagHtml(activeNr.health, 'sm', activeNr.node.country_code)}
           <span class="pop-port-active-name">${esc(activeNr.node.name)}</span>
           <span class="pop-lat mono ${aCls}" style="min-width:auto;">${esc(aLat)}</span>`;
       }
@@ -760,7 +1052,7 @@ function renderPopover() {
             <div class="pop-node-left">
               <span class="${leadDot}"></span>
               <span class="mono muted small">#${idx + 1}</span>
-              ${nodeFlagHtml(nr.health, 'sm')}
+              ${nodeFlagHtml(nr.health, 'sm', nr.node.country_code)}
               <span class="pop-node-name">${esc(nr.node.name)}</span>
             </div>
             <div class="pop-node-right">
@@ -979,18 +1271,31 @@ function renderAll() {
   renderDesktopChrome();
   renderWebAccessRow();
 
-  const hasCrit = !!(status.critical_down && status.critical_down.length > 0);
+  const hostOffline = isHostOffline(status);
+  const hasCrit = !hostOffline && !!(status.critical_down && status.critical_down.length > 0);
   const coreDot = document.getElementById('coreDot');
-  coreDot.className = 'dot ' + (status.core.running ? (hasCrit ? 'down' : 'ok') : '');
+  coreDot.className = 'dot ' + (status.core.running ? (hostOffline ? 'warn' : (hasCrit ? 'down' : 'ok')) : '');
   document.getElementById('coreVer').textContent = status.core.running
-    ? (status.core.version ? `sing-box ${status.core.version}` : t('core.running'))
+    ? (hostOffline ? (status.host_network.reason === 'system_wake' ? '唤醒恢复网络中' : '等待网络连接') : (status.core.version ? `sing-box ${status.core.version}` : t('core.running')))
     : t('core.stopped');
   setSwitch(document.getElementById('corePowerSwitch'), !!status.core.running);
   syncRouteSelectors(status.routing.mode);
 
   const flowLiveDot = document.getElementById('flowLiveDot');
-  flowLiveDot.className = 'dot ' + (status.core.running ? (hasCrit ? 'down' : 'ok') : '');
-  document.getElementById('flowLiveSub').textContent = status.core.running ? t('ports.live') : t('core.stopped');
+  flowLiveDot.className = 'dot ' + (status.core.running ? (hostOffline ? 'warn' : (hasCrit ? 'down' : 'ok')) : '');
+  document.getElementById('flowLiveSub').textContent = status.core.running
+    ? (hostOffline ? '等待本机联网' : t('ports.live'))
+    : t('core.stopped');
+
+  const offBar = document.getElementById('offlineBar');
+  if (offBar) {
+    if (hostOffline) {
+      offBar.classList.remove('hidden');
+      document.getElementById('offlineText').textContent = status.host_network.message || '当前未连接网络或 Wi-Fi 已断开，已暂停节点故障告警';
+    } else {
+      offBar.classList.add('hidden');
+    }
+  }
 
   const critBar = document.getElementById('criticalBar');
   if (hasCrit) {
@@ -1136,7 +1441,7 @@ function renderPorts() {
         <div class="flow-node-left">
           <span class="${leadDot}"></span>
           <span class="flow-node-rank mono">#${idx + 1}</span>
-          ${nodeFlagHtml(nr.health)}
+          ${nodeFlagHtml(nr.health, '', nr.node.country_code)}
           <span class="flow-node-name">${esc(nr.node.name)}</span>
           <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
         </div>
@@ -1158,7 +1463,10 @@ function renderPorts() {
     flowNodesFooter = `
       <select class="flow-bind-select" data-bind-select="${esc(fep.id)}">
         <option value="">${esc(t('ports.bindAdd'))}</option>
-        ${unboundNodes.map(nr => `<option value="${esc(nr.node.id)}">${esc((nr.health.country_flag ? nr.health.country_flag + ' ' : '') + nr.node.name)}</option>`).join('')}
+        ${unboundNodes.map(nr => {
+          const ft = countryFlagText(nr.health.country_code || nr.node.country_code, nr.health.country_flag);
+          return `<option value="${esc(nr.node.id)}">${esc((ft ? ft + ' ' : '') + nr.node.name)}</option>`;
+        }).join('')}
       </select>`;
   }
 
@@ -1170,14 +1478,17 @@ function renderPorts() {
     (nodeRowsHtml || emptyNodesHtml) + flowNodesFooter;
 
   const activeNr = focused.active_node_id ? nodeById[focused.active_node_id] : null;
-  let leadLine = isGroupBound ? `分组「${focused.group_name}」暂无可用节点` : t('ports.noNodes');
+  let leadHtml = esc(isGroupBound ? `分组「${focused.group_name}」暂无可用节点` : t('ports.noNodes'));
   if (focused.all_down) {
-    leadLine = `${fep.name} (:${fep.port}) · ${t('ports.allDown')}`;
+    leadHtml = esc(`${fep.name} (:${fep.port}) · ${t('ports.allDown')}`);
   } else if (activeNr) {
-    const fl = activeNr.health.country_flag ? `${activeNr.health.country_flag} ` : '';
+    const aCC = normalizeCountryCodeClient(activeNr.health.country_code || activeNr.node.country_code);
+    const flHtml = (aCC || activeNr.health.country_flag)
+      ? countryFlagHtml(aCC, activeNr.health.country_flag, 'sm inline')
+      : '';
     const l = activeNr.health.latency_ms > 0 ? `（${activeNr.health.latency_ms} ms）` : '';
     const grpNote = isGroupBound ? `（分组「${focused.group_name}」）` : '';
-    leadLine = `${fep.name} (:${fep.port})${grpNote} 当前由 ${fl}${activeNr.node.name}${l} 承载流量`;
+    leadHtml = `${esc(`${fep.name} (:${fep.port})${grpNote} 当前由 `)}${flHtml}${esc(`${activeNr.node.name}${l} 承载流量`)}`;
   }
   const evs = (status.recent_events || []).slice(0, 3);
   const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
@@ -1186,7 +1497,7 @@ function renderPorts() {
 
   document.getElementById('flowFoot').innerHTML = `
     <div class="flow-trace">
-      <div class="flow-trace-lead">${esc(leadLine)}</div>
+      <div class="flow-trace-lead">${leadHtml}</div>
       <div class="flow-trace-list">
         ${evs.map(ev => {
           const dc = ev.severity === 'critical' ? 'down' : (ev.severity === 'warning' ? 'warn' : 'ok');
@@ -1228,15 +1539,18 @@ function renderPorts() {
     const protoIcon = ep.protocol === 'http' ? 'HTTP' : (ep.protocol === 'socks5' ? 'S5' : '混合');
     const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
     const activeNrForEp = item.active_node_id ? nodeById[item.active_node_id] : null;
-    const activeFlag = activeNrForEp && activeNrForEp.health.country_flag ? `${activeNrForEp.health.country_flag} ` : '';
-    const activeName = item.active_node_name
-      ? `${activeFlag}${item.active_node_name}`
-      : (item.all_down ? t('ports.allDown') : (item.group_name ? `分组「${item.group_name}」暂无节点` : t('ports.noNodes')));
-    const subParts = [
-      protoLabel(ep.protocol),
-      isLan ? t('ports.lan') : t('ports.local'),
-      ep.auth?.enabled ? t('ports.authOn') : '',
-      ep.enabled ? activeName : t('ports.disabled')
+    const epNodeCC = activeNrForEp ? normalizeCountryCodeClient(activeNrForEp.health.country_code || activeNrForEp.node.country_code) : '';
+    const activeFlagHtml = activeNrForEp && (epNodeCC || activeNrForEp.health.country_flag)
+      ? countryFlagHtml(epNodeCC, activeNrForEp.health.country_flag, 'xs inline')
+      : '';
+    const activeNameHtml = item.active_node_name
+      ? `${activeFlagHtml}${esc(item.active_node_name)}`
+      : esc(item.all_down ? t('ports.allDown') : (item.group_name ? `分组「${item.group_name}」暂无节点` : t('ports.noNodes')));
+    const subPartsHtml = [
+      esc(protoLabel(ep.protocol)),
+      esc(isLan ? t('ports.lan') : t('ports.local')),
+      ep.auth?.enabled ? esc(t('ports.authOn')) : '',
+      ep.enabled ? activeNameHtml : esc(t('ports.disabled'))
     ].filter(Boolean).join(' · ');
 
     return `
@@ -1254,7 +1568,7 @@ function renderPorts() {
               ${item.all_down ? `<span class="pill-badge down">${esc(t('ports.allDown'))}</span>` : ''}
             </div>
             <div class="row-sub">
-              <span>${esc(subParts)}</span>
+              <span>${subPartsHtml}</span>
             </div>
           </div>
         </div>
@@ -1480,9 +1794,11 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
     .map(e => `<span class="pill-badge mono">:${e.endpoint.port}</span>`)
     .join('');
 
-  const hasFlag = !!h.country_flag;
+  const countryCode = normalizeCountryCodeClient(h.country_code || n.country_code);
+  const hasFlag = !!(countryCode || h.country_flag);
+  const tipPrefix = countryFlagText(countryCode, h.country_flag);
   const flagTip = hasFlag
-    ? `${h.country_flag} ${h.country_name || h.country_code}${isManualGeo ? ' · 手动指定' : (h.exit_ip ? ` · ${h.geo_source === 'server' ? '服务器 IP' : '出口 IP'} ${h.exit_ip}` : '')}（点击修改国家代码）`
+    ? `${tipPrefix ? tipPrefix + ' ' : ''}${h.country_name || countryCode}${isManualGeo ? ' · 手动指定' : (h.exit_ip ? ` · ${h.geo_source === 'server' ? '服务器 IP' : '出口 IP'} ${h.exit_ip}` : '')}（点击修改国家代码）`
     : '未获取到国家信息 · 点击选择或搜索国家代码';
 
   return `
@@ -1491,7 +1807,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
         ${allowDrag ? `<span class="drag-handle node-drag-handle" title="上下拖动排序，或拖入其他分组">${DRAG_HANDLE_SVG}</span>` : ''}
         <span class="dot ${dotClass(h.status)}"></span>
         ${rankIdx >= 0 ? `<span class="node-rank-tag mono">#${rankIdx + 1}</span>` : ''}
-        <button type="button" class="row-flag clickable ${isDown ? 'down' : ''} ${hasFlag ? '' : 'is-unknown'} ${isManualGeo && hasFlag ? 'is-manual' : ''}" data-pick-country="${esc(n.id)}" title="${esc(flagTip)}" aria-label="${esc(flagTip)}">${hasFlag ? esc(h.country_flag) : '🌐'}</button>
+        <button type="button" class="row-flag clickable ${isDown ? 'down' : ''} ${hasFlag ? '' : 'is-unknown'} ${isManualGeo && hasFlag ? 'is-manual' : ''}" data-pick-country="${esc(n.id)}" title="${esc(flagTip)}" aria-label="${esc(flagTip)}">${hasFlag ? renderFlagGraphic(countryCode, h.country_flag) : '🌐'}</button>
         <div class="row-main" data-edit-node="${esc(n.id)}">
           <div class="row-title">
             <span>${esc(n.name)}</span>
@@ -1979,11 +2295,13 @@ function renderStats() {
     document.getElementById('stProxyRatioBar').style.width = '0%';
   }
 
-  // Node usage ranking (prefixed with country flags)
-  const flagByNodeId = {};
+  // Node usage ranking (prefixed with offline vector country flags)
+  const flagInfoByNodeId = {};
   ((status && status.nodes) || []).forEach(nr => {
-    if (nr.health && nr.health.country_flag) {
-      flagByNodeId[nr.node.id] = nr.health.country_flag;
+    const cc = normalizeCountryCodeClient((nr.health && nr.health.country_code) || (nr.node && nr.node.country_code));
+    const fl = (nr.health && nr.health.country_flag) || '';
+    if (cc || fl) {
+      flagInfoByNodeId[nr.node.id] = { code: cc, flag: fl };
     }
   });
   const nodeList = Array.isArray(r.nodes) ? r.nodes : [];
@@ -1991,11 +2309,12 @@ function renderStats() {
   document.getElementById('statsNodeRank').innerHTML = nodeList.length
     ? nodeList.slice(0, 8).map(n => {
         const pct = Math.max(3, Math.round((n.total_bytes / nodeMax) * 100));
-        const fl = flagByNodeId[n.node_id] ? `${flagByNodeId[n.node_id]} ` : '';
+        const fi = flagInfoByNodeId[n.node_id];
+        const flHtml = fi ? countryFlagHtml(fi.code, fi.flag, 'sm inline') : '';
         return `
           <div class="rank-item">
             <div class="rank-top">
-              <span class="rank-name">${esc(fl + (n.node_name || n.node_id))}</span>
+              <span class="rank-name">${flHtml}${esc(n.node_name || n.node_id)}</span>
               <span class="rank-val mono">${esc(fmtBytes(n.total_bytes))} · ${n.connections} 次</span>
             </div>
             <div class="rank-track"><div class="rank-fill" style="width:${pct}%"></div></div>
@@ -2378,6 +2697,8 @@ const COUNTRY_SEARCH_ALIASES = {
   america: 'US',
   hongkong: 'HK',
   taiwan: 'TW',
+  tw: 'TW',
+  taipei: 'TW',
   singapore: 'SG',
   japan: 'JP',
   korea: 'KR',
@@ -2439,16 +2760,17 @@ async function showCountryPickerModal(nodeId) {
   const curCode = (n.country_code || h.country_code || '').toUpperCase();
   const isManual = !!n.country_code;
 
+  const curFlagHtml = curCode ? countryFlagHtml(curCode, h.country_flag || codeToFlagEmoji(curCode), 'sm inline') : '';
   const statusLineHtml = isManual
-    ? `<span>当前手动指定：<b>${esc(h.country_flag || codeToFlagEmoji(curCode))} ${esc(h.country_name || curCode)} (${esc(curCode)})</b></span>
+    ? `<span>当前手动指定：<b>${curFlagHtml}${esc(h.country_name || curCode)} (${esc(curCode)})</b></span>
        <button type="button" class="btn sm" id="countryResetAutoBtn">恢复自动识别</button>`
     : (curCode
-      ? `<span>当前自动识别：<b>${esc(h.country_flag || '')} ${esc(h.country_name || curCode)} (${esc(curCode)})</b> · 点击下方可手动覆盖</span>`
-      : `<span>当前未获取到国家信息，请选择或搜索 2 位 ISO 国家代码（如 US、HK、JP）</span>`);
+      ? `<span>当前自动识别：<b>${curFlagHtml}${esc(h.country_name || curCode)} (${esc(curCode)})</b> · 点击下方可手动覆盖</span>`
+      : `<span>当前未获取到国家信息，请选择或搜索 2 位 ISO 国家代码（如 US、HK、JP、TW）</span>`);
 
   openModal(`选择国家 / 地区 · ${n.name}`, `
     <div class="country-picker-top">
-      <input type="text" id="countrySearchInput" class="country-search-input" placeholder="搜索国家代码、中文或英文（如 US、美国、香港、Japan、SG）…" autocomplete="off" />
+      <input type="text" id="countrySearchInput" class="country-search-input" placeholder="搜索国家代码、中文或英文（如 US、美国、香港、台湾、Japan、SG）…" autocomplete="off" />
       <div class="country-picker-status">${statusLineHtml}</div>
     </div>
     <div class="country-picker-list" id="countryPickerList"></div>
@@ -2464,7 +2786,8 @@ async function showCountryPickerModal(nodeId) {
       const res = await api('PUT', `/api/nodes/${encodeURIComponent(nodeId)}/country`, { country_code: code });
       closeModal();
       if (code) {
-        toast(`已将「${n.name}」设为 ${res.country_flag || ''} ${res.country_name || res.country_code} (${res.country_code})`);
+        const ft = countryFlagText(res.country_code, res.country_flag);
+        toast(`已将「${n.name}」设为 ${ft ? ft + ' ' : ''}${res.country_name || res.country_code} (${res.country_code})`);
       } else {
         toast(`「${n.name}」已恢复自动识别国家信息`);
       }
@@ -2482,7 +2805,7 @@ async function showCountryPickerModal(nodeId) {
   const renderItem = c => `
     <button type="button" class="country-item ${curCode === c.code ? 'is-selected' : ''}" data-choose-country="${esc(c.code)}">
       <div class="country-item-left">
-        <span class="country-item-flag">${esc(c.flag)}</span>
+        <span class="country-item-flag">${renderFlagGraphic(c.code, c.flag)}</span>
         <div class="country-item-names">
           <span class="country-item-zh">${esc(c.name_zh)}</span>
           <span class="country-item-en">${esc(c.name_en)}</span>
@@ -2596,7 +2919,7 @@ function showGroupModal(group) {
   const quickChipsHtml = countryBuckets.length ? `
     <div class="quick-flag-chips" id="grpQuickChips">
       <span class="small muted">按国家快选：</span>
-      ${countryBuckets.map(b => `<button type="button" class="quick-flag-chip" data-quick-cc="${esc(b.code)}" title="勾选全部 ${esc(b.name)} 节点">${esc(b.flag)} ${esc(b.code)} (${b.ids.length})</button>`).join('')}
+      ${countryBuckets.map(b => `<button type="button" class="quick-flag-chip" data-quick-cc="${esc(b.code)}" title="勾选全部 ${esc(b.name)} 节点">${countryFlagHtml(b.code, b.flag, 'sm')} ${esc(b.code)} (${b.ids.length})</button>`).join('')}
     </div>` : '';
 
   const nodeSortableRows = orderedNodes.map(nr => {
@@ -2608,7 +2931,7 @@ function showGroupModal(group) {
         <div class="sortable-item-left">
           <span class="drag-handle" title="上下拖动调整分组内节点顺序">${DRAG_HANDLE_SVG}</span>
           <span class="rank-badge mono" data-rank-badge>—</span>
-          ${nodeFlagHtml(nr.health, 'sm')}
+          ${nodeFlagHtml(nr.health, 'sm', nr.node.country_code)}
           <div class="sortable-item-meta">
             <span class="sortable-item-name">${esc(nr.node.name)}</span>
             ${otherGrp ? `<span class="pill-badge small">原属：${esc(otherGrp)}</span>` : `<span class="sortable-item-sub mono">${esc(nr.node.server)}:${nr.node.port}</span>`}
@@ -2818,7 +3141,7 @@ function showEndpointModal(ep) {
         <div class="sortable-item-left">
           <span class="drag-handle" title="上下拖动调整节点优先级">${DRAG_HANDLE_SVG}</span>
           <span class="rank-badge mono" data-rank-badge>—</span>
-          ${nodeFlagHtml(nr.health, 'sm')}
+          ${nodeFlagHtml(nr.health, 'sm', nr.node.country_code)}
           <div class="sortable-item-meta">
             <span class="sortable-item-name">${esc(nr.node.name)}</span>
             <span class="sortable-item-sub mono">${esc(latText || `${nr.node.server}:${nr.node.port}`)}</span>
@@ -2841,7 +3164,11 @@ function showEndpointModal(ep) {
     const members = nodes.filter(nr => nr.node.group_id === g.id);
     const isSel = initialSelectedGroup === g.id;
     const previewHtml = members.length
-      ? members.slice(0, 6).map((nr, i) => `<span class="ep-group-node-chip"><span class="mono">#${i + 1}</span>${nr.health.country_flag ? esc(nr.health.country_flag) : ''} ${esc(nr.node.name)}</span>`).join('') + (members.length > 6 ? `<span class="small muted">+${members.length - 6}</span>` : '')
+      ? members.slice(0, 6).map((nr, i) => {
+          const mcc = normalizeCountryCodeClient(nr.health.country_code || nr.node.country_code);
+          const mf = (mcc || nr.health.country_flag) ? countryFlagHtml(mcc, nr.health.country_flag, 'xs') : '';
+          return `<span class="ep-group-node-chip"><span class="mono">#${i + 1}</span>${mf} ${esc(nr.node.name)}</span>`;
+        }).join('') + (members.length > 6 ? `<span class="small muted">+${members.length - 6}</span>` : '')
       : `<span class="small muted">分组内暂无节点</span>`;
     return `
       <label class="ep-group-option ${isSel ? 'is-selected' : ''}" data-ep-group-opt="${esc(g.id)}">
@@ -3252,9 +3579,13 @@ document.getElementById('popRefreshBtn').addEventListener('click', async e => {
   try {
     await api('POST', '/api/nodes/probe', { mode: 'real' });
     await refresh();
-    const list = (status && status.nodes) || [];
-    const okCount = list.filter(x => x.health.status === 'healthy').length;
-    toast(`已刷新：${okCount}/${list.length} 个节点在线`);
+    if (isHostOffline(status)) {
+      toast(status.host_network.message || '当前本机未连接网络，恢复联网后将自动重测');
+    } else {
+      const list = (status && status.nodes) || [];
+      const okCount = list.filter(x => x.health.status === 'healthy').length;
+      toast(`已刷新：${okCount}/${list.length} 个节点在线`);
+    }
   } catch (err) {
     toast(err.message);
   } finally {
@@ -3660,9 +3991,13 @@ async function probeRealAllAction(btnEl) {
   try {
     await api('POST', '/api/nodes/probe', { mode: 'real' });
     await refresh();
-    const list = (status && status.nodes) || [];
-    const okCount = list.filter(x => x.health.status === 'healthy').length;
-    toast(`真实延迟检测完成：${okCount}/${list.length} 个节点在线`);
+    if (isHostOffline(status)) {
+      toast(status.host_network.message || '当前本机未连接网络，恢复联网后将自动重测');
+    } else {
+      const list = (status && status.nodes) || [];
+      const okCount = list.filter(x => x.health.status === 'healthy').length;
+      toast(`真实延迟检测完成：${okCount}/${list.length} 个节点在线`);
+    }
   } catch (err) {
     toast(err.message);
   } finally {
@@ -3673,6 +4008,7 @@ async function probeRealAllAction(btnEl) {
 document.getElementById('topProbeBtn').addEventListener('click', e => probeRealAllAction(e.currentTarget));
 document.getElementById('portsProbeBtn').addEventListener('click', () => probeRealAllAction(null));
 document.getElementById('criticalProbeBtn').addEventListener('click', () => probeRealAllAction(null));
+document.getElementById('offlineProbeBtn')?.addEventListener('click', () => probeRealAllAction(null));
 
 // 节点页批量四模式测速（真实延迟 / TCP Ping / 真实速度 / 自动逐一全测）
 document.getElementById('nodesProbeRealBtn').addEventListener('click', () => probeRealAllAction(null));

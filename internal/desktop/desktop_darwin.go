@@ -4,7 +4,7 @@ package desktop
 
 /*
 #cgo darwin CFLAGS: -x objective-c -fobjc-arc
-#cgo darwin LDFLAGS: -framework Cocoa -framework WebKit -framework UserNotifications
+#cgo darwin LDFLAGS: -framework Cocoa -framework WebKit -framework UserNotifications -framework Network -framework CoreText
 #include <stdlib.h>
 
 int hs_prx_darwin_is_main_thread(void);
@@ -302,5 +302,48 @@ func hsPrxDarwinOnQuit() {
 	activeMu.RUnlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+func dispatchDarwinPowerNetworkEvent(event string) {
+	activeMu.RLock()
+	opts := activeOpts
+	activeMu.RUnlock()
+	if opts.Engine != nil {
+		switch event {
+		case "sleep":
+			opts.Engine.HandleSystemSleep()
+		case "wake":
+			opts.Engine.HandleSystemWake()
+		case "network_online":
+			opts.Engine.HandleNetworkPathChanged(true)
+		case "network_offline":
+			opts.Engine.HandleNetworkPathChanged(false)
+		}
+		return
+	}
+	if opts.APIURL != "" {
+		go func() {
+			_ = desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodPost, "/api/desktop/power-network", map[string]string{"event": event}, nil)
+		}()
+	}
+}
+
+//export hsPrxDarwinOnSystemSleep
+func hsPrxDarwinOnSystemSleep() {
+	go dispatchDarwinPowerNetworkEvent("sleep")
+}
+
+//export hsPrxDarwinOnSystemWake
+func hsPrxDarwinOnSystemWake() {
+	go dispatchDarwinPowerNetworkEvent("wake")
+}
+
+//export hsPrxDarwinOnNetworkPathChanged
+func hsPrxDarwinOnNetworkPathChanged(online C.int) {
+	if online != 0 {
+		go dispatchDarwinPowerNetworkEvent("network_online")
+	} else {
+		go dispatchDarwinPowerNetworkEvent("network_offline")
 	}
 }

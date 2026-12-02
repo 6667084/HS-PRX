@@ -1151,22 +1151,35 @@ function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
   const anyDown = baseEps.some(e => e.all_down);
 
   if (dotEl && sumEl) {
+    const todayTotal = Number(st.today_total) || 0;
+    const todayUp = Number(st.today_upload) || 0;
+    const todayDown = Number(st.today_download) || 0;
+    const allTotal = Number(st.total_bytes) || 0;
+    const liveDown = Number(st.down_bps) || 0;
+    const liveUp = Number(st.up_bps) || 0;
+    const conns = Number(st.active_connections) || 0;
+    const todayTxt = fmtBytes(todayTotal);
+    const hasLiveRate = running && (anyFlowing || liveDown > 0 || liveUp > 0);
+    const summaryWrap = sumEl.parentElement;
+    if (summaryWrap) {
+      summaryWrap.title =
+        `今日流量：${todayTxt}（↑ ${fmtBytes(todayUp)} / ↓ ${fmtBytes(todayDown)}）\n` +
+        `累计总流量：${fmtBytes(allTotal)}\n` +
+        `实时速率：↓ ${fmtRate(liveDown)} / ↑ ${fmtRate(liveUp)} · 活跃连接：${conns}`;
+    }
+
     if (!running) {
       dotEl.className = 'dot';
-      sumEl.innerHTML = '代理内核已停止';
-    } else if (anyFlowing) {
+      sumEl.innerHTML = `<strong>已停止</strong> · 今日 <span class="mono">${esc(todayTxt)}</span>`;
+    } else if (hasLiveRate) {
       dotEl.className = 'dot ok pulse-ok';
-      const downTxt = fmtRate(st.down_bps || 0);
-      const upTxt = fmtRate(st.up_bps || 0);
-      const conns = Number(st.active_connections) || 0;
-      sumEl.innerHTML = `<strong>${flowingEps.length} 端口传输中</strong> · ↓ ${esc(downTxt)} · ↑ ${esc(upTxt)}${conns > 0 ? ` · ${conns}连接` : ''}`;
+      sumEl.innerHTML = `今日 <strong class="mono">${esc(todayTxt)}</strong> · <span class="pop-flow-rates mono">↓ ${esc(fmtRate(liveDown))} ↑ ${esc(fmtRate(liveUp))}</span>`;
     } else if (anyDown) {
       dotEl.className = 'dot down';
-      sumEl.innerHTML = `<strong>节点故障</strong> · 今日 ${esc(fmtBytes(st.today_total || 0))}`;
+      sumEl.innerHTML = `<strong>节点故障</strong> · 今日 <span class="mono">${esc(todayTxt)}</span>`;
     } else {
       dotEl.className = 'dot ok';
-      const readyCount = baseEps.filter(e => e.endpoint.enabled && !e.all_down && e.active_node_id).length;
-      sumEl.innerHTML = `<strong>${readyCount}/${baseEps.length} 端口就绪</strong> · 今日 ${esc(fmtBytes(st.today_total || 0))}`;
+      sumEl.innerHTML = `今日 <strong class="mono">${esc(todayTxt)}</strong> · <span class="pop-flow-rates mono">↓ 0 B/s</span>`;
     }
   }
 
@@ -1671,11 +1684,6 @@ function renderPopover() {
   setSwitch(document.getElementById('popCoreSwitch'), running);
   const coreVer = status.core.version ? `sing-box ${status.core.version}` : (running ? '内核运行中' : '内核已停止');
   document.getElementById('popServiceSub').textContent = `${coreVer} · ${healthyNodes}/${nodes.length} 节点在线`;
-
-  document.getElementById('popTodayTotal').textContent = fmtBytes(st.today_total || 0);
-  document.getElementById('popTodaySplit').textContent = `↑${fmtBytesCompact(st.today_upload || 0)} ↓${fmtBytesCompact(st.today_download || 0)}`;
-  document.getElementById('popLiveRate').textContent = `↓ ${fmtRate(st.down_bps || 0)}`;
-  document.getElementById('popActiveConns').textContent = `↑${fmtBytesCompact(st.up_bps || 0)}/s · ${st.active_connections || 0}连接`;
   syncRouteSelectors(status.routing.mode);
 
   // Mini 14-day heatmap

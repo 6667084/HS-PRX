@@ -57,7 +57,7 @@
         <span id="popCriticalText"></span>
       </div>
 
-      <!-- 代理服务开关与核心速览 -->
+      <!-- 代理服务开关与分流模式 -->
       <div class="surface pop-card">
         <div class="pop-service-row">
           <div class="pop-service-main">
@@ -68,18 +68,6 @@
             <input type="checkbox" id="popCoreSwitch" />
             <span class="switch-track"></span>
           </label>
-        </div>
-        <div class="pop-kpi-grid pop-kpi-2">
-          <div class="pop-kpi">
-            <div class="pop-kpi-lbl">今日流量</div>
-            <div class="pop-kpi-val mono" id="popTodayTotal">0 B</div>
-            <div class="pop-kpi-sub mono" id="popTodaySplit">↑ 0 B · ↓ 0 B</div>
-          </div>
-          <div class="pop-kpi">
-            <div class="pop-kpi-lbl">实时速率</div>
-            <div class="pop-kpi-val mono" id="popLiveRate">↓ 0 B/s</div>
-            <div class="pop-kpi-sub mono" id="popActiveConns">↑0B/s · 0连接</div>
-          </div>
         </div>
         <div class="pop-route-row">
           <span class="pop-route-lbl">分流</span>
@@ -140,7 +128,6 @@
       <!-- 代理端口与出口节点（默认折叠展示，点击展开；仅显示真实延迟） -->
       <div class="pop-section-head">
         <span>代理端口</span>
-        <span class="small muted">点击展开节点 · 真实延迟</span>
       </div>
       <div class="pop-ports-wrap" id="popPortsWrap"></div>
     </div>

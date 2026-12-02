@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -232,10 +233,29 @@ func cmdApp(ctx *cliContext, args []string) int {
 		return 1
 	}
 
+	// Cache current executable / .app bundle path BEFORE any self-update can swap it on disk.
+	cachedTargetKind, cachedTargetPath := updater.ResolveCurrentAppTarget()
+
 	// Enforce strict single-instance desktop UI / menu bar icon lock so enabling both
 	// system LaunchDaemon and user LaunchAgent (or double-clicking HS-PRX.app again)
 	// never spawns two menu bar icons or two GUI processes.
-	desktopLock, lockErr := daemon.AcquireDesktopLock(ctx.paths.RuntimeDir)
+	// When a recent in-place upgrade relaunch marker is present, wait patiently for the
+	// exiting older desktop process to release the lock instead of activating the dying instance.
+	relaunchPending := updater.HasRecentRelaunchMarker(ctx.paths.RuntimeDir, 45*time.Second)
+	var desktopLock *daemon.InstanceLock
+	var lockErr error
+	desktopLockDeadline := time.Now().Add(12 * time.Second)
+	for {
+		desktopLock, lockErr = daemon.AcquireDesktopLock(ctx.paths.RuntimeDir)
+		if lockErr == nil {
+			break
+		}
+		if errors.Is(lockErr, daemon.ErrAlreadyRunning) && relaunchPending && time.Now().Before(desktopLockDeadline) {
+			time.Sleep(150 * time.Millisecond)
+			continue
+		}
+		break
+	}
 	if lockErr != nil {
 		if errors.Is(lockErr, daemon.ErrAlreadyRunning) {
 			if !*minimized {
@@ -253,22 +273,68 @@ func cmdApp(ctx *cliContext, args []string) int {
 		fmt.Fprintf(os.Stderr, "错误：%v\n", err)
 		return 1
 	}
+	updater.ClearRelaunchMarker(ctx.paths.RuntimeDir)
 
 	apiBase := ctx.apiURL
 	apiTok := ctx.token
 	deskKey := ""
+	attachedDaemonPID := 0
 	if !attached && srv != nil {
 		apiBase = srv.URL()
 		apiTok = strings.TrimSpace(eng.Config().API.Token)
 		deskKey = srv.DesktopKey()
 	} else if attached {
-		_, deskKey = readRuntimeAPIInfo(ctx.paths)
+		rtListen, rtKey, rtPID := readRuntimeAPIInfoWithPID(ctx.paths)
+		if rtListen != "" {
+			apiBase = clientAPIURL(rtListen)
+		}
+		deskKey = rtKey
+		attachedDaemonPID = rtPID
+	}
+
+	var restartOnce sync.Once
+	triggerDesktopRestart := func(targetKind, targetPath, version string, serverPID int) {
+		restartOnce.Do(func() {
+			if strings.TrimSpace(targetPath) == "" {
+				targetKind = cachedTargetKind
+				targetPath = cachedTargetPath
+			}
+			_ = updater.WriteRelaunchMarker(ctx.paths.RuntimeDir, os.Getpid(), version)
+			extraWaitPID := 0
+			if attached {
+				if serverPID > 1 && serverPID != os.Getpid() {
+					extraWaitPID = serverPID
+				} else if attachedDaemonPID > 1 && attachedDaemonPID != os.Getpid() {
+					extraWaitPID = attachedDaemonPID
+				}
+			}
+			if strings.TrimSpace(targetPath) != "" {
+				_ = updater.SpawnRelaunchHelperWithOptions(updater.RelaunchOptions{
+					TargetKind:   targetKind,
+					TargetPath:   targetPath,
+					OrigArgs:     os.Args[1:],
+					DataDir:      ctx.paths.DataDir,
+					RuntimeDir:   ctx.paths.RuntimeDir,
+					WaitPID:      os.Getpid(),
+					ExtraWaitPID: extraWaitPID,
+				})
+			}
+			// Safety watchdog: ensure the exiting desktop process never hangs indefinitely
+			// and blocks the relaunch helper from bringing up the upgraded app.
+			time.AfterFunc(10*time.Second, func() {
+				if !attached && lock != nil {
+					lock.Release()
+				}
+				desktopLock.Release()
+				os.Exit(0)
+			})
+			desktop.Quit()
+		})
 	}
 
 	if !attached && eng != nil {
 		eng.SetRestartHandler(func(res updater.AppResult) {
-			_ = updater.SpawnRelaunchHelper(res.TargetKind, res.TargetPath, os.Args[1:])
-			desktop.Quit()
+			triggerDesktopRestart(res.TargetKind, res.TargetPath, res.Version, res.ServerPID)
 		})
 	}
 
@@ -279,27 +345,6 @@ func cmdApp(ctx *cliContext, args []string) int {
 		desktop.Quit()
 	}()
 
-	var onAttachedRestart func(targetKind, targetPath, version string)
-	if attached {
-		onAttachedRestart = func(targetKind, targetPath, version string) {
-			if targetPath == "" {
-				if exe, eerr := os.Executable(); eerr == nil {
-					if idx := strings.Index(exe, ".app/Contents/MacOS/"); idx > 0 {
-						targetKind = "macos_app"
-						targetPath = exe[:idx+4]
-					} else {
-						targetKind = "binary"
-						targetPath = exe
-					}
-				}
-			}
-			if targetPath != "" {
-				_ = updater.SpawnRelaunchHelper(targetKind, targetPath, os.Args[1:])
-			}
-			desktop.Quit()
-		}
-	}
-
 	err = desktop.Run(desktop.Options{
 		Engine:       eng,
 		APIURL:       apiBase,
@@ -308,7 +353,7 @@ func cmdApp(ctx *cliContext, args []string) int {
 		URL:          uiURL,
 		Title:        "HS-PRX",
 		Minimized:    *minimized,
-		OnAppRestart: onAttachedRestart,
+		OnAppRestart: triggerDesktopRestart,
 		OnQuit: func() {
 			if !attached {
 				shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -389,7 +434,14 @@ func cmdServe(ctx *cliContext, args []string) int {
 
 	restartCh := make(chan struct{}, 1)
 	eng.SetRestartHandler(func(res updater.AppResult) {
-		_ = updater.SpawnRelaunchHelper(res.TargetKind, res.TargetPath, os.Args[1:])
+		_ = updater.SpawnRelaunchHelperWithOptions(updater.RelaunchOptions{
+			TargetKind: res.TargetKind,
+			TargetPath: res.TargetPath,
+			OrigArgs:   os.Args[1:],
+			DataDir:    ctx.paths.DataDir,
+			RuntimeDir: ctx.paths.RuntimeDir,
+			WaitPID:    os.Getpid(),
+		})
 		select {
 		case restartCh <- struct{}{}:
 		default:
@@ -456,18 +508,41 @@ func startOrAttachRuntime(ctx *cliContext, listenOverride string, allowAttach bo
 		return nil, nil, nil, "", false, err
 	}
 
-	lock, err := daemon.AcquireInstanceLock(ctx.paths.RuntimeDir)
-	if err != nil {
-		if errors.Is(err, daemon.ErrAlreadyRunning) && allowAttach {
-			// Verify the already-running daemon responds cleanly; attach desktop window to it!
+	var (
+		lock *daemon.InstanceLock
+		err  error
+	)
+	attachDeadline := time.Now().Add(15 * time.Second)
+	for {
+		lock, err = daemon.AcquireInstanceLock(ctx.paths.RuntimeDir)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, daemon.ErrAlreadyRunning) || !allowAttach {
+			return nil, nil, nil, "", false, err
+		}
+
+		// Refresh live daemon listen address & desktop key on every attempt so we seamlessly
+		// attach even if the background service just restarted or bound a new port.
+		rtListen, rtKey := readRuntimeAPIInfo(ctx.paths)
+		if rtListen != "" {
+			ctx.apiURL = clientAPIURL(rtListen)
+		}
+		if ctx.apiURL != "" {
 			var snap app.StatusSnapshot
 			if pingErr := ctx.apiDo(http.MethodGet, "/api/status", nil, &snap); pingErr == nil {
-				_, rtKey := readRuntimeAPIInfo(ctx.paths)
 				attachURL := buildDesktopUIURL(ctx.apiURL, ctx.token, rtKey)
 				return nil, nil, nil, attachURL, true, nil
 			}
 		}
-		return nil, nil, nil, "", false, err
+
+		// During an in-place upgrade restart or boot-time startup, the background daemon may
+		// temporarily hold hs-prx.lock while shutting down or initializing sing-box before HTTP
+		// comes up. Wait patiently and retry instead of exiting immediately.
+		if !time.Now().Before(attachDeadline) {
+			return nil, nil, nil, "", false, err
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
 
 	eng, err := app.NewEngine(ctx.paths)
@@ -2415,7 +2490,7 @@ func printProbeStatusLine(st map[string]any) {
 	fmt.Printf("%-14s 状态:%-8s 真实延迟:%-16s TCP Ping:%-14s 真实速度:%s\n", id, status, realStr, tcpStr, spdStr)
 }
 
-func readRuntimeAPIInfo(paths config.Paths) (listen, desktopKey string) {
+func readRuntimeAPIInfoWithPID(paths config.Paths) (listen, desktopKey string, pid int) {
 	if paths.RuntimeDir != "" {
 		if rawKey, err := os.ReadFile(filepath.Join(paths.RuntimeDir, "desktop.key")); err == nil {
 			if k := strings.TrimSpace(string(rawKey)); len(k) >= 24 {
@@ -2425,7 +2500,7 @@ func readRuntimeAPIInfo(paths config.Paths) (listen, desktopKey string) {
 	}
 	data, err := os.ReadFile(filepath.Join(paths.RuntimeDir, "api-listen.json"))
 	if err != nil {
-		return "", desktopKey
+		return "", desktopKey, 0
 	}
 	var payload struct {
 		Listen     string `json:"listen"`
@@ -2433,17 +2508,23 @@ func readRuntimeAPIInfo(paths config.Paths) (listen, desktopKey string) {
 		DesktopKey string `json:"desktop_key"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil || strings.TrimSpace(payload.Listen) == "" {
-		return "", desktopKey
+		return "", desktopKey, 0
 	}
 	if payload.PID > 0 {
-		if err := syscall.Kill(payload.PID, 0); err != nil {
-			return "", desktopKey
+		// EPERM indicates the process is alive under another UID (e.g. system LaunchDaemon).
+		if err := syscall.Kill(payload.PID, 0); err != nil && !errors.Is(err, syscall.EPERM) {
+			return "", desktopKey, 0
 		}
 	}
 	if k := strings.TrimSpace(payload.DesktopKey); k != "" {
 		desktopKey = k
 	}
-	return strings.TrimSpace(payload.Listen), desktopKey
+	return strings.TrimSpace(payload.Listen), desktopKey, payload.PID
+}
+
+func readRuntimeAPIInfo(paths config.Paths) (listen, desktopKey string) {
+	listen, desktopKey, _ = readRuntimeAPIInfoWithPID(paths)
+	return listen, desktopKey
 }
 
 func readRuntimeAPIListen(paths config.Paths) string {

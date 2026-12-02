@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
 )
@@ -200,5 +202,57 @@ func TestServiceManagerDetectionAndRestartExitCode(t *testing.T) {
 	t.Setenv("INVOCATION_ID", "systemd-unit-123")
 	if !IsManagedByServiceManager() {
 		t.Fatalf("expected IsManagedByServiceManager=true under systemd INVOCATION_ID")
+	}
+
+	if !matchLaunchctlPrintPID("system/io.hsprx.daemon = {\n\tstate = running\n\tpid = 4242\n}\n", 4242) {
+		t.Fatalf("expected matchLaunchctlPrintPID to match exact pid line")
+	}
+	if matchLaunchctlPrintPID("system/io.hsprx.daemon = {\n\tstate = running\n\tpid = 42420\n}\n", 4242) {
+		t.Fatalf("matchLaunchctlPrintPID must not prefix-match another PID")
+	}
+}
+
+func TestRelaunchMarkerAndMacOSRelaunchScript(t *testing.T) {
+	rtDir := t.TempDir()
+	if HasRecentRelaunchMarker(rtDir, 30*time.Second) {
+		t.Fatalf("expected no relaunch marker initially")
+	}
+	if err := WriteRelaunchMarker(rtDir, 12345, "1.9.1"); err != nil {
+		t.Fatalf("WriteRelaunchMarker failed: %v", err)
+	}
+	if !HasRecentRelaunchMarker(rtDir, 30*time.Second) {
+		t.Fatalf("expected HasRecentRelaunchMarker=true immediately after write")
+	}
+	ClearRelaunchMarker(rtDir)
+	if HasRecentRelaunchMarker(rtDir, 30*time.Second) {
+		t.Fatalf("expected HasRecentRelaunchMarker=false after clear")
+	}
+
+	script := buildMacOSAppRelaunchScript(RelaunchOptions{
+		TargetKind:   "macos_app",
+		TargetPath:   "/Applications/HS-PRX.app",
+		DataDir:      t.TempDir(),
+		RuntimeDir:   rtDir,
+		WaitPID:      54321,
+		ExtraWaitPID: 54300,
+	})
+	for _, must := range []string{
+		"LOCK_FILE=",
+		"/usr/bin/open -n",
+		"/usr/bin/open -a",
+		"lsregister",
+		"env -u XPC_SERVICE_NAME -u LAUNCH_JOB_LABEL nohup",
+		"wait_new_alive",
+	} {
+		if !strings.Contains(script, must) {
+			t.Fatalf("expected macOS relaunch script to contain %q:\n%s", must, script)
+		}
+	}
+	if shPath, err := exec.LookPath("sh"); err == nil {
+		cmd := exec.Command(shPath, "-n")
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("generated macOS relaunch script has shell syntax error: %v (%s)", err, string(out))
+		}
 	}
 }

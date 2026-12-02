@@ -6,6 +6,7 @@
 #import <UserNotifications/UserNotifications.h>
 #import <WebKit/WebKit.h>
 #include <stdatomic.h>
+#include <unistd.h>
 
 extern void hsPrxDarwinSetRoutingMode(char *mode);
 extern void hsPrxDarwinProbeNow(void);
@@ -15,6 +16,7 @@ extern void hsPrxDarwinOnSystemSleep(void);
 extern void hsPrxDarwinOnSystemWake(void);
 extern void hsPrxDarwinOnNetworkPathChanged(int online);
 extern void hsPrxDarwinOnQuit(void);
+extern void hsPrxDarwinOnRelaunchApp(char *targetKind, char *targetPath, char *version, int serverPID);
 
 // Detect whether the host macOS Apple Color Emoji font renders the TW flag emoji in color
 // (China mainland macOS devices hide the glyph, rendering blank or monochrome missing boxes).
@@ -1038,6 +1040,12 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
         }
     } else if ([action isEqualToString:@"saveFile"]) {
         [self handleSaveFileMessage:dict fromWebView:message.webView];
+    } else if ([action isEqualToString:@"relaunchApp"]) {
+        NSString *tk = [dict[@"target_kind"] isKindOfClass:[NSString class]] ? dict[@"target_kind"] : @"";
+        NSString *tp = [dict[@"target_path"] isKindOfClass:[NSString class]] ? dict[@"target_path"] : @"";
+        NSString *ver = [dict[@"version"] isKindOfClass:[NSString class]] ? dict[@"version"] : @"";
+        int spid = [dict[@"server_pid"] isKindOfClass:[NSNumber class]] ? [dict[@"server_pid"] intValue] : 0;
+        hsPrxDarwinOnRelaunchApp((char *)[tk UTF8String], (char *)[tp UTF8String], (char *)[ver UTF8String], spid);
     } else if ([action isEqualToString:@"quit"]) {
         [self quitApp:nil];
     }
@@ -1185,6 +1193,13 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
             }
         });
         CFRunLoopWakeUp(CFRunLoopGetMain());
+        // Safety fallback: hsPrxDarwinOnQuit() has already shut down the engine and released
+        // all locks; if AppKit is stuck in a modal/tracking loop and fails to return from
+        // [NSApp run], exit cleanly so the detached relaunch helper is never blocked.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            _exit(0);
+        });
     });
 }
 

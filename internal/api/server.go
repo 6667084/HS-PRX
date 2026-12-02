@@ -2211,6 +2211,7 @@ func (s *Server) handleRunAppUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	willRestart := res.Updated && s.engine.HasRestartHandler()
 	if willRestart {
+		res.ServerPID = os.Getpid()
 		res.Restarting = true
 		res.Message = fmt.Sprintf("HS-PRX 已升级至 v%s，正在自动重启应用…", res.Version)
 	}

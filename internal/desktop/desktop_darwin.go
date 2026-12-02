@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/6667084/HS-PRX/internal/app"
@@ -308,6 +309,24 @@ func hsPrxDarwinOnQuit() {
 	activeMu.RUnlock()
 	if fn != nil {
 		fn()
+	}
+}
+
+//export hsPrxDarwinOnRelaunchApp
+func hsPrxDarwinOnRelaunchApp(cKind, cPath, cVer *C.char, serverPID C.int) {
+	kind := C.GoString(cKind)
+	path := C.GoString(cPath)
+	ver := C.GoString(cVer)
+	spid := int(serverPID)
+	activeMu.RLock()
+	fn := activeOpts.OnAppRestart
+	activeMu.RUnlock()
+	if fn != nil {
+		// Brief delay lets the WebView finish painting the "restarting" toast before quitting.
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			fn(kind, path, ver, spid)
+		}()
 	}
 }
 

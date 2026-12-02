@@ -5474,12 +5474,22 @@ document.getElementById('upgradeAppBtn').addEventListener('click', async e => {
     toast(res.message || (res.updated ? `已升级至 v${res.version}` : `当前已是最新版 v${res.version}`));
     if (res.updated && res.restarting) {
       btn.textContent = '重启中…';
+      // Notify native macOS desktop shell directly as a reliable fallback alongside SSE `app_restarting`,
+      // so attached desktop instances never miss a restart signal even if SSE is momentarily reconnecting.
+      postNative({
+        action: 'relaunchApp',
+        target_kind: res.target_kind || '',
+        target_path: res.target_path || '',
+        version: res.version || '',
+        server_pid: res.server_pid || 0
+      });
       const targetVer = res.version;
       const started = Date.now();
       const poll = async () => {
         if (Date.now() - started > 30000) {
           btn.disabled = false;
           btn.textContent = orig;
+          toast(`已升级至 v${targetVer}；若界面未自动刷新，请从「应用程序」重新打开 HS-PRX`);
           return;
         }
         try {

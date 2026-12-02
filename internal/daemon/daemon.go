@@ -665,6 +665,11 @@ func buildMacOSPlist(absBin string, paths config.Paths, mode string, system bool
 	if system && targetUser != "" && targetUser != "root" {
 		userBlock = fmt.Sprintf("  <key>UserName</key>\n  <string>%s</string>\n", xmlEscape(targetUser))
 	}
+	abandonBlock := ""
+	if mode == "app" && !system {
+		// Allow detached self-update relaunch helpers spawned by the tray GUI to outlive LaunchAgent exit.
+		abandonBlock = "  <key>AbandonProcessGroup</key>\n  <true/>\n"
+	}
 
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -696,7 +701,7 @@ func buildMacOSPlist(absBin string, paths config.Paths, mode string, system bool
     <key>SuccessfulExit</key>
     <false/>
   </dict>
-  <key>ThrottleInterval</key>
+%s  <key>ThrottleInterval</key>
   <integer>5</integer>
   <key>StandardOutPath</key>
   <string>%s</string>
@@ -706,7 +711,7 @@ func buildMacOSPlist(absBin string, paths config.Paths, mode string, system bool
 </plist>
 `, label, userBlock, progArgs, xmlEscape(home), xmlEscape(stdPath),
 		xmlEscape(paths.ConfigDir), xmlEscape(paths.DataDir), xmlEscape(paths.DataDir),
-		xmlEscape(launchdLog), xmlEscape(launchdLog))
+		abandonBlock, xmlEscape(launchdLog), xmlEscape(launchdLog))
 }
 
 func buildLinuxSystemdUnit(absBin string, paths config.Paths, system bool, targetUser string) string {

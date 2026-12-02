@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -36,6 +38,7 @@ type AppResult struct {
 	Version        string `json:"version"`
 	TargetKind     string `json:"target_kind,omitempty"`
 	TargetPath     string `json:"target_path,omitempty"`
+	ServerPID      int    `json:"server_pid,omitempty"`
 	Restarting     bool   `json:"restarting"`
 	Message        string `json:"message"`
 }
@@ -769,6 +772,114 @@ func (m *Manager) setAppErr(err error) {
 // (where KeepAlive has SuccessfulExit=false) so the OS service manager reliably relaunches the updated binary.
 const RestartExitCode = 75
 
+const relaunchMarkerFilename = "relaunch.pending"
+
+type relaunchMarker struct {
+	OldPID    int       `json:"old_pid"`
+	Version   string    `json:"version,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ResolveCurrentAppTarget resolves the current executable or macOS .app bundle path.
+// Desktop processes should call this early at startup and cache the result so an in-place
+// bundle swap never causes a late os.Executable() lookup to point to a moved/deleted ".old" path.
+func ResolveCurrentAppTarget() (targetKind, targetPath string) {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return "", ""
+	}
+	if realExe, err := filepath.EvalSymlinks(exe); err == nil && realExe != "" {
+		exe = realExe
+	}
+	if runtime.GOOS == "darwin" {
+		const marker = ".app/Contents/MacOS/"
+		if idx := strings.Index(exe, marker); idx > 0 {
+			return "macos_app", exe[:idx+4]
+		}
+	}
+	return "binary", exe
+}
+
+// WriteRelaunchMarker records a short-lived marker in runtimeDir so the freshly relaunched
+// desktop instance knows an in-place upgrade restart is underway and patiently waits for
+// locks/daemon transitions instead of exiting on a transient race.
+func WriteRelaunchMarker(runtimeDir string, oldPID int, version string) error {
+	if strings.TrimSpace(runtimeDir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(relaunchMarker{
+		OldPID:    oldPID,
+		Version:   strings.TrimSpace(version),
+		CreatedAt: time.Now(),
+	})
+	if err != nil {
+		return err
+	}
+	return writeAtomicBytes(filepath.Join(runtimeDir, relaunchMarkerFilename), append(payload, '\n'), 0o600)
+}
+
+// HasRecentRelaunchMarker reports whether a relaunch marker written within maxAge exists in runtimeDir.
+func HasRecentRelaunchMarker(runtimeDir string, maxAge time.Duration) bool {
+	if strings.TrimSpace(runtimeDir) == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(runtimeDir, relaunchMarkerFilename))
+	if err != nil {
+		return false
+	}
+	var mk relaunchMarker
+	if err := json.Unmarshal(raw, &mk); err != nil {
+		return false
+	}
+	if mk.CreatedAt.IsZero() {
+		return false
+	}
+	if maxAge <= 0 {
+		maxAge = 45 * time.Second
+	}
+	age := time.Since(mk.CreatedAt)
+	return age >= -5*time.Second && age <= maxAge
+}
+
+// ClearRelaunchMarker removes the transient upgrade relaunch marker.
+func ClearRelaunchMarker(runtimeDir string) {
+	if strings.TrimSpace(runtimeDir) == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(runtimeDir, relaunchMarkerFilename))
+}
+
+var darwinLaunchDaemonPIDChecker = defaultDarwinLaunchDaemonPIDChecker
+
+func defaultDarwinLaunchDaemonPIDChecker(pid int) bool {
+	if runtime.GOOS != "darwin" || pid <= 1 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "launchctl", "print", "system/io.hsprx.daemon").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return matchLaunchctlPrintPID(string(out), pid)
+}
+
+func matchLaunchctlPrintPID(out string, pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	needle := "pid = " + strconv.Itoa(pid)
+	for _, line := range strings.Split(out, "\n") {
+		if strings.TrimSpace(line) == needle {
+			return true
+		}
+	}
+	return false
+}
+
 // IsManagedByServiceManager reports whether the current background service process is supervised by
 // Linux systemd or macOS LaunchDaemon and should delegate restart to the OS service manager.
 func IsManagedByServiceManager() bool {
@@ -778,18 +889,185 @@ func IsManagedByServiceManager() bool {
 	if svc := strings.TrimSpace(os.Getenv("XPC_SERVICE_NAME")); svc != "" && strings.Contains(svc, "io.hsprx.daemon") {
 		return true
 	}
+	// On macOS, some LaunchDaemon configurations report XPC_SERVICE_NAME="0" or omit it.
+	// When parent PID is launchd (1), verify directly whether system/io.hsprx.daemon owns our PID.
+	if runtime.GOOS == "darwin" && os.Getppid() == 1 && darwinLaunchDaemonPIDChecker != nil {
+		if darwinLaunchDaemonPIDChecker(os.Getpid()) {
+			return true
+		}
+	}
 	return false
+}
+
+// RelaunchOptions controls how the detached post-upgrade relaunch helper waits and verifies startup.
+type RelaunchOptions struct {
+	TargetKind   string
+	TargetPath   string
+	OrigArgs     []string
+	DataDir      string
+	RuntimeDir   string
+	WaitPID      int // defaults to os.Getpid()
+	ExtraWaitPID int // optional background daemon PID to wait briefly for in attached desktop mode
 }
 
 // SpawnRelaunchHelper spawns a detached shell helper that waits for the current PID to exit cleanly
 // and then launches the upgraded HS-PRX app or binary.
+func SpawnRelaunchHelper(targetKind, targetPath string, origArgs []string) error {
+	return SpawnRelaunchHelperWithOptions(RelaunchOptions{
+		TargetKind: targetKind,
+		TargetPath: targetPath,
+		OrigArgs:   origArgs,
+	})
+}
+
+func buildMacOSAppRelaunchScript(opts RelaunchOptions) string {
+	pid := opts.WaitPID
+	if pid <= 0 {
+		pid = os.Getpid()
+	}
+	quotedApp := shellQuote(opts.TargetPath)
+	binPath := filepath.Join(opts.TargetPath, "Contents", "MacOS", "hs-prx")
+	quotedBin := shellQuote(binPath)
+	lsreg := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+	logTarget := "/dev/null"
+	if strings.TrimSpace(opts.DataDir) != "" {
+		logTarget = shellQuote(filepath.Join(opts.DataDir, "relaunch.log"))
+	}
+
+	lockFile := ""
+	if strings.TrimSpace(opts.RuntimeDir) != "" {
+		lockFile = filepath.Join(opts.RuntimeDir, "hs-prx-desktop.lock")
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "LOG=%s\n", logTarget)
+	b.WriteString("log() { [ \"$LOG\" != \"/dev/null\" ] && printf '[%s] %s\\n' \"$(date '+%H:%M:%S')\" \"$*\" >> \"$LOG\" 2>/dev/null || true; }\n")
+	if logTarget != "/dev/null" {
+		b.WriteString(": > \"$LOG\" 2>/dev/null || true\n")
+	}
+	fmt.Fprintf(&b, "OLD_PID=%d\n", pid)
+	fmt.Fprintf(&b, "EXTRA_PID=%d\n", opts.ExtraWaitPID)
+	fmt.Fprintf(&b, "APP=%s\n", quotedApp)
+	fmt.Fprintf(&b, "BIN=%s\n", quotedBin)
+	fmt.Fprintf(&b, "LSREG=%s\n", shellQuote(lsreg))
+	fmt.Fprintf(&b, "LOCK_FILE=%s\n", shellQuote(lockFile))
+
+	b.WriteString(`log "relaunch helper started old_pid=$OLD_PID extra_pid=$EXTRA_PID app=$APP"
+i=0
+while kill -0 "$OLD_PID" 2>/dev/null && [ "$i" -lt 150 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+if kill -0 "$OLD_PID" 2>/dev/null; then
+  log "old_pid=$OLD_PID still alive after 30s, sending TERM"
+  kill -TERM "$OLD_PID" 2>/dev/null || true
+  j=0
+  while kill -0 "$OLD_PID" 2>/dev/null && [ "$j" -lt 15 ]; do
+    sleep 0.2
+    j=$((j + 1))
+  done
+fi
+log "old_pid exited wait_ticks=$i"
+if [ "$EXTRA_PID" -gt 1 ] && [ "$EXTRA_PID" -ne "$OLD_PID" ]; then
+  k=0
+  while kill -0 "$EXTRA_PID" 2>/dev/null && [ "$k" -lt 30 ]; do
+    sleep 0.2
+    k=$((k + 1))
+  done
+  log "extra_pid wait_ticks=$k"
+fi
+sleep 0.35
+if [ -x /usr/bin/xattr ]; then
+  /usr/bin/xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1 || true
+fi
+if [ -x "$LSREG" ]; then
+  "$LSREG" -f "$APP" >/dev/null 2>&1 || true
+fi
+
+is_new_alive() {
+  if [ -n "$LOCK_FILE" ]; then
+    if [ -f "$LOCK_FILE" ]; then
+      npid="$(tr -dc '0-9' < "$LOCK_FILE" 2>/dev/null || true)"
+      if [ -n "$npid" ] && [ "$npid" -gt 1 ] && [ "$npid" != "$OLD_PID" ] && [ "$npid" != "$EXTRA_PID" ] && kill -0 "$npid" 2>/dev/null; then
+        return 0
+      fi
+    fi
+    return 1
+  fi
+  for p in $(pgrep -f "$BIN" 2>/dev/null || true); do
+    if [ -n "$p" ] && [ "$p" != "$OLD_PID" ] && [ "$p" != "$EXTRA_PID" ] && [ "$p" != "$$" ] && kill -0 "$p" 2>/dev/null; then
+      cmdline="$(ps -p "$p" -o command= 2>/dev/null || true)"
+      case "$cmdline" in
+        *" serve"*) ;;
+        *) return 0 ;;
+      esac
+    fi
+  done
+  return 1
+}
+
+wait_new_alive() {
+  w=0
+  while [ "$w" -lt 14 ]; do
+    if is_new_alive; then
+      # Confirm the new process stays alive briefly and didn't exit immediately on startup race.
+      sleep 0.4
+      if is_new_alive; then
+        return 0
+      fi
+    fi
+    sleep 0.25
+    w=$((w + 1))
+  done
+  return 1
+}
+
+launched=0
+for attempt in 1 2 3; do
+  if [ "$attempt" -eq 2 ]; then
+    log "attempt 2: /usr/bin/open -a $APP"
+    /usr/bin/open -a "$APP" >> "$LOG" 2>&1 || true
+  else
+    if [ "$attempt" -eq 3 ] && [ -x "$LSREG" ]; then
+      "$LSREG" -f "$APP" >/dev/null 2>&1 || true
+    fi
+    log "attempt $attempt: /usr/bin/open -n $APP"
+    /usr/bin/open -n "$APP" >> "$LOG" 2>&1 || true
+  fi
+  if wait_new_alive; then
+    launched=1
+    log "relaunch verified alive on attempt $attempt"
+    break
+  fi
+  log "attempt $attempt did not produce live instance yet"
+  sleep 0.6
+done
+
+if [ "$launched" -eq 0 ] && [ -x "$BIN" ]; then
+  log "falling back to direct binary launch: $BIN"
+  env -u XPC_SERVICE_NAME -u LAUNCH_JOB_LABEL nohup "$BIN" >/dev/null 2>&1 </dev/null &
+  if wait_new_alive; then
+    launched=1
+    log "fallback binary launch verified alive"
+  else
+    log "fallback binary launch failed to verify"
+  fi
+fi
+`)
+	return b.String()
+}
+
+// SpawnRelaunchHelperWithOptions spawns a detached shell helper that waits for the current PID
+// to exit cleanly, launches the upgraded HS-PRX app or binary, and verifies that the new instance
+// actually starts (falling back to direct binary launch if macOS LaunchServices fails silently).
 // For headless/background `serve` processes running under systemd or macOS LaunchDaemon, no helper
 // is spawned because the process exits with RestartExitCode (non-zero) so launchd/systemd restarts it.
 // For macOS desktop GUI `.app` processes (even when originally launched by a user LaunchAgent), we
 // always spawn the detached relaunch helper and exit cleanly with code 0 so the upgraded GUI opens
 // immediately without LaunchAgent spawning a duplicate instance.
-func SpawnRelaunchHelper(targetKind, targetPath string, origArgs []string) error {
-	isServeProcess := len(origArgs) > 0 && origArgs[0] == "serve"
+func SpawnRelaunchHelperWithOptions(opts RelaunchOptions) error {
+	isServeProcess := len(opts.OrigArgs) > 0 && opts.OrigArgs[0] == "serve"
 	if os.Getenv("INVOCATION_ID") != "" {
 		return nil
 	}
@@ -797,39 +1075,28 @@ func SpawnRelaunchHelper(targetKind, targetPath string, origArgs []string) error
 		return nil
 	}
 
-	pid := os.Getpid()
+	pid := opts.WaitPID
+	if pid <= 0 {
+		pid = os.Getpid()
+		opts.WaitPID = pid
+	}
+
 	var script string
-	if runtime.GOOS == "darwin" && targetKind == "macos_app" && !isServeProcess {
-		quotedApp := shellQuote(targetPath)
-		fallbackBin := shellQuote(filepath.Join(targetPath, "Contents", "MacOS", "hs-prx"))
-		lsreg := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-		// Wait up to 30s for old process to exit and release locks, refresh LaunchServices,
-		// retry `open -n` up to 3 times checking its real exit status, and fall back to direct
-		// binary launch if LaunchServices still refuses to open the newly swapped bundle.
-		script = fmt.Sprintf(
-			"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; "+
-				"sleep 0.4; "+
-				"if [ -x %s ]; then %s -f %s >/dev/null 2>&1 || true; fi; "+
-				"ok=0; for attempt in 1 2 3; do "+
-				"if /usr/bin/open -n %s >/dev/null 2>&1; then ok=1; break; fi; "+
-				"sleep 0.8; "+
-				"done; "+
-				"if [ $ok -eq 0 ] && [ -x %s ]; then nohup %s >/dev/null 2>&1 & fi",
-			pid, shellQuote(lsreg), shellQuote(lsreg), quotedApp, quotedApp, fallbackBin, fallbackBin,
-		)
+	if runtime.GOOS == "darwin" && opts.TargetKind == "macos_app" && !isServeProcess {
+		script = buildMacOSAppRelaunchScript(opts)
 	} else {
-		execBin := targetPath
-		if runtime.GOOS == "darwin" && targetKind == "macos_app" {
-			execBin = filepath.Join(targetPath, "Contents", "MacOS", "hs-prx")
+		execBin := opts.TargetPath
+		if runtime.GOOS == "darwin" && opts.TargetKind == "macos_app" {
+			execBin = filepath.Join(opts.TargetPath, "Contents", "MacOS", "hs-prx")
 		}
-		parts := make([]string, 0, 1+len(origArgs))
+		parts := make([]string, 0, 1+len(opts.OrigArgs))
 		parts = append(parts, shellQuote(execBin))
-		for _, a := range origArgs {
+		for _, a := range opts.OrigArgs {
 			parts = append(parts, shellQuote(a))
 		}
-		launchCmd := "exec " + strings.Join(parts, " ")
+		launchCmd := "env -u XPC_SERVICE_NAME -u LAUNCH_JOB_LABEL " + strings.Join(parts, " ")
 		script = fmt.Sprintf(
-			"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.4; %s >/dev/null 2>&1 &",
+			"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.4; nohup %s >/dev/null 2>&1 </dev/null &",
 			pid, launchCmd,
 		)
 	}

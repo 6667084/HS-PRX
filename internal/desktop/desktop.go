@@ -26,7 +26,7 @@ type Options struct {
 	Title        string
 	Minimized    bool
 	OnQuit       func()
-	OnAppRestart func(targetKind, targetPath, version string)
+	OnAppRestart func(targetKind, targetPath, version string, serverPID int)
 }
 
 type TrayModel struct {
@@ -185,7 +185,7 @@ func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out
 
 // watchAttachedDaemon subscribes to an already-running HS-PRX daemon's SSE stream so that
 // attached desktop instances still get real-time tray updates, desktop visibility sync, native notifications, critical popups, and coordinated self-update restarts.
-func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool), onAppRestart func(targetKind, targetPath, version string)) {
+func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool), onAppRestart func(targetKind, targetPath, version string, serverPID int)) {
 	if strings.TrimSpace(baseURL) == "" {
 		return
 	}
@@ -230,9 +230,10 @@ func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string,
 						TargetKind string `json:"target_kind"`
 						TargetPath string `json:"target_path"`
 						Version    string `json:"version"`
+						ServerPID  int    `json:"server_pid"`
 					}
 					if json.Unmarshal([]byte(payload), &info) == nil && onAppRestart != nil {
-						go onAppRestart(info.TargetKind, info.TargetPath, info.Version)
+						go onAppRestart(info.TargetKind, info.TargetPath, info.Version, info.ServerPID)
 					}
 				case "alert":
 					var ev notify.Event

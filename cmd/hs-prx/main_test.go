@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/daemon"
 )
 
 func captureRun(t *testing.T, env map[string]string, args ...string) (int, string, string) {
@@ -133,5 +136,54 @@ func TestCLIEndToEndOfflineAndJSON(t *testing.T) {
 	code, out, errOut = captureRun(t, env2, "config", "import", "--scope", "nodes", "--mode", "merge", nodesBackupFile, "--json")
 	if code != 0 || !strings.Contains(out, `"skipped_duplicates": 1`) {
 		t.Fatalf("config import nodes merge dedupe failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestStartOrAttachRuntimeWaitsThroughTransientRestartLock(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HS_PRX_CONFIG_DIR", filepath.Join(dir, "cfg"))
+	t.Setenv("HS_PRX_DATA_DIR", filepath.Join(dir, "data"))
+
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := paths.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an exiting background daemon that closed HTTP first and still holds hs-prx.lock for ~600ms.
+	heldLock, err := daemon.AcquireInstanceLock(paths.RuntimeDir)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock failed: %v", err)
+	}
+	go func() {
+		time.Sleep(600 * time.Millisecond)
+		heldLock.Release()
+	}()
+
+	ctx := &cliContext{
+		paths: paths,
+		store: config.NewStore(paths),
+	}
+	lock, eng, srv, uiURL, attached, err := startOrAttachRuntime(ctx, "127.0.0.1:0", true)
+	if err != nil {
+		t.Fatalf("startOrAttachRuntime should wait through transient restart lock instead of failing: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if srv != nil {
+			_ = srv.Shutdown(shutCtx)
+		}
+		if eng != nil {
+			_ = eng.Shutdown()
+		}
+		if lock != nil {
+			lock.Release()
+		}
+	}()
+	if attached || uiURL == "" {
+		t.Fatalf("expected clean standalone takeover after lock release, got attached=%v uiURL=%q", attached, uiURL)
 	}
 }

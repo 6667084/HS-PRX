@@ -53,8 +53,12 @@ func TestMacOSPlistAndLinuxSystemdGeneration(t *testing.T) {
 	}
 
 	plistApp := buildMacOSPlist("/Applications/HS-PRX.app/Contents/MacOS/hs-prx", paths, "app", false, "alice", "/Users/alice")
-	if !strings.Contains(plistApp, "<string>--minimized</string>") {
-		t.Fatalf("expected --minimized in app mode plist:\n%s", plistApp)
+	if !strings.Contains(plistApp, "<string>--minimized</string>") ||
+		!strings.Contains(plistApp, "<key>AbandonProcessGroup</key>\n  <true/>") {
+		t.Fatalf("expected --minimized and AbandonProcessGroup in app mode plist:\n%s", plistApp)
+	}
+	if strings.Contains(plistSystem, "<key>AbandonProcessGroup</key>") {
+		t.Fatalf("system LaunchDaemon plist should not set AbandonProcessGroup:\n%s", plistSystem)
 	}
 
 	unitUser := buildLinuxSystemdUnit("/opt/my 100%/hs-prx", paths, false, "alice")

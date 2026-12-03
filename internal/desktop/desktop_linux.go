@@ -7,7 +7,7 @@ package desktop
 #include <stdlib.h>
 
 int hs_prx_linux_run(const char *url, const char *title, int minimized, int hide_taskbar, int hide_tray);
-void hs_prx_linux_update_tray(const char *tooltip, int hide_taskbar, int hide_tray);
+void hs_prx_linux_update_tray(const char *tooltip, const char *app_update_latest, int hide_taskbar, int hide_tray);
 void hs_prx_linux_show_critical(const char *title, const char *message);
 void hs_prx_linux_quit(void);
 */
@@ -121,9 +121,12 @@ func showLinuxCritical(title, message string) {
 func pushLinuxSnapshot(snap app.StatusSnapshot) {
 	model := BuildTrayModel(snap)
 	cTip := C.CString(model.LinesJoined())
+	cUpd := C.CString(model.AppUpdateLatest)
 	defer C.free(unsafe.Pointer(cTip))
+	defer C.free(unsafe.Pointer(cUpd))
 	C.hs_prx_linux_update_tray(
 		cTip,
+		cUpd,
 		boolToCInt(model.Desktop.HideDockIcon),
 		boolToCInt(model.Desktop.HideMenuBarIcon),
 	)

@@ -9,7 +9,7 @@ package desktop
 
 int hs_prx_darwin_is_main_thread(void);
 int hs_prx_darwin_run(const char *url, const char *title, int minimized, int popoverMode, int hideDockIcon, int hideMenuBarIcon);
-void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, int popoverMode, int hideDockIcon, int hideMenuBarIcon);
+void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *appUpdateLatest, int popoverMode, int hideDockIcon, int hideMenuBarIcon);
 void hs_prx_darwin_show_critical(const char *title, const char *message);
 int hs_prx_darwin_send_notification(const char *title, const char *message, int urgent);
 int hs_prx_darwin_notification_status(int refresh);
@@ -210,17 +210,34 @@ func pushTraySnapshot(snap app.StatusSnapshot) {
 	cBadge := C.CString(model.Badge)
 	cLines := C.CString(model.LinesJoined())
 	cMode := C.CString(model.RoutingMode)
+	cUpdate := C.CString(model.AppUpdateLatest)
 	defer C.free(unsafe.Pointer(cBadge))
 	defer C.free(unsafe.Pointer(cLines))
 	defer C.free(unsafe.Pointer(cMode))
+	defer C.free(unsafe.Pointer(cUpdate))
 	C.hs_prx_darwin_update_tray(
 		cBadge,
 		cLines,
 		cMode,
+		cUpdate,
 		boolToCInt(model.Desktop.PopoverMode),
 		boolToCInt(model.Desktop.HideDockIcon),
 		boolToCInt(model.Desktop.HideMenuBarIcon),
 	)
+}
+
+//export hsPrxDarwinFreshDesktopURL
+func hsPrxDarwinFreshDesktopURL() *C.char {
+	activeMu.RLock()
+	opts := activeOpts
+	activeMu.RUnlock()
+	u := opts.URL
+	if opts.FreshURL != nil {
+		if fresh := opts.FreshURL(); fresh != "" {
+			u = fresh
+		}
+	}
+	return C.CString(u)
 }
 
 //export hsPrxDarwinSetRoutingMode

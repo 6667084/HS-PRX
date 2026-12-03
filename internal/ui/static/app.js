@@ -176,8 +176,57 @@ async function saveTextFile(filename, content, mime = 'application/json;charset=
   }
 }
 
-function openStandaloneWindow(tab = '') {
-  if (postNative({ action: 'openWindow', tab })) {
+function currentDeployEnv() {
+  if (status && status.deployment_env) return status.deployment_env;
+  if (authInfoState && authInfoState.deployment_env) return authInfoState.deployment_env;
+  return '';
+}
+
+function isWebGuideDeployEnv() {
+  if (status && status.capabilities && typeof status.capabilities.web_update_hint === 'boolean') {
+    return status.capabilities.web_update_hint;
+  }
+  const env = currentDeployEnv();
+  return env === 'docker' || env === 'linux_headless' || env === 'macos_headless' || env === 'other';
+}
+
+function openUpdateGuidePage() {
+  const url = '/update-guide';
+  const win = window.open(url, '_blank', 'noopener');
+  if (!win) {
+    window.location.href = url;
+  }
+}
+
+function openAppUpdateTarget() {
+  // Desktop software (macOS HS-PRX.app / Linux hs-prx-desktop) ALWAYS jumps directly
+  // inside the software to "Settings -> HS-PRX Application" instead of opening a web page.
+  if (isDesktopClient()) {
+    if (IS_POPOVER) {
+      openStandaloneWindow('system', 'app-update');
+    } else {
+      switchTab('system', 'app-update');
+    }
+    return;
+  }
+  // Docker / headless server deployments open the environment-tailored web update prompt page.
+  if (isWebGuideDeployEnv()) {
+    openUpdateGuidePage();
+    return;
+  }
+  if (IS_POPOVER) {
+    openStandaloneWindow('system', 'app-update');
+  } else {
+    switchTab('system', 'app-update');
+  }
+}
+
+function openStandaloneWindow(tab = '', focus = '') {
+  if (postNative({ action: 'openWindow', tab, focus })) {
+    return;
+  }
+  if (!IS_POPOVER) {
+    if (tab) switchTab(tab, focus);
     return;
   }
   const u = new URL(window.location.href);
@@ -186,6 +235,11 @@ function openStandaloneWindow(tab = '') {
     u.searchParams.set('tab', tab);
   } else {
     u.searchParams.delete('tab');
+  }
+  if (focus) {
+    u.searchParams.set('focus', focus);
+  } else {
+    u.searchParams.delete('focus');
   }
   window.open(u.toString(), '_blank');
 }
@@ -1048,14 +1102,39 @@ function stepLabel(step) {
   return '检测中';
 }
 
-function switchTab(tab) {
+let appFocusHighlightTimer = null;
+
+function focusTargetSection(focus) {
+  if (!focus || IS_POPOVER) return;
+  if (focus === 'app-update') {
+    const row = document.getElementById('appUpdateRow') || document.getElementById('updatesSectionBar');
+    if (!row) return;
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        try {
+          row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } catch {
+          row.scrollIntoView();
+        }
+        row.classList.remove('focus-highlight');
+        void row.offsetWidth;
+        row.classList.add('focus-highlight');
+        clearTimeout(appFocusHighlightTimer);
+        appFocusHighlightTimer = setTimeout(() => row.classList.remove('focus-highlight'), 2400);
+      }, 45);
+    });
+  }
+}
+
+function switchTab(tab, focus = '') {
   if (IS_POPOVER) {
-    openStandaloneWindow(tab);
+    openStandaloneWindow(tab, focus);
     return;
   }
-  const btn = document.querySelector(`#navTabs .tab[data-tab="${tab}"]`);
+  const targetTab = tab || (focus === 'app-update' ? 'system' : '');
+  const btn = document.querySelector(`#navTabs .tab[data-tab="${targetTab}"]`);
   if (!btn) return;
-  const changed = activeTab !== tab;
+  const changed = activeTab !== targetTab;
   if (changed) {
     if (portsSelectMode) {
       portsSelectMode = false;
@@ -1068,7 +1147,7 @@ function switchTab(tab) {
       lastSelectedNodeId = '';
     }
   }
-  activeTab = tab;
+  activeTab = targetTab;
   document.querySelectorAll('#navTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
   document.querySelectorAll('.view').forEach(v => {
     const isTarget = v.id === 'view-' + activeTab;
@@ -1090,6 +1169,9 @@ function switchTab(tab) {
   if (activeTab === 'system') {
     refreshDaemonStatus();
     refreshNotifyPermission();
+  }
+  if (focus) {
+    focusTargetSection(focus);
   }
 }
 
@@ -1803,6 +1885,11 @@ function renderPopover() {
   const updPill = document.getElementById('popUpdatePill');
   if (us.app_has_update && us.app_latest) {
     updPill.textContent = `新版 v${us.app_latest}`;
+    updPill.title = isDesktopClient()
+      ? `点击直接跳转到「设置 → HS-PRX 应用程序」一键升级至 v${us.app_latest}`
+      : (isWebGuideDeployEnv()
+          ? `点击打开当前部署环境（${status.deployment_label || '无头/容器'}）的升级提示网页`
+          : `点击前往「设置 → HS-PRX 应用程序」升级至 v${us.app_latest}`);
     updPill.classList.remove('hidden');
   } else {
     updPill.classList.add('hidden');
@@ -1926,13 +2013,28 @@ function renderWebAccessRow() {
       webAuthBadge.classList.add('hidden');
     }
   }
+  const deployEnv = currentDeployEnv();
   if (webSub) {
     if (!webEnabled) {
-      webSub.textContent = status.os === 'darwin'
-        ? 'macOS 默认关闭外部浏览器访问（桌面端客户端与命令行不受影响）；如需在浏览器管理请手动开启'
-        : '已关闭外部浏览器访问（仅保留命令行 / API）；打开右侧开关后即可通过浏览器访问';
+      if (deployEnv === 'docker') {
+        webSub.textContent = '容器环境已关闭外部浏览器访问；如需开启可在宿主机执行 docker exec -it <容器名> hs-prx web enable 或打开右侧开关';
+      } else if (deployEnv === 'macos_desktop') {
+        webSub.textContent = 'macOS 桌面版默认关闭外部浏览器访问（HS-PRX.app 桌面客户端与命令行不受影响）；如需在浏览器管理请手动开启';
+      } else if (deployEnv === 'macos_headless') {
+        webSub.textContent = 'macOS 默认关闭外部浏览器访问（命令行不受影响）；打开右侧开关或在终端执行 hs-prx web on 即可访问';
+      } else if (deployEnv === 'linux_desktop') {
+        webSub.textContent = '已关闭外部浏览器访问（Linux 桌面端与命令行不受影响）；打开右侧开关或执行 hs-prx web on 后可通过浏览器访问';
+      } else {
+        webSub.textContent = '已关闭外部浏览器访问（仅保留命令行 / API）；打开右侧开关或执行 hs-prx web enable 后即可通过浏览器访问';
+      }
     } else {
-      webSub.textContent = '已允许外部浏览器访问；支持账号密码身份验证并随时修改（无头 Linux 可通过 hs-prx web enable 开启随机端口）';
+      if (deployEnv === 'docker') {
+        webSub.textContent = '容器环境已允许浏览器访问；支持账号密码身份验证并随时修改（请确认容器已通过 -p 映射管理端口）';
+      } else if (deployEnv === 'linux_headless') {
+        webSub.textContent = '无头服务器已开启 Web 管理；支持账号密码身份验证并随时修改（可通过 hs-prx web enable 配置随机端口与凭据）';
+      } else {
+        webSub.textContent = '已允许外部浏览器访问；支持账号密码身份验证并随时修改（无头 Linux 可通过 hs-prx web enable 开启随机端口）';
+      }
     }
   }
   if (webCopyBtn) {
@@ -2019,6 +2121,20 @@ function renderAll() {
   const us = status.update_state || {};
   const tabDot = document.getElementById('tabSystemDot');
   if (tabDot) tabDot.classList.toggle('hidden', !us.app_has_update);
+  const topUpdPill = document.getElementById('topUpdatePill');
+  if (topUpdPill) {
+    if (us.app_has_update && us.app_latest) {
+      topUpdPill.textContent = `新版 v${us.app_latest}`;
+      topUpdPill.title = isDesktopClient()
+        ? `点击直接跳转到「设置 → HS-PRX 应用程序」一键升级至 v${us.app_latest}`
+        : (isWebGuideDeployEnv()
+            ? `点击打开当前环境（${status.deployment_label || '容器/无头版'}）的网页升级指引`
+            : `点击跳转到「设置 → HS-PRX 应用程序」升级至 v${us.app_latest}`);
+      topUpdPill.classList.remove('hidden');
+    } else {
+      topUpdPill.classList.add('hidden');
+    }
+  }
 
   renderPorts();
   renderNodes();
@@ -3984,7 +4100,7 @@ function renderSystem() {
   setSwitch(document.getElementById('dnsOptimisticChk'), dns.optimistic_cache !== false);
   setSwitch(document.getElementById('dnsHijackChk'), !!dns.hijack_dns);
   setSwitch(document.getElementById('dnsResolveIPChk'), !!dns.resolve_for_ip_rules);
-  document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${buildModeLabel(status.build_mode)}`;
+  document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.deployment_label || buildModeLabel(status.build_mode)}`;
 
   const allBadge = document.getElementById('backupAllSummaryBadge');
   if (allBadge) {
@@ -4002,10 +4118,30 @@ function renderAppUpdateCard() {
   const badge = document.getElementById('appUpdateBadge');
   const meta = document.getElementById('appUpdateMetaLine');
   const upgradeBtn = document.getElementById('upgradeAppBtn');
+  const guideBtn = document.getElementById('appUpdateGuideBtn');
   if (!badge || !meta || !upgradeBtn) return;
 
   const curVer = status.version || us.app_version || '—';
-  const archNote = status.os === 'darwin' && status.arch === 'arm64' ? '纯原生 M 系列 arm64' : `${status.os}/${status.arch}`;
+  const deployEnv = currentDeployEnv();
+  const deployLabel = status.deployment_label || buildModeLabel(status.build_mode);
+  const archNote = status.os === 'darwin' && status.arch === 'arm64'
+    ? '纯原生 M 系列 arm64'
+    : `${status.os}/${status.arch}`;
+  const envNote = `${deployLabel} · ${archNote}`;
+  const inAppUpgrade = status.capabilities ? status.capabilities.in_app_upgrade !== false : deployEnv !== 'docker';
+  const showGuideBtn = !isDesktopClient() && isWebGuideDeployEnv();
+
+  upgradeBtn.classList.toggle('hidden', !inAppUpgrade);
+  if (guideBtn) {
+    guideBtn.classList.toggle('hidden', !showGuideBtn);
+    if (!inAppUpgrade) {
+      guideBtn.className = 'btn sm primary';
+      guideBtn.textContent = us.app_has_update && us.app_latest ? `查看 v${us.app_latest} 容器升级指引` : '查看容器升级指引';
+    } else {
+      guideBtn.className = 'btn sm';
+      guideBtn.textContent = '升级说明';
+    }
+  }
 
   if (us.app_updating) {
     badge.textContent = '正在升级…';
@@ -4022,13 +4158,24 @@ function renderAppUpdateCard() {
 
   if (us.app_error) {
     meta.textContent = `检查/升级异常：${us.app_error}`;
+  } else if (!inAppUpgrade) {
+    if (us.app_has_update && us.app_latest) {
+      meta.textContent = `当前 v${curVer}（${envNote}）→ 最新 v${us.app_latest}；容器部署请通过拉取最新镜像并重建容器升级，点击「查看容器升级指引」获取步骤`;
+    } else {
+      const chkTime = fmtDateTime(us.app_updated_at || us.app_checked_at);
+      meta.textContent = chkTime !== '—'
+        ? `已是最新版（${envNote}）· 最近检查：${chkTime}`
+        : `当前 v${curVer}（${envNote}）· 容器部署请通过更新镜像并重建容器完成升级，配置卷自动保留`;
+    }
   } else if (us.app_has_update && us.app_latest) {
-    meta.textContent = `当前 v${curVer}（${archNote}）→ 最新 v${us.app_latest}；点击一键升级将经 SHA-256 校验后原地替换并自动重启，配置全保留`;
+    meta.textContent = deployEnv === 'linux_headless' || deployEnv === 'macos_headless'
+      ? `当前 v${curVer}（${envNote}）→ 最新 v${us.app_latest}；可点击「一键升级」或在终端执行 hs-prx update app，经 SHA-256 校验后平滑重启`
+      : `当前 v${curVer}（${envNote}）→ 最新 v${us.app_latest}；点击一键升级将经 SHA-256 校验后原地替换并自动重启，配置全保留`;
   } else {
     const chkTime = fmtDateTime(us.app_updated_at || us.app_checked_at);
     meta.textContent = chkTime !== '—'
-      ? `已是最新版（${archNote}）· 最近检查：${chkTime}`
-      : `当前 v${curVer}（${archNote}）· 支持经代理通道一键下载、SHA-256 校验并原地重启升级`;
+      ? `已是最新版（${envNote}）· 最近检查：${chkTime}`
+      : `当前 v${curVer}（${envNote}）· 支持经代理通道一键下载、SHA-256 校验并原地重启升级`;
   }
 }
 
@@ -5230,7 +5377,15 @@ document.getElementById('popFlowCard').addEventListener('click', e => {
     openStandaloneWindow('ports');
   }
 });
-document.getElementById('popUpdatePill').addEventListener('click', () => openStandaloneWindow('system'));
+document.getElementById('popUpdatePill').addEventListener('click', () => openAppUpdateTarget());
+const topUpdatePillBtn = document.getElementById('topUpdatePill');
+if (topUpdatePillBtn) {
+  topUpdatePillBtn.addEventListener('click', () => openAppUpdateTarget());
+}
+const appUpdateGuideBtn = document.getElementById('appUpdateGuideBtn');
+if (appUpdateGuideBtn) {
+  appUpdateGuideBtn.addEventListener('click', () => openUpdateGuidePage());
+}
 document.getElementById('popQuitBtn').addEventListener('click', () => {
   if (!postNative({ action: 'quit' })) {
     window.close();
@@ -5479,7 +5634,7 @@ if (authGateForm) {
       status = await api('GET', '/api/status');
       renderAll();
       if (!IS_POPOVER) {
-        if (initTab) switchTab(initTab);
+        if (initTab || initFocus) switchTab(initTab || 'system', initFocus);
         if (isDesktopClient() || (status && status.capabilities && status.capabilities.web_daemon_system)) {
           refreshDaemonStatus();
         }
@@ -5540,10 +5695,17 @@ if (webUiEnabledSwitch) {
 
     if (!wantOn && !isDesktopClient()) {
       setSwitch(webUiEnabledSwitch, true);
+      const deployEnv = currentDeployEnv();
+      let reopenHint = '关闭后，外部浏览器将立即无法访问管理页面。如需重新开启，请在终端执行 <code class="mono">hs-prx web on</code> 或 <code class="mono">hs-prx web enable</code>。';
+      if (deployEnv === 'docker') {
+        reopenHint = '关闭后，外部浏览器将立即无法访问管理页面。容器环境如需重新开启，请在宿主机执行 <code class="mono">docker exec -it &lt;容器名&gt; hs-prx web on</code>。';
+      } else if (deployEnv === 'macos_desktop' || deployEnv === 'linux_desktop') {
+        reopenHint = '关闭后，外部浏览器将立即无法访问管理页面。如需重新开启，请在 HS-PRX 桌面客户端「设置 → Web 管理界面」中打开开关，或在本机终端执行 <code class="mono">hs-prx web on</code>。';
+      }
       openModal('确认关闭 Web 管理界面', `
         <div class="stack">
           <div class="small muted" style="line-height:1.6;">
-            关闭后，外部浏览器将立即无法访问管理页面。如需重新开启，请在桌面客户端「设置」中打开开关，或在本机终端执行 <code class="mono">hs-prx web on</code>。
+            ${reopenHint}
           </div>
           <div class="form-footer">
             <button type="button" class="btn" id="cancelWebOffBtn">取消</button>
@@ -6905,8 +7067,11 @@ document.getElementById('checkAppUpdateBtn').addEventListener('click', async e =
   btn.textContent = '检查中…';
   try {
     const res = await api('POST', '/api/updates/app/check', {});
+    const canInApp = status && status.capabilities ? status.capabilities.in_app_upgrade !== false : currentDeployEnv() !== 'docker';
     toast(res.has_update
-      ? `发现新版本 HS-PRX v${res.latest_version}（当前 v${res.current_version}），点击「一键升级」即可原地升级`
+      ? (canInApp
+          ? `发现新版本 HS-PRX v${res.latest_version}（当前 v${res.current_version}），点击「一键升级」即可原地升级`
+          : `发现新版本 HS-PRX v${res.latest_version}（当前 v${res.current_version}），请点击「查看容器升级指引」按镜像方式升级`)
       : `当前已是最新版 HS-PRX v${res.current_version}`);
     await refresh();
   } catch (err) {
@@ -6948,7 +7113,9 @@ document.getElementById('upgradeAppBtn').addEventListener('click', async e => {
         try {
           const st = await api('GET', '/api/status');
           if (st && st.version === targetVer) {
-            window.location.reload();
+            if (!postNative({ action: 'reloadWindow', tab: 'system', focus: 'app-update' })) {
+              window.location.reload();
+            }
             return;
           }
         } catch {}
@@ -7101,9 +7268,10 @@ function connectSSE() {
 }
 
 const initTab = URL_PARAMS.get('tab');
+const initFocus = URL_PARAMS.get('focus') || '';
 fetchAuthInfo().then(() => refresh()).then(() => {
   if (!IS_POPOVER) {
-    if (initTab) switchTab(initTab);
+    if (initTab || initFocus) switchTab(initTab || 'system', initFocus);
     if (isDesktopClient() || (status && status.capabilities && status.capabilities.web_daemon_system)) {
       refreshDaemonStatus();
     }

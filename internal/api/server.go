@@ -28,11 +28,13 @@ import (
 )
 
 const (
-	sessionCookieName  = "hs_prx_session"
-	desktopCookieName  = "hs_prx_desktop"
-	sessionTTL         = 7 * 24 * time.Hour
-	maxLoginFailures   = 6
-	loginWindowSeconds = 60
+	sessionCookieName   = "hs_prx_session"
+	desktopCookieName   = "hs_prx_desktop"
+	desktopHeaderName   = "X-HS-PRX-Desktop-Key"
+	sessionTTL          = 7 * 24 * time.Hour
+	desktopCookieTTL    = 30 * 24 * time.Hour
+	maxLoginFailures    = 6
+	loginWindowSeconds  = 60
 )
 
 type sessionEntry struct {
@@ -242,18 +244,11 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			isDesk := s.isDesktopRequest(r)
-			if isDesk && strings.TrimSpace(r.URL.Query().Get("dk")) != "" {
-				http.SetCookie(w, &http.Cookie{
-					Name:     desktopCookieName,
-					Value:    s.desktopKey,
-					Path:     "/",
-					HttpOnly: true,
-					SameSite: http.SameSiteStrictMode,
-				})
+			if isDesk && (strings.TrimSpace(r.URL.Query().Get("dk")) != "" || strings.TrimSpace(r.Header.Get(desktopHeaderName)) != "") {
+				s.setDesktopCookie(w)
 			}
 			if !isDesk && !s.engine.Config().API.IsWebUIEnabled() {
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				http.Error(w, "Web 管理界面未启用（macOS 默认关闭；如需开启请在 HS-PRX 桌面端「设置 → Web 管理界面」打开开关，或执行：hs-prx web on）", http.StatusNotFound)
+				s.writeWebUIDisabledResponse(w, r)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -346,12 +341,30 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return err == nil && addr.Unmap().IsLoopback()
 }
 
+func (s *Server) setDesktopCookie(w http.ResponseWriter) {
+	if s.desktopKey == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     desktopCookieName,
+		Value:    s.desktopKey,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(desktopCookieTTL.Seconds()),
+	})
+}
+
 func (s *Server) isDesktopRequest(r *http.Request) bool {
 	if s.desktopKey == "" || !isLoopbackRemote(r.RemoteAddr) {
 		return false
 	}
 	if dk := strings.TrimSpace(r.URL.Query().Get("dk")); dk != "" &&
 		subtle.ConstantTimeCompare([]byte(dk), []byte(s.desktopKey)) == 1 {
+		return true
+	}
+	if hdr := strings.TrimSpace(r.Header.Get(desktopHeaderName)); hdr != "" &&
+		subtle.ConstantTimeCompare([]byte(hdr), []byte(s.desktopKey)) == 1 {
 		return true
 	}
 	if cookie, err := r.Cookie(desktopCookieName); err == nil && cookie.Value != "" &&
@@ -642,6 +655,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/logs", s.handleLogs)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 
+	mux.HandleFunc("GET /update-guide", s.handleUpdateGuide)
+
 	if s.uiFS != nil {
 		fileServer := http.FileServer(http.FS(s.uiFS))
 		mux.Handle("/", fileServer)
@@ -659,11 +674,15 @@ func (s *Server) statusWithListen() app.StatusSnapshot {
 func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 	apiCfg := s.engine.Config().API
 	isDesk := s.isDesktopRequest(r)
+	if isDesk && (strings.TrimSpace(r.URL.Query().Get("dk")) != "" || strings.TrimSpace(r.Header.Get(desktopHeaderName)) != "") {
+		s.setDesktopCookie(w)
+	}
 	authed := !apiCfg.HasAuth() || s.isRequestAuthenticated(r, apiCfg)
 	user := apiCfg.WebUsername
 	if u, ok := s.isSessionCookieValid(r); ok && u != "" {
 		user = u
 	}
+	deploy := app.DetectDeployInfo()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"auth_required":     apiCfg.HasAuth(),
 		"web_ui_enabled":    apiCfg.IsWebUIEnabled(),
@@ -671,6 +690,8 @@ func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 		"token_protected":   strings.TrimSpace(apiCfg.Token) != "",
 		"authenticated":     authed,
 		"client_is_desktop": isDesk,
+		"deployment_env":    deploy.Env,
+		"deployment_label":  deploy.Label,
 		"username":          user,
 	})
 }
@@ -2446,6 +2467,10 @@ func (s *Server) handleCheckAppUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunAppUpdate(w http.ResponseWriter, r *http.Request) {
+	if deploy := app.DetectDeployInfo(); !deploy.InAppUpgrade {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("当前运行在 %s 环境，不支持直接原地替换主进程；请访问 /update-guide 查看对应环境的升级步骤", deploy.Label))
+		return
+	}
 	res, err := s.engine.Updater().UpdateApp(r.Context())
 	if err != nil {
 		s.engine.NotifyChange()

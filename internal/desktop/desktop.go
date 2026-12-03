@@ -23,6 +23,7 @@ type Options struct {
 	APIToken     string
 	DesktopKey   string
 	URL          string
+	FreshURL     func() string
 	Title        string
 	Minimized    bool
 	OnQuit       func()
@@ -30,11 +31,12 @@ type Options struct {
 }
 
 type TrayModel struct {
-	Badge       string // "ok" | "down" | "stopped"
-	StatusLine  string
-	Endpoints   []string
-	RoutingMode string
-	Desktop     config.DesktopConfig
+	Badge           string // "ok" | "down" | "stopped"
+	StatusLine      string
+	Endpoints       []string
+	RoutingMode     string
+	AppUpdateLatest string
+	Desktop         config.DesktopConfig
 }
 
 func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
@@ -42,6 +44,9 @@ func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
 		Badge:       "stopped",
 		RoutingMode: snap.Routing.Mode,
 		Desktop:     snap.Desktop,
+	}
+	if snap.UpdateState.AppHasUpdate && strings.TrimSpace(snap.UpdateState.AppLatest) != "" {
+		m.AppUpdateLatest = strings.TrimPrefix(strings.TrimSpace(snap.UpdateState.AppLatest), "v")
 	}
 	if snap.Core.Running {
 		if !snap.HostNetwork.Online && snap.HostNetwork.Reason != "" {
@@ -163,6 +168,7 @@ func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	if desktopKey != "" {
+		req.Header.Set("X-HS-PRX-Desktop-Key", desktopKey)
 		req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: desktopKey})
 	}
 	resp, err := client.Do(req)

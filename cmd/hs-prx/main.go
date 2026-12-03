@@ -345,12 +345,33 @@ func cmdApp(ctx *cliContext, args []string) int {
 		desktop.Quit()
 	}()
 
+	freshDesktopURL := func() string {
+		if !attached && srv != nil {
+			liveTok := strings.TrimSpace(eng.Config().API.Token)
+			return buildDesktopUIURL(srv.URL(), liveTok, srv.DesktopKey())
+		}
+		rtListen, rtKey := readRuntimeAPIInfo(ctx.paths)
+		liveBase := apiBase
+		if rtListen != "" {
+			liveBase = clientAPIURL(rtListen)
+		}
+		liveKey := rtKey
+		if liveKey == "" {
+			liveKey = deskKey
+		}
+		if liveBase != "" {
+			return buildDesktopUIURL(liveBase, apiTok, liveKey)
+		}
+		return uiURL
+	}
+
 	err = desktop.Run(desktop.Options{
 		Engine:       eng,
 		APIURL:       apiBase,
 		APIToken:     apiTok,
 		DesktopKey:   deskKey,
 		URL:          uiURL,
+		FreshURL:     freshDesktopURL,
 		Title:        "HS-PRX",
 		Minimized:    *minimized,
 		OnAppRestart: triggerDesktopRestart,
@@ -2307,6 +2328,7 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 		h := strings.Trim(u.Hostname(), "[]")
 		if h == "127.0.0.1" || h == "localhost" || h == "::1" {
 			if _, rtKey := readRuntimeAPIInfo(c.paths); rtKey != "" {
+				req.Header.Set("X-HS-PRX-Desktop-Key", rtKey)
 				req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: rtKey})
 			}
 		}

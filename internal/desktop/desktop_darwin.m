@@ -17,6 +17,7 @@ extern void hsPrxDarwinOnSystemWake(void);
 extern void hsPrxDarwinOnNetworkPathChanged(int online);
 extern void hsPrxDarwinOnQuit(void);
 extern void hsPrxDarwinOnRelaunchApp(char *targetKind, char *targetPath, char *version, int serverPID);
+extern char *hsPrxDarwinFreshDesktopURL(void);
 
 // Detect whether the host macOS Apple Color Emoji font renders the TW flag emoji in color
 // (China mainland macOS devices hide the glyph, rendering blank or monochrome missing boxes).
@@ -171,10 +172,49 @@ static NSURL *hsPrxBuildURLWithQuery(NSString *baseURL, NSString *key, NSString 
     if (baseURL.length == 0) return nil;
     NSURLComponents *comps = [NSURLComponents componentsWithString:baseURL];
     if (!comps) return [NSURL URLWithString:baseURL];
-    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray arrayWithArray:(comps.queryItems ?: @[])];
-    [items addObject:[NSURLQueryItem queryItemWithName:key value:val]];
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray array];
+    for (NSURLQueryItem *existing in (comps.queryItems ?: @[])) {
+        if (![existing.name isEqualToString:key]) {
+            [items addObject:existing];
+        }
+    }
+    if (val != nil) {
+        [items addObject:[NSURLQueryItem queryItemWithName:key value:val]];
+    }
     comps.queryItems = items;
     return comps.URL ?: [NSURL URLWithString:baseURL];
+}
+
+static NSString *hsPrxExtractQueryItem(NSURL *u, NSString *name) {
+    if (!u || name.length == 0) return @"";
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+    for (NSURLQueryItem *item in comps.queryItems) {
+        if ([item.name isEqualToString:name] && item.value.length > 0) {
+            return item.value;
+        }
+    }
+    return @"";
+}
+
+static NSString *hsPrxSanitizeToken(NSString *raw) {
+    if (raw.length == 0) return @"";
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"];
+    if ([[raw stringByTrimmingCharactersInSet:allowed] length] > 0) {
+        return @"";
+    }
+    return raw;
+}
+
+static NSURLRequest *hsPrxBuildAuthenticatedRequest(NSURL *url) {
+    if (!url) return nil;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestUseProtocolCachePolicy
+                                                   timeoutInterval:30.0];
+    NSString *dk = hsPrxExtractQueryItem(url, @"dk");
+    if (dk.length > 0) {
+        [req setValue:dk forHTTPHeaderField:@"X-HS-PRX-Desktop-Key"];
+    }
+    return req;
 }
 
 static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
@@ -193,6 +233,7 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @property (strong, nonatomic) NSWindow *window;
 @property (strong, nonatomic) NSPopover *popover;
 @property (strong, nonatomic) NSViewController *popoverVC;
+@property (strong, nonatomic) WKProcessPool *sharedProcessPool;
 @property (strong, nonatomic) WKWebView *popoverWebView;
 @property (strong, nonatomic) WKWebView *windowWebView;
 @property (strong, nonatomic) NSStatusItem *statusItem;
@@ -206,10 +247,13 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @property (copy, nonatomic) NSString *trayBadge;
 @property (copy, nonatomic) NSString *trayLines;
 @property (copy, nonatomic) NSString *trayRouteMode;
+@property (copy, nonatomic) NSString *trayUpdateLatest;
 @property (copy, nonatomic) NSString *pendingWindowTab;
+@property (copy, nonatomic) NSString *pendingWindowFocus;
 @property (copy, nonatomic) NSString *themeMode;
 
 @property (assign, nonatomic) BOOL windowLoaded;
+@property (assign, nonatomic) BOOL popoverLoaded;
 @property (assign, nonatomic) BOOL windowPositioned;
 @property (assign, nonatomic) BOOL startMinimized;
 @property (assign, nonatomic) BOOL popoverMode;
@@ -217,6 +261,8 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @property (assign, nonatomic) BOOL hideMenuBarIcon;
 @property (assign, nonatomic) BOOL quitting;
 @property (assign, nonatomic) BOOL alertOpen;
+@property (assign, nonatomic) NSInteger windowReloadAttempts;
+@property (assign, nonatomic) NSInteger popoverReloadAttempts;
 
 - (void)showMainUI:(id)sender;
 - (void)toggleMainUI:(id)sender;
@@ -224,10 +270,12 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 - (void)closePopover;
 - (void)showStandaloneWindow:(id)sender;
 - (void)showStandaloneWindowWithTab:(NSString *)tab;
+- (void)showStandaloneWindowWithTab:(NSString *)tab focus:(NSString *)focus;
 - (void)applyThemeMode:(NSString *)theme;
 - (void)updateTrayWithBadge:(NSString *)badge
                       lines:(NSString *)lines
                   routeMode:(NSString *)mode
+            appUpdateLatest:(NSString *)appUpdateLatest
                 popoverMode:(BOOL)popoverMode
                hideDockIcon:(BOOL)hideDockIcon
             hideMenuBarIcon:(BOOL)hideMenuBarIcon;
@@ -326,7 +374,12 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 }
 
 - (WKWebView *)createPinnedWebViewIn:(NSView *)container {
+    if (!self.sharedProcessPool) {
+        self.sharedProcessPool = [[WKProcessPool alloc] init];
+    }
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+    cfg.processPool = self.sharedProcessPool;
+    cfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
     HSPrxWeakScriptHandler *weakHandler = [[HSPrxWeakScriptHandler alloc] initWithTarget:self];
     [cfg.userContentController addScriptMessageHandler:weakHandler name:@"hsprx"];
     WKWebView *wv = [[WKWebView alloc] initWithFrame:container.bounds configuration:cfg];
@@ -338,6 +391,62 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     }
     hsPrxPinEdgeToEdge(wv, container);
     return wv;
+}
+
+- (NSString *)resolveFreshBaseURL {
+    char *raw = hsPrxDarwinFreshDesktopURL();
+    if (raw != NULL) {
+        NSString *fresh = [NSString stringWithUTF8String:raw];
+        free(raw);
+        if (fresh.length > 0) {
+            self.initialURL = fresh;
+            return fresh;
+        }
+    }
+    return self.initialURL ?: @"";
+}
+
+- (NSURL *)buildDesktopURLForPopover:(BOOL)isPopover tab:(NSString *)tab focus:(NSString *)focus {
+    NSString *base = [self resolveFreshBaseURL];
+    if (base.length == 0) return nil;
+    NSURL *u = hsPrxBuildURLWithQuery(base, @"desktop", @"1");
+    if (!u) return nil;
+    if (isPopover) {
+        u = hsPrxBuildURLWithQuery(u.absoluteString, @"view", @"popover");
+    } else {
+        u = hsPrxBuildURLWithQuery(u.absoluteString, @"view", nil);
+        NSString *safeTab = hsPrxSanitizeToken(tab);
+        if (safeTab.length > 0) {
+            u = hsPrxBuildURLWithQuery(u.absoluteString, @"tab", safeTab);
+        }
+        NSString *safeFocus = hsPrxSanitizeToken(focus);
+        if (safeFocus.length > 0) {
+            u = hsPrxBuildURLWithQuery(u.absoluteString, @"focus", safeFocus);
+        }
+    }
+    return u;
+}
+
+- (void)reloadWindowWebViewWithTab:(NSString *)tab focus:(NSString *)focus {
+    if (!self.windowWebView) return;
+    NSString *safeTab = hsPrxSanitizeToken(tab);
+    NSString *safeFocus = hsPrxSanitizeToken(focus);
+    self.windowLoaded = NO;
+    self.pendingWindowTab = safeTab.length > 0 ? safeTab : nil;
+    self.pendingWindowFocus = safeFocus.length > 0 ? safeFocus : nil;
+    NSURL *winURL = [self buildDesktopURLForPopover:NO tab:safeTab focus:safeFocus];
+    if (winURL) {
+        [self.windowWebView loadRequest:hsPrxBuildAuthenticatedRequest(winURL)];
+    }
+}
+
+- (void)reloadPopoverWebView {
+    if (!self.popoverWebView) return;
+    self.popoverLoaded = NO;
+    NSURL *popURL = [self buildDesktopURLForPopover:YES tab:nil focus:nil];
+    if (popURL) {
+        [self.popoverWebView loadRequest:hsPrxBuildAuthenticatedRequest(popURL)];
+    }
 }
 
 - (void)applyThemeMode:(NSString *)theme {
@@ -419,14 +528,13 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     self.popoverWebView = [self createPinnedWebViewIn:self.popoverVC.view];
 
     if (self.initialURL.length > 0) {
-        NSURL *winURL = hsPrxBuildURLWithQuery(self.initialURL, @"desktop", @"1");
-        NSURL *popBase = hsPrxBuildURLWithQuery(self.initialURL, @"desktop", @"1");
-        NSURL *popURL = popBase ? hsPrxBuildURLWithQuery(popBase.absoluteString, @"view", @"popover") : nil;
+        NSURL *winURL = [self buildDesktopURLForPopover:NO tab:nil focus:nil];
+        NSURL *popURL = [self buildDesktopURLForPopover:YES tab:nil focus:nil];
         if (winURL) {
-            [self.windowWebView loadRequest:[NSURLRequest requestWithURL:winURL]];
+            [self.windowWebView loadRequest:hsPrxBuildAuthenticatedRequest(winURL)];
         }
         if (popURL) {
-            [self.popoverWebView loadRequest:[NSURLRequest requestWithURL:popURL]];
+            [self.popoverWebView loadRequest:hsPrxBuildAuthenticatedRequest(popURL)];
         }
     }
 
@@ -768,7 +876,26 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
         [popWin makeKeyAndOrderFront:nil];
     }
     if (self.popoverWebView) {
-        [self.popoverWebView evaluateJavaScript:@"if (window.hsprxOnPopoverShow) window.hsprxOnPopoverShow();" completionHandler:nil];
+        if (!self.popoverLoaded) {
+            if (!self.popoverWebView.isLoading) {
+                self.popoverReloadAttempts = 0;
+                [self reloadPopoverWebView];
+            }
+        } else {
+            __weak HSPrxAppDelegate *weakSelf = self;
+            [self.popoverWebView evaluateJavaScript:@"typeof window.hsprxOnPopoverShow === 'function'"
+                                  completionHandler:^(id result, NSError *error) {
+                HSPrxAppDelegate *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf.quitting) return;
+                BOOL healthy = (!error && [result respondsToSelector:@selector(boolValue)] && [result boolValue]);
+                if (!healthy) {
+                    strongSelf.popoverReloadAttempts = 0;
+                    [strongSelf reloadPopoverWebView];
+                    return;
+                }
+                [strongSelf.popoverWebView evaluateJavaScript:@"window.hsprxOnPopoverShow();" completionHandler:nil];
+            }];
+        }
     }
     [self installPopoverMonitors];
 }
@@ -780,20 +907,20 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     [self removePopoverMonitors];
 }
 
-- (void)navigateWindowToTab:(NSString *)tab {
-    if (tab.length == 0) return;
-    // Allow only safe alphanumeric tab names.
-    NSCharacterSet *allowed = [NSCharacterSet alphanumericCharacterSet];
-    if ([[tab stringByTrimmingCharactersInSet:allowed] length] > 0) return;
+- (void)navigateWindowToTab:(NSString *)tab focus:(NSString *)focus {
+    NSString *safeTab = hsPrxSanitizeToken(tab);
+    NSString *safeFocus = hsPrxSanitizeToken(focus);
+    if (safeTab.length == 0 && safeFocus.length == 0) return;
     if (!self.windowLoaded) {
-        self.pendingWindowTab = tab;
+        if (safeTab.length > 0) self.pendingWindowTab = safeTab;
+        if (safeFocus.length > 0) self.pendingWindowFocus = safeFocus;
         return;
     }
-    NSString *js = [NSString stringWithFormat:@"if (window.hsprxNavigateTab) window.hsprxNavigateTab('%@');", tab];
+    NSString *js = [NSString stringWithFormat:@"if (window.hsprxNavigateTab) window.hsprxNavigateTab('%@', '%@');", safeTab, safeFocus];
     [self.windowWebView evaluateJavaScript:js completionHandler:nil];
 }
 
-- (void)showStandaloneWindowWithTab:(NSString *)tab {
+- (void)showStandaloneWindowWithTab:(NSString *)tab focus:(NSString *)focus {
     [self closePopover];
     if (!self.window.isVisible) {
         if (!self.windowPositioned || ![self isWindowFrameVisibleOnAnyScreen:self.window.frame]) {
@@ -802,24 +929,54 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     }
     [self activateApp];
     [self.window makeKeyAndOrderFront:nil];
-    if (tab.length > 0) {
-        [self navigateWindowToTab:tab];
+
+    NSString *safeTab = hsPrxSanitizeToken(tab);
+    NSString *safeFocus = hsPrxSanitizeToken(focus);
+
+    if (!self.windowLoaded || !self.windowWebView) {
+        self.windowReloadAttempts = 0;
+        [self reloadWindowWebViewWithTab:safeTab focus:safeFocus];
+        return;
     }
-    if (self.windowLoaded && self.windowWebView) {
-        [self.windowWebView evaluateJavaScript:@"if (window.hsprxOnWindowShow) window.hsprxOnWindowShow();" completionHandler:nil];
-    }
+
+    // Verify that windowWebView actually holds the live HS-PRX app (and was NOT stuck on a
+    // blank/terminated WebContent process or HTTP error page after long background idle).
+    __weak HSPrxAppDelegate *weakSelf = self;
+    [self.windowWebView evaluateJavaScript:@"typeof window.hsprxNavigateTab === 'function'"
+                         completionHandler:^(id result, NSError *error) {
+        HSPrxAppDelegate *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.quitting) return;
+        BOOL healthy = (!error && [result respondsToSelector:@selector(boolValue)] && [result boolValue]);
+        if (!healthy) {
+            strongSelf.windowReloadAttempts = 0;
+            [strongSelf reloadWindowWebViewWithTab:safeTab focus:safeFocus];
+            return;
+        }
+        if (safeTab.length > 0 || safeFocus.length > 0) {
+            [strongSelf navigateWindowToTab:safeTab focus:safeFocus];
+        }
+        [strongSelf.windowWebView evaluateJavaScript:@"if (window.hsprxOnWindowShow) window.hsprxOnWindowShow();" completionHandler:nil];
+    }];
+}
+
+- (void)showStandaloneWindowWithTab:(NSString *)tab {
+    [self showStandaloneWindowWithTab:tab focus:nil];
 }
 
 - (void)showStandaloneWindow:(id)sender {
-    [self showStandaloneWindowWithTab:nil];
+    [self showStandaloneWindowWithTab:nil focus:nil];
+}
+
+- (void)openAppUpdateWindow:(id)sender {
+    [self showStandaloneWindowWithTab:@"system" focus:@"app-update"];
 }
 
 - (void)openSettingsWindow:(id)sender {
-    [self showStandaloneWindowWithTab:@"system"];
+    [self showStandaloneWindowWithTab:@"system" focus:nil];
 }
 
 - (void)openStatsWindow:(id)sender {
-    [self showStandaloneWindowWithTab:@"stats"];
+    [self showStandaloneWindowWithTab:@"stats" focus:nil];
 }
 
 - (void)showMainUI:(id)sender {
@@ -879,6 +1036,15 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     }
 
     [menu addItem:[NSMenuItem separatorItem]];
+
+    if (self.trayUpdateLatest.length > 0) {
+        NSString *updTitle = [NSString stringWithFormat:@"发现新版 v%@ · 前往更新…", self.trayUpdateLatest];
+        NSMenuItem *updItem = [[NSMenuItem alloc] initWithTitle:updTitle
+                                                         action:@selector(openAppUpdateWindow:)
+                                                  keyEquivalent:@""];
+        updItem.target = self;
+        [menu addItem:updItem];
+    }
 
     NSMenuItem *openWinItem = [[NSMenuItem alloc] initWithTitle:@"新窗口打开主界面"
                                                          action:@selector(showStandaloneWindow:)
@@ -1023,7 +1189,13 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     NSString *action = [dict[@"action"] isKindOfClass:[NSString class]] ? dict[@"action"] : @"";
     if ([action isEqualToString:@"openWindow"]) {
         NSString *tab = [dict[@"tab"] isKindOfClass:[NSString class]] ? dict[@"tab"] : @"";
-        [self showStandaloneWindowWithTab:tab];
+        NSString *focus = [dict[@"focus"] isKindOfClass:[NSString class]] ? dict[@"focus"] : @"";
+        [self showStandaloneWindowWithTab:tab focus:focus];
+    } else if ([action isEqualToString:@"reloadWindow"]) {
+        NSString *tab = [dict[@"tab"] isKindOfClass:[NSString class]] ? dict[@"tab"] : @"";
+        NSString *focus = [dict[@"focus"] isKindOfClass:[NSString class]] ? dict[@"focus"] : @"";
+        self.windowReloadAttempts = 0;
+        [self reloadWindowWebViewWithTab:tab focus:focus];
     } else if ([action isEqualToString:@"openPopover"]) {
         [self showPopover];
     } else if ([action isEqualToString:@"closePopover"]) {
@@ -1085,12 +1257,93 @@ completionHandler:(void (^)(NSArray<NSURL *> * _Nullable URLs))completionHandler
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     if (webView == self.windowWebView) {
         self.windowLoaded = YES;
-        if (self.pendingWindowTab.length > 0) {
+        if (self.pendingWindowTab.length > 0 || self.pendingWindowFocus.length > 0) {
             NSString *tab = self.pendingWindowTab;
+            NSString *focus = self.pendingWindowFocus;
             self.pendingWindowTab = nil;
-            [self navigateWindowToTab:tab];
+            self.pendingWindowFocus = nil;
+            [self navigateWindowToTab:tab focus:focus];
+        }
+    } else if (webView == self.popoverWebView) {
+        self.popoverLoaded = YES;
+        if (self.popover.isShown) {
+            [self.popoverWebView evaluateJavaScript:@"if (window.hsprxOnPopoverShow) window.hsprxOnPopoverShow();" completionHandler:nil];
         }
     }
+}
+
+- (void)webView:(WKWebView *)webView
+didFailProvisionalNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    if (error.code == NSURLErrorCancelled) return;
+    if (webView == self.windowWebView) {
+        self.windowLoaded = NO;
+    } else if (webView == self.popoverWebView) {
+        self.popoverLoaded = NO;
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+didFailNavigation:(WKNavigation *)navigation
+        withError:(NSError *)error {
+    if (error.code == NSURLErrorCancelled) return;
+    if (webView == self.windowWebView) {
+        self.windowLoaded = NO;
+    } else if (webView == self.popoverWebView) {
+        self.popoverLoaded = NO;
+    }
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    if (self.quitting) return;
+    if (webView == self.windowWebView) {
+        self.windowReloadAttempts = 0;
+        [self reloadWindowWebViewWithTab:self.pendingWindowTab focus:self.pendingWindowFocus];
+    } else if (webView == self.popoverWebView) {
+        self.popoverReloadAttempts = 0;
+        [self reloadPopoverWebView];
+    }
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    if (navigationResponse.isForMainFrame && [navigationResponse.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)navigationResponse.response;
+        NSInteger code = httpResp.statusCode;
+        if (code >= 200 && code < 300) {
+            if (webView == self.windowWebView) {
+                self.windowReloadAttempts = 0;
+            } else if (webView == self.popoverWebView) {
+                self.popoverReloadAttempts = 0;
+            }
+        } else if (code >= 400) {
+            if (webView == self.windowWebView && self.windowReloadAttempts < 2) {
+                self.windowReloadAttempts += 1;
+                self.windowLoaded = NO;
+                NSString *tab = self.pendingWindowTab;
+                NSString *focus = self.pendingWindowFocus;
+                decisionHandler(WKNavigationResponsePolicyCancel);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (!self.quitting) {
+                        [self reloadWindowWebViewWithTab:tab focus:focus];
+                    }
+                });
+                return;
+            }
+            if (webView == self.popoverWebView && self.popoverReloadAttempts < 2) {
+                self.popoverReloadAttempts += 1;
+                decisionHandler(WKNavigationResponsePolicyCancel);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    if (!self.quitting) {
+                        [self reloadPopoverWebView];
+                    }
+                });
+                return;
+            }
+        }
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
 }
 
 // Restrict WKWebView navigation strictly to localhost/loopback UI origin.
@@ -1206,6 +1459,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 - (void)updateTrayWithBadge:(NSString *)badge
                       lines:(NSString *)lines
                   routeMode:(NSString *)mode
+            appUpdateLatest:(NSString *)appUpdateLatest
                 popoverMode:(BOOL)popoverMode
                hideDockIcon:(BOOL)hideDockIcon
             hideMenuBarIcon:(BOOL)hideMenuBarIcon {
@@ -1218,6 +1472,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     self.trayBadge = badge ?: @"stopped";
     self.trayLines = lines ?: @"HS-PRX";
     self.trayRouteMode = mode ?: @"bypass_cn";
+    self.trayUpdateLatest = appUpdateLatest ?: @"";
 
     if (self.statusItem && self.statusItem.button) {
         self.statusItem.button.image = hsPrxCreateStatusBarImage(self.trayBadge);
@@ -1356,16 +1611,18 @@ int hs_prx_darwin_run(const char *url, const char *title, int minimized, int pop
     return 0;
 }
 
-void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, int popoverMode, int hideDockIcon, int hideMenuBarIcon) {
+void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *appUpdateLatest, int popoverMode, int hideDockIcon, int hideMenuBarIcon) {
     @autoreleasepool {
         NSString *sBadge = badge ? [NSString stringWithUTF8String:badge] : @"stopped";
         NSString *sLines = lines ? [NSString stringWithUTF8String:lines] : @"HS-PRX";
         NSString *sMode = routeMode ? [NSString stringWithUTF8String:routeMode] : @"bypass_cn";
+        NSString *sUpd = appUpdateLatest ? [NSString stringWithUTF8String:appUpdateLatest] : @"";
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
             if (gDelegate && !gDelegate.quitting) {
                 [gDelegate updateTrayWithBadge:sBadge
                                          lines:sLines
                                      routeMode:sMode
+                               appUpdateLatest:sUpd
                                    popoverMode:(popoverMode != 0)
                                   hideDockIcon:(hideDockIcon != 0)
                                hideMenuBarIcon:(hideMenuBarIcon != 0)];

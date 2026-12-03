@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.10.1"
+	Version   = "1.10.2"
 	BuildMode = "cli"
 )
 
@@ -38,11 +38,16 @@ type RuntimeCapabilities struct {
 	WebDaemonSystem     bool `json:"web_daemon_system"`
 	NativeNotifications bool `json:"native_notifications"`
 	CriticalPopupDialog bool `json:"critical_popup_dialog"`
+	InAppUpgrade        bool `json:"in_app_upgrade"`
+	WebUpdateHint       bool `json:"web_update_hint"`
 }
 
 type StatusSnapshot struct {
 	Version                string                `json:"version"`
 	BuildMode              string                `json:"build_mode"`
+	DeploymentEnv          string                `json:"deployment_env"`
+	DeploymentLabel        string                `json:"deployment_label"`
+	InContainer            bool                  `json:"in_container,omitempty"`
 	OS                     string                `json:"os"`
 	Arch                   string                `json:"arch"`
 	Language               string                `json:"language"`
@@ -188,11 +193,19 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 			return
 		}
 		c := eng.Config()
+		deploy := DetectDeployInfo()
+		msg := fmt.Sprintf("检测到新版本 HS-PRX v%s，可在「设置 → HS-PRX 应用程序」中一键升级", latest)
+		switch deploy.Env {
+		case DeployEnvDocker:
+			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前为 Docker / 容器部署，请拉取最新镜像并重建容器完成升级", latest)
+		case DeployEnvLinuxHeadless, DeployEnvMacOSHeadless:
+			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，可在 Web「设置 → HS-PRX 应用程序」升级或执行 hs-prx update app", latest)
+		}
 		notifier.Emit(notify.Event{
 			Type:     notify.TypeSystem,
 			Severity: notify.SeverityInfo,
 			Title:    "HS-PRX 发现新版本",
-			Message:  fmt.Sprintf("检测到新版本 HS-PRX v%s，可在「设置 → HS-PRX 应用更新」中一键升级", latest),
+			Message:  msg,
 		}, c.Alerts)
 		eng.notifyChange()
 	})
@@ -912,16 +925,22 @@ func (e *Engine) Status() StatusSnapshot {
 
 	perm := e.notifier.NotificationPermissionCached()
 	webUIOn := cfg.API.IsWebUIEnabled()
+	deploy := DetectDeployInfo()
 	caps := RuntimeCapabilities{
 		DesktopUI:           BuildMode == "desktop",
 		WebDaemonSystem:     daemon.WebSystemManageable(),
 		NativeNotifications: perm.Supported,
 		CriticalPopupDialog: BuildMode == "desktop" || (runtime.GOOS == "linux" && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "")),
+		InAppUpgrade:        deploy.InAppUpgrade,
+		WebUpdateHint:       deploy.WebUpdateHint,
 	}
 
 	return StatusSnapshot{
 		Version:                Version,
 		BuildMode:              BuildMode,
+		DeploymentEnv:          deploy.Env,
+		DeploymentLabel:        deploy.Label,
+		InContainer:            deploy.InContainer,
 		OS:                     runtime.GOOS,
 		Arch:                   runtime.GOARCH,
 		Language:               cfg.Language,

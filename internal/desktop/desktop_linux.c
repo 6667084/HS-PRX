@@ -2,6 +2,7 @@
 
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,6 +10,9 @@ extern void hsPrxLinuxProbeNow(void);
 extern void hsPrxLinuxOnQuit(void);
 
 static GtkWidget *g_window = NULL;
+static GtkWidget *g_web_view = NULL;
+static char *g_initial_url = NULL;
+static char *g_update_latest = NULL;
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 static GtkStatusIcon *g_tray = NULL;
 G_GNUC_END_IGNORE_DEPRECATIONS
@@ -33,6 +37,20 @@ static void toggle_window(GtkWidget *w, gpointer data) {
     } else {
         show_window(NULL, NULL);
     }
+}
+
+static void open_app_update(GtkWidget *w, gpointer data) {
+    (void)w; (void)data;
+    show_window(NULL, NULL);
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    if (g_web_view) {
+        webkit_web_view_run_javascript(
+            WEBKIT_WEB_VIEW(g_web_view),
+            "if (window.hsprxNavigateTab) window.hsprxNavigateTab('system', 'app-update');",
+            NULL, NULL, NULL
+        );
+    }
+G_GNUC_END_IGNORE_DEPRECATIONS
 }
 
 static void on_probe(GtkWidget *w, gpointer data) {
@@ -89,6 +107,13 @@ static void on_tray_popup(GtkStatusIcon *icon, guint button, guint activate_time
     g_signal_connect(menu, "selection-done", G_CALLBACK(destroy_popup_menu), NULL);
 
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), openItem);
+    if (g_update_latest && g_update_latest[0] != '\0') {
+        char upd_label[128];
+        snprintf(upd_label, sizeof(upd_label), "发现新版 v%s · 前往更新…", g_update_latest);
+        GtkWidget *updItem = gtk_menu_item_new_with_label(upd_label);
+        g_signal_connect(updItem, "activate", G_CALLBACK(open_app_update), NULL);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), updItem);
+    }
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), probeItem);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), quitItem);
@@ -105,6 +130,7 @@ typedef struct {
 
 typedef struct {
     char *tooltip;
+    char *app_update_latest;
     int hide_taskbar;
     int hide_tray;
 } TrayUpdateArgs;
@@ -121,6 +147,7 @@ static void free_tray_args(gpointer user_data) {
     TrayUpdateArgs *args = (TrayUpdateArgs *)user_data;
     if (!args) return;
     free(args->tooltip);
+    free(args->app_update_latest);
     free(args);
 }
 
@@ -154,6 +181,13 @@ static gboolean idle_update_tray(gpointer user_data) {
 
     g_hide_tray = (args->hide_tray != 0);
     g_hide_taskbar = (args->hide_taskbar != 0 && !g_hide_tray);
+    if (g_update_latest) {
+        free(g_update_latest);
+        g_update_latest = NULL;
+    }
+    if (args->app_update_latest && args->app_update_latest[0] != '\0') {
+        g_update_latest = strdup(args->app_update_latest);
+    }
 
     if (g_window) {
         gtk_window_set_skip_taskbar_hint(GTK_WINDOW(g_window), g_hide_taskbar);
@@ -176,6 +210,12 @@ static gboolean idle_quit(gpointer user_data) {
     (void)user_data;
     on_quit(NULL, NULL);
     return G_SOURCE_REMOVE;
+}
+
+static void on_web_process_terminated(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, gpointer data) {
+    (void)reason; (void)data;
+    if (g_quitting || !web_view || !g_initial_url) return;
+    webkit_web_view_load_uri(web_view, g_initial_url);
 }
 
 static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
@@ -217,7 +257,16 @@ int hs_prx_linux_run(const char *url, const char *title, int minimized, int hide
     g_signal_connect(g_window, "delete-event", G_CALLBACK(on_delete_event), NULL);
 
     GtkWidget *web = webkit_web_view_new();
+    g_web_view = web;
+    if (g_initial_url) {
+        free(g_initial_url);
+        g_initial_url = NULL;
+    }
+    if (url) {
+        g_initial_url = strdup(url);
+    }
     g_signal_connect(web, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
+    g_signal_connect(web, "web-process-terminated", G_CALLBACK(on_web_process_terminated), NULL);
     gtk_container_add(GTK_CONTAINER(g_window), web);
     if (url) {
         webkit_web_view_load_uri(WEBKIT_WEB_VIEW(web), url);
@@ -238,10 +287,11 @@ G_GNUC_END_IGNORE_DEPRECATIONS
     return 0;
 }
 
-void hs_prx_linux_update_tray(const char *tooltip, int hide_taskbar, int hide_tray) {
+void hs_prx_linux_update_tray(const char *tooltip, const char *app_update_latest, int hide_taskbar, int hide_tray) {
     TrayUpdateArgs *args = (TrayUpdateArgs *)malloc(sizeof(TrayUpdateArgs));
     if (!args) return;
     args->tooltip = tooltip ? strdup(tooltip) : NULL;
+    args->app_update_latest = app_update_latest ? strdup(app_update_latest) : NULL;
     args->hide_taskbar = hide_taskbar;
     args->hide_tray = hide_tray;
     g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, idle_update_tray, args, free_tray_args);

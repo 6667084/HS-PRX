@@ -1984,8 +1984,31 @@ body.ui-ready .pop-node-row {
   padding: 2px 8px;
   font: 580 11px/1.2 inherit;
   cursor: pointer;
+  white-space: nowrap;
 }
 .pop-update-pill:hover { opacity: 0.85; }
+.top-update-pill {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+@keyframes appUpdateFocusPulse {
+  0% {
+    box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ok) 65%, transparent);
+    background: color-mix(in srgb, var(--ok) 11%, transparent);
+  }
+  70% {
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ok) 35%, transparent);
+    background: color-mix(in srgb, var(--ok) 5%, transparent);
+  }
+  100% {
+    box-shadow: inset 0 0 0 0 transparent;
+    background: transparent;
+  }
+}
+.group-row.focus-highlight {
+  border-radius: 10px;
+  animation: appUpdateFocusPulse 2.2s ease-out;
+}
 
 /* ============================================================
    Node Selective & Sequential Testing (Real / TCP / Speed / All)

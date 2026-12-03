@@ -173,6 +173,7 @@
         </nav>
 
         <div class="top-actions">
+          <button type="button" class="pop-update-pill top-update-pill hidden" id="topUpdatePill" title="查看新版本更新">新版</button>
           <button class="ghost-icon" id="topProbeBtn" title="刷新状态并检测全部节点真实延迟" aria-label="刷新并检测真实延迟">
             <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
               <path d="M16.2 10a6.2 6.2 0 1 1-1.6-4.15"/>
@@ -659,7 +660,7 @@
         </div>
 
         <div class="surface group-list" style="margin-bottom:14px;">
-          <div class="group-row">
+          <div class="group-row" id="appUpdateRow">
             <div class="row-main">
               <div class="row-title">
                 <span>HS-PRX 应用程序</span>
@@ -669,6 +670,7 @@
             </div>
             <div class="row-actions">
               <button class="btn sm" id="checkAppUpdateBtn">检查更新</button>
+              <button class="btn sm hidden" id="appUpdateGuideBtn">升级指引</button>
               <button class="btn sm primary" id="upgradeAppBtn">一键升级</button>
             </div>
           </div>

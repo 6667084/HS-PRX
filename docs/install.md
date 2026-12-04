@@ -228,16 +228,16 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```bash
 # Apple Silicon M 系列 Mac：仅快速产出纯原生 arm64.dmg 与 tar.gz
-VERSION=1.4.0 make package-macos-arm64
+make package-macos-arm64
 
 # macOS 全量：产出 arm64/amd64/universal .dmg、universal .pkg 与 .tar.gz
-VERSION=1.4.0 make package-macos
+make package-macos
 
 # macOS 或 Linux：交叉编译并打包 Linux 无头版 .deb / .rpm / .tar.gz（amd64 + arm64）
-VERSION=1.4.0 make package-linux-headless
+make package-linux-headless
 
 # Linux（需安装 libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config 与 nfpm）：产出桌面版 + 无头版
-VERSION=1.4.0 make package-linux
+make package-linux
 ```
 
-所有生成的安装包均输出至项目根目录的 `dist/` 文件夹。
+所有生成的安装包均输出至项目根目录的 `dist/` 文件夹。版本号默认取 `Makefile` 的 `VERSION`，可用 `VERSION=x.y.z make …` 临时覆盖。容器镜像、测试与发布流程见 [开发、测试与发布手册](development.md)。

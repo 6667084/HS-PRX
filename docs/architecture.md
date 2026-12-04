@@ -113,10 +113,10 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 |---|---|---|---|
 | macOS 桌面版 | `~/.config/hs-prx` | `~/Library/Application Support/hs-prx` | `HS-PRX.app/Contents/MacOS/hs-prx-core` |
 | Linux 桌面 / 普通用户 | `~/.config/hs-prx` | `~/.local/share/hs-prx` | `/usr/lib/hs-prx/hs-prx-core`（系统包）或随安装目录 |
-| Linux deb / rpm 系统服务（及 root 在终端运行） | `/etc/hs-prx` | `/var/lib/hs-prx` | `/usr/lib/hs-prx/hs-prx-core` |
+| Linux deb / rpm 系统服务（及系统目录已存在时 root 在终端运行） | `/etc/hs-prx` | `/var/lib/hs-prx` | `/usr/lib/hs-prx/hs-prx-core` |
 | Docker 容器 | `/data/config`（命名卷 `/data`） | `/data/state`（同一命名卷） | 镜像内置 `/usr/lib/hs-prx/hs-prx-core`（官方 musl 静态版） |
 
-- 可用环境变量 `HS_PRX_CONFIG_DIR` / `HS_PRX_DATA_DIR` 覆盖；systemd 系统单元显式设置这两个变量，因此**不再依赖 `HOME`**。Linux 上 root 在终端直接运行 `hs-prx ...` 会自动使用 `/etc/hs-prx` 与 `/var/lib/hs-prx`，与服务使用同一份配置。
+- 可用环境变量 `HS_PRX_CONFIG_DIR` / `HS_PRX_DATA_DIR` 覆盖；systemd 系统单元显式设置这两个变量，因此**不再依赖 `HOME`**。Linux 上只要 `/etc/hs-prx` 已存在（deb / rpm 或 root 执行 `daemon install --system` 时创建），root 在终端直接运行 `hs-prx ...` 就会自动使用 `/etc/hs-prx` 与 `/var/lib/hs-prx`，与服务使用同一份配置；脚本安装的 root 沿用 `$HOME` 下的目录。
 - **内核文件名为 `hs-prx-core`**：托管更新位于数据目录 `bin/hs-prx-core`，运行时生成 `runtime/core.json` 与 `core.pid`；内核进程的 `argv[0]` 固定为 `hs-prx-core`，进程列表里不再出现上游名称。旧文件名（`sing-box`）在升级后自动接管并改名。上游项目名称与 GPL 许可声明仍保留在 `THIRD_PARTY_NOTICES.txt`。
 - 配置文件权限 `0600`，原子写入。
 - 系统服务单元带加固：`NoNewPrivileges`、`ProtectSystem=strict`、`ProtectHome`、`PrivateTmp`、`ProtectKernel*`、`RestrictAddressFamilies` 等；可用 `hs-prx daemon unit --system` 查看，`--memory-max` 写入 `MemoryMax=`。1.10.x 的 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 由 postinst 或 `hs-prx daemon migrate` 迁移到系统目录。

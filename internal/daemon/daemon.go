@@ -872,14 +872,15 @@ WantedBy=%s
 func linuxSystemHardening(absBin string, paths config.Paths) string {
 	var b strings.Builder
 	b.WriteString("# 安全加固：服务只写配置目录与数据目录；旧目录迁移与系统包升级在沙箱外（安装脚本 / 终端）完成\n")
-	if paths.ConfigDir == "/etc/hs-prx" && paths.DataDir == "/var/lib/hs-prx" {
-		// Let systemd (re)create the directories with the right mode before setting up the sandbox.
-		b.WriteString("ConfigurationDirectory=hs-prx\nConfigurationDirectoryMode=0700\n")
+	if paths.DataDir == "/var/lib/hs-prx" {
+		// systemd (re)creates /var/lib/hs-prx (0700) before setting up the sandbox and keeps it writable.
 		b.WriteString("StateDirectory=hs-prx\nStateDirectoryMode=0700\n")
 	}
 	b.WriteString("NoNewPrivileges=yes\n")
 	b.WriteString("ProtectSystem=strict\n")
-	b.WriteString("ReadWritePaths=" + systemdPathWord(paths.ConfigDir) + " " + systemdPathWord(paths.DataDir) + "\n")
+	// "-": a missing config dir (created by the package / daemon install) must not abort the
+	// namespace setup with an opaque 226/NAMESPACE; the service then reports the real error.
+	b.WriteString("ReadWritePaths=" + systemdPathWord("-"+paths.ConfigDir) + " " + systemdPathWord(paths.DataDir) + "\n")
 	if extra := selfUpdateWritablePaths(absBin); len(extra) > 0 {
 		// Script/tarball installs replace their own binary (and sibling core/rules) on in-app
 		// upgrade; "-" ignores directories that do not exist.

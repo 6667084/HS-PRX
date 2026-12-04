@@ -14,7 +14,7 @@ import (
 var hardeningDirectives = []string{
 	"NoNewPrivileges=yes",
 	"ProtectSystem=strict",
-	"ReadWritePaths=/etc/hs-prx /var/lib/hs-prx",
+	"ReadWritePaths=-/etc/hs-prx /var/lib/hs-prx",
 	"ProtectHome=yes",
 	"PrivateTmp=yes",
 	"ProtectKernelTunables=yes",
@@ -24,7 +24,6 @@ var hardeningDirectives = []string{
 	"LockPersonality=yes",
 	"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
 	"StateDirectory=hs-prx",
-	"ConfigurationDirectory=hs-prx",
 }
 
 // The deb/rpm unit must be byte-for-byte what `hs-prx daemon install --system` generates for the

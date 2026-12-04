@@ -25,6 +25,7 @@ import (
 	"github.com/6667084/HS-PRX/internal/geoip"
 	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
+	"github.com/6667084/HS-PRX/internal/updater"
 )
 
 const (
@@ -2717,7 +2718,12 @@ func (s *Server) handleRunAppUpdate(w http.ResponseWriter, r *http.Request) {
 	res, err := s.engine.Updater().UpdateApp(r.Context())
 	if err != nil {
 		s.engine.NotifyChange()
-		writeError(w, http.StatusInternalServerError, err.Error())
+		status := http.StatusInternalServerError
+		if updater.IsAppUpdateUnsupported(err) {
+			// System package / container installs upgrade outside the app; the message carries the command.
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 	willRestart := res.Updated && s.engine.HasRestartHandler()

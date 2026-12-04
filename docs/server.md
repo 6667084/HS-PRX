@@ -516,7 +516,9 @@ docker run --rm -v hs-prx_data:/data -v "$PWD":/backup alpine \
 2. 1.10.x 时为绕过启动失败而加的 drop-in `Environment=HOME=/root` 现在可以删除（若打算回滚到 1.10.x，回滚完成前请保留）。
 3. 一键脚本 / tarball 安装：照常用 Web「一键升级」或 `hs-prx update app`。
 4. 升级后所有人需要**重新登录一次**（会话 Cookie 已改名）。
-5. **降级注意**：1.11.0 起密码以 PBKDF2-SHA256 哈希存储（`api.web_password_hash`），1.11.0 之前的版本读不到哈希，因此在 1.10.x 里无法用 1.11.0 设置的密码登录，`hs-prx web passwd` 也无法解决。降级前请先备份配置；deb 升级时保留的旧目录里是迁移前的配置，回滚到 1.10.x 时可直接使用那份配置。
+5. **降级注意**：1.11.0 起密码以 PBKDF2-SHA256 哈希存储（`api.web_password_hash`）。1.11.0 之前的版本读不到哈希，会报「开启 Web 账号密码认证时必须设置密码」并拒绝加载配置（服务起不来，`hs-prx web passwd` 也执行不了）。降级有两种办法：
+   - deb / rpm 升级时自动保留了迁移前的旧目录（`/root/.config/hs-prx`、`/root/.local/share/hs-prx`），回滚到 1.10.x 时直接使用那份配置即可（升级后新增的节点和设置不会包含在内）。
+   - 或在降级前手工编辑 `config.json`：把 `api` 段里的 `"web_password_hash": "pbkdf2-sha256$…"` 整行替换为 `"web_password": "<新密码>"`，1.10.x 即可正常加载并用这个密码登录（以后再升级到 1.11.0 会自动重新转成哈希）。
 
 ---
 

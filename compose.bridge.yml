@@ -21,7 +21,8 @@
 #        docker compose -f compose.bridge.yml up -d
 #   然后在宿主机浏览器打开 http://127.0.0.1:23330 登录，代理地址为 127.0.0.1:23333。
 #
-#   已经先 up 过、服务正在运行时，第 1、2 步改用 exec，然后重启一次让 Web 监听地址生效：
+#   已经先 up 过、服务正在运行时，第 1、2 步改用 exec，然后重启一次让 Web 监听地址生效
+#   （此时登录账号与密码已在首次启动时打印到 docker logs，web enable 会沿用它们）：
 #        docker exec hs-prx hs-prx web enable --listen 0.0.0.0 --port 23330
 #        docker exec hs-prx hs-prx port set ep-default --listen 0.0.0.0
 #        docker compose -f compose.bridge.yml restart
@@ -42,7 +43,8 @@ services:
     ports:
       - "127.0.0.1:${HS_PRX_WEB_PORT:-23330}:23330" # Web 管理与 API
       - "127.0.0.1:${HS_PRX_PROXY_PORT:-23333}:23333" # 默认代理端口 ep-default（mixed：HTTP + SOCKS5）
-    # 镜像默认命令为 serve --daemon（前台运行守护服务，日志输出到 docker logs）
+    # 镜像默认命令为 serve --daemon --web-random：前台运行守护服务；首次启动若还没有登录凭据，
+    # 会自动生成账号与密码并在 docker logs 里打印一次。
     init: true # 由 docker-init 作 1 号进程，负责转发信号、回收僵尸进程
     user: "65532:65532" # 非 root（与镜像 USER 一致）
     read_only: true # 根文件系统只读；程序只写 /data（配置、规则、运行时文件、内核更新）

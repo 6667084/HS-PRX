@@ -50,5 +50,8 @@ VOLUME /data
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["/usr/bin/hs-prx", "healthcheck"]
 
+# serve --daemon：前台运行守护服务（日志输出到 docker logs）。
+# --web-random：首次启动尚无 Web 登录凭据时自动生成账号与密码，并在启动日志里打印一次
+# （docker logs 查看；不改变监听地址，默认仅容器内回环）；已有凭据时不做任何改动。
 ENTRYPOINT ["/usr/bin/hs-prx"]
-CMD ["serve", "--daemon"]
+CMD ["serve", "--daemon", "--web-random"]

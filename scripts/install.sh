@@ -1,6 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
+# 先于任何外部命令读取 Web 登录密码环境变量并移出环境，避免被子进程继承。
+# 注意：安装进程自身的初始环境（/proc/<pid>/environ）仍对同用户与 root 可见，--web-pass-file 更安全。
+ENV_WEB_PASS="${HS_PRX_WEB_PASS:-}"
+unset HS_PRX_WEB_PASS 2>/dev/null || true
+
 REPO="6667084/HS-PRX"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -18,10 +23,6 @@ FIREWALL_MODE="ask"   # ask：交互式询问、非交互式只打印命令 | ye
 AUTO_SERVICE=1
 NONINTERACTIVE="${HS_PRX_NONINTERACTIVE:-0}"
 GITHUB_MIRROR="${HS_PRX_GITHUB_MIRROR:-}"
-
-# 从环境变量读取 Web 登录密码后立即移出环境，避免被本脚本启动的任何子进程继承。
-ENV_WEB_PASS="${HS_PRX_WEB_PASS:-}"
-unset HS_PRX_WEB_PASS 2>/dev/null || true
 
 need_value() {
   if [ "$2" -lt 2 ]; then
@@ -153,13 +154,14 @@ HS-PRX 一键安装与升级脚本（支持 macOS 与 Linux 桌面/纯终端无�
   --web-port <端口>       Web 管理端口（默认：仅本机监听时 23330，对外监听时随机分配；0 表示随机）
   --web-domain <域名>     经 HTTPS 反向代理访问的域名，安装结束时输出 Nginx / Caddy 配置片段
   --web-user <账号>       Web 登录账号（默认：交互式询问，回车或非交互式时随机生成）
-  --web-pass-file <路径>  从文件第一行读取 Web 登录密码（推荐；也可用环境变量 HS_PRX_WEB_PASS）
+  --web-pass-file <路径>  从文件第一行读取 Web 登录密码（推荐；也可用环境变量 HS_PRX_WEB_PASS，
+                          但它会留在安装进程的初始环境里，同用户与 root 可读）
   --web-pass <密码>       直接指定 Web 登录密码（兼容旧用法，不推荐：会留在 shell 历史和进程列表里）
                           未指定密码时自动生成高强度随机密码，只在安装结束时显示一次
   --open-firewall         Web 对外监听时自动在 ufw / firewalld 中放行端口（检测到 1Panel 时仍只提示）
   --no-firewall           不修改防火墙，只打印放行命令（非交互式安装的默认行为）
   --no-service            仅安装程序文件，不自动安装或启动 systemd 后台服务
-  --non-interactive       不询问任何问题（也可设置环境变量 HS_PRX_NONINTERACTIVE=1）
+  --non-interactive       不询问任何问题，sudo 也不提示密码（也可设置环境变量 HS_PRX_NONINTERACTIVE=1）
   --mirror <URL>          指定 GitHub 下载镜像前缀（如 https://gh-proxy.com/）
 
 说明：
@@ -200,6 +202,10 @@ fi
 SUDO=""
 if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
   SUDO="sudo"
+  # 非交互模式：sudo 不得等待人工输入密码（无缓存凭据时直接失败，走无权限分支）。
+  if [ "$NONINTERACTIVE" = "1" ]; then
+    SUDO="sudo -n"
+  fi
 fi
 
 run_priv() {
@@ -283,13 +289,18 @@ ask_tty() {
   IFS= read -r REPLY_TTY < /dev/tty || REPLY_TTY=""
 }
 
-# ask_secret <提示>：从 /dev/tty 读一行且不回显，结果在 REPLY_SECRET。中断时恢复回显。
+# ask_secret <提示>：从 /dev/tty 读一行且不回显，结果在 REPLY_SECRET；返回 1 表示无法关闭回显（未读取）。
+# 先保存终端设置，确认关闭回显成功后才读取；正常结束与中断时都恢复原设置。
 ask_secret() {
+  REPLY_SECRET=""
+  TTY_SAVED="$(stty -g < /dev/tty 2>/dev/null)" || TTY_SAVED=""
+  if [ -z "$TTY_SAVED" ] || ! stty -echo < /dev/tty 2>/dev/null; then
+    return 1
+  fi
+  trap 'stty "$TTY_SAVED" </dev/tty 2>/dev/null || true; printf "\n" >/dev/tty 2>/dev/null || true; exit 130' INT TERM HUP
   printf '%s' "$1" > /dev/tty
-  trap 'stty echo </dev/tty 2>/dev/null || true; printf "\n" >/dev/tty 2>/dev/null || true; exit 130' INT TERM HUP
-  stty -echo < /dev/tty 2>/dev/null || true
   IFS= read -r REPLY_SECRET < /dev/tty || REPLY_SECRET=""
-  stty echo < /dev/tty 2>/dev/null || true
+  stty "$TTY_SAVED" < /dev/tty 2>/dev/null || true
   trap - INT TERM HUP
   printf '\n' > /dev/tty
 }
@@ -341,15 +352,23 @@ json_get() {
     }'
 }
 
+# 与服务端判定一致（含 IPv4 映射形式 ::ffff:127.x.x.x）；地址可带或不带方括号。
 is_loopback_host() {
-  case "$1" in
-    127.*|localhost|::1|"[::1]") return 0 ;;
+  h="$(printf '%s' "$1" | tr -d '[]' | tr '[:upper:]' '[:lower:]')"
+  case "$h" in
+    127.*|localhost|::1|0:0:0:0:0:0:0:1|::ffff:127.*|0:0:0:0:0:ffff:127.*) return 0 ;;
     *) return 1 ;;
   esac
 }
 
 detect_1panel() {
-  command -v 1pctl >/dev/null 2>&1 || [ -d /opt/1panel ]
+  if command -v 1pctl >/dev/null 2>&1 || [ -x /usr/local/bin/1pctl ] || [ -x /usr/bin/1pctl ] || [ -d /opt/1panel ]; then
+    return 0
+  fi
+  for unit in /etc/systemd/system/1panel*.service /lib/systemd/system/1panel*.service /usr/lib/systemd/system/1panel*.service; do
+    [ -e "$unit" ] && return 0
+  done
+  return 1
 }
 
 # ============================================================
@@ -728,11 +747,17 @@ CUR_WEB_USER="$(printf '%s\n' "$EXISTING_WEB" | json_get username)"
 CUR_WEB_PORT="$(printf '%s\n' "$EXISTING_WEB" | json_get port)"
 CUR_WEB_URLS="$(printf '%s\n' "$EXISTING_WEB" | sed -n 's/^[[:space:]]*"\(https\{0,1\}:\/\/[^"]*\)",\{0,1\}[[:space:]]*$/\1/p')"
 EXISTING_WEB=""
+CUR_WEB_HOST="${CUR_WEB_LISTEN%:*}"
+CUR_WEB_REMOTE=0
+if [ -n "$CUR_WEB_LISTEN" ] && ! is_loopback_host "$CUR_WEB_HOST"; then
+  # 对外监听的配置一定带有登录凭据或 API 令牌（服务端校验），升级时不得改回本机。
+  CUR_WEB_REMOTE=1
+fi
 if [ "$WEB_CHOICE" = "no" ]; then
   ENABLE_WEB=0
 elif [ "$WEB_CHOICE" = "auto" ]; then
-  # 升级场景：已配置过 Web 登录凭据且未传 Web 参数时，保持原有 Web 配置（监听地址、账号密码）不变。
-  if [ "$CUR_WEB_AUTH" = "true" ]; then
+  # 升级场景：已配置过 Web 登录凭据或已对外监听，且未传 Web 参数时，保持原有 Web 配置不变。
+  if [ "$CUR_WEB_AUTH" = "true" ] || [ "$CUR_WEB_REMOTE" -eq 1 ]; then
     WEB_KEEP_EXISTING=1
   elif [ "$INTERACTIVE" -eq 1 ]; then
     ask_tty "是否开启 Web 管理界面？（默认仅本机 127.0.0.1，经 SSH 隧道或 HTTPS 反向代理远程管理）[Y/n]: "
@@ -772,7 +797,10 @@ if [ "$ENABLE_WEB" -eq 1 ] && [ "$WEB_KEEP_EXISTING" -eq 0 ]; then
   if [ "$INTERACTIVE" -eq 1 ] && [ -z "$WEB_PASS" ]; then
     tries=0
     while [ "$tries" -lt 3 ]; do
-      ask_secret "请设置 Web 管理登录密码（至少 8 位，输入不回显；直接回车自动生成随机密码）: "
+      if ! ask_secret "请设置 Web 管理登录密码（至少 8 位，输入不回显；直接回车自动生成随机密码）: "; then
+        echo "无法关闭终端回显，为避免密码显示在屏幕上，将自动生成随机密码。"
+        break
+      fi
       [ -z "$REPLY_SECRET" ] && break
       if [ "${#REPLY_SECRET}" -lt 8 ]; then
         echo "密码至少 8 位，请重新输入。" > /dev/tty
@@ -780,7 +808,7 @@ if [ "$ENABLE_WEB" -eq 1 ] && [ "$WEB_KEEP_EXISTING" -eq 0 ]; then
         continue
       fi
       first_secret="$REPLY_SECRET"
-      ask_secret "请再次输入密码确认: "
+      ask_secret "请再次输入密码确认: " || REPLY_SECRET=""
       if [ "$REPLY_SECRET" = "$first_secret" ]; then
         WEB_PASS="$first_secret"
         break
@@ -817,15 +845,18 @@ if [ "$ENABLE_WEB" -eq 1 ] && [ "$WEB_KEEP_EXISTING" -eq 1 ]; then
   WEB_PORT_ACTUAL="$CUR_WEB_PORT"
   WEB_USER_ACTUAL="$CUR_WEB_USER"
   WEB_URLS="$CUR_WEB_URLS"
-  WEB_PASS_NOTE="沿用原有密码（忘记时执行 hs-prx web passwd 重置）"
+  if [ "$CUR_WEB_AUTH" = "true" ]; then
+    WEB_PASS_NOTE="沿用原有密码（忘记时执行 hs-prx web passwd 重置）"
+  else
+    WEB_PASS_NOTE="未设置 Web 账号密码（当前仅 API 令牌保护；需要时执行 hs-prx web passwd 设置）"
+  fi
   FW_SUMMARY="保持原状（脚本未修改防火墙）"
   ENV_WEB_PASS=""
 elif [ "$ENABLE_WEB" -eq 1 ]; then
-  # 监听地址：显式 --web-listen 优先；否则已对外监听且有凭据的保持原地址，其余一律仅本机。
+  # 监听地址：显式 --web-listen 优先；否则已对外监听的保持原地址，其余一律仅本机。
   if [ -z "$WEB_LISTEN" ]; then
     WEB_LISTEN="127.0.0.1"
-    CUR_WEB_HOST="${CUR_WEB_LISTEN%:*}"
-    if [ -n "$CUR_WEB_LISTEN" ] && [ "$CUR_WEB_AUTH" = "true" ] && ! is_loopback_host "$CUR_WEB_HOST"; then
+    if [ "$CUR_WEB_REMOTE" -eq 1 ]; then
       WEB_LISTEN="$(printf '%s' "$CUR_WEB_HOST" | tr -d '[]')"
     fi
   fi
@@ -865,7 +896,13 @@ elif [ "$ENABLE_WEB" -eq 1 ]; then
     if [ -n "$WEB_PASS" ]; then
       WEB_PASS_NOTE="已按你提供的值设置（不回显）"
     else
-      WEB_PASS_SHOWN="$(printf '%s\n' "$WEB_JSON" | json_get password)"
+      pass_generated="$(printf '%s\n' "$WEB_JSON" | json_get password_generated)"
+      if [ -z "$pass_generated" ] && [ "$CUR_WEB_AUTH" != "true" ]; then
+        pass_generated="true"
+      fi
+      if [ "$pass_generated" = "true" ]; then
+        WEB_PASS_SHOWN="$(printf '%s\n' "$WEB_JSON" | json_get password)"
+      fi
       if [ -z "$WEB_PASS_SHOWN" ]; then
         WEB_PASS_NOTE="沿用原有密码（忘记时执行 hs-prx web passwd 重置）"
       fi

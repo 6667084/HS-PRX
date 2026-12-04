@@ -47,11 +47,14 @@ jobs:
           docker compose -f compose.yml config -q
           docker compose -f compose.bridge.yml config -q
           VER="$(sed -n 's/^VERSION[[:space:]]*?=[[:space:]]*//p' Makefile | head -n 1)"
+          drift=0
           for f in compose.yml compose.bridge.yml; do
             if ! grep -q "HS_PRX_VERSION:-${VER}}" "$f"; then
-              echo "::warning file=$f::默认镜像版本与 Makefile VERSION（${VER}）不一致（发布时 Release 附件会自动改成发布版本）"
+              echo "::error file=$f::默认镜像版本与 Makefile VERSION（${VER}）不一致，请同步修改"
+              drift=1
             fi
           done
+          [ "$drift" = 0 ]
           docker buildx build --check .
           shellcheck scripts/install.sh scripts/build-image.sh
       - name: Build amd64 image and smoke-test it (no push)

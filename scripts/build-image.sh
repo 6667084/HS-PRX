@@ -44,9 +44,11 @@ die() {
 }
 
 [ -n "$VERSION" ] || die "无法确定版本号，请设置 VERSION"
+# 版本号同时用作 Docker 标签：只允许字母、数字、_ . -，首字符为字母、数字或 _，最长 128。
 case "$VERSION" in
-  *[!0-9A-Za-z.+-]*) die "版本号含非法字符：$VERSION" ;;
+  [!0-9A-Za-z_]*|*[!0-9A-Za-z_.-]*) die "版本号不是合法的镜像标签：${VERSION}（不允许 + 等字符）" ;;
 esac
+[ "${#VERSION}" -le 128 ] || die "版本号过长（镜像标签最多 128 个字符）"
 case "$IMAGE" in
   *[A-Z]*) die "镜像名必须全小写：$IMAGE" ;;
 esac
@@ -96,7 +98,7 @@ github_asset_sha256() {
   if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
     auth=(-H "Authorization: Bearer ${GITHUB_TOKEN:-$GH_TOKEN}")
   fi
-  curl -fsSL "${auth[@]}" "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${ver}" \
+  curl -fsSL ${auth[@]+"${auth[@]}"} "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${ver}" \
     | jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .digest // empty' \
     | sed -n 's/^sha256://p'
 }
@@ -141,6 +143,21 @@ fetch_static_core() {
   echo "$bin"
 }
 
+# check_elf_arch <文件> <amd64|arm64>：用 file(1) 核对 Linux ELF 的 CPU 架构（没有 file 时跳过）。
+check_elf_arch() {
+  local f="$1" arch="$2" desc want
+  command -v file >/dev/null 2>&1 || return 0
+  desc="$(file -b "$f")"
+  case "$arch" in
+    amd64) want="x86-64" ;;
+    arm64) want="aarch64" ;;
+  esac
+  case "$desc" in
+    ELF*"$want"*) ;;
+    *) die "$f 不是 linux/${arch} 可执行文件（file：${desc}）" ;;
+  esac
+}
+
 # 读取 Go 二进制里 -X ...app.Version= 注入的版本（无法读取时输出空）。
 binary_version() {
   command -v go >/dev/null 2>&1 || return 0
@@ -172,6 +189,7 @@ for arch in "${ARCH_LIST[@]}"; do
   if command -v file >/dev/null 2>&1 && ! file -b "$src/hs-prx" | grep -q 'statically linked'; then
     die "$src/hs-prx 不是静态链接（需要 CGO_ENABLED=0 的无头版）"
   fi
+  check_elf_arch "$src/hs-prx" "$arch"
   if ! ls "$src/rules/"*.srs >/dev/null 2>&1 || [ ! -f "$src/THIRD_PARTY_NOTICES.txt" ]; then
     die "$src 缺少内置规则集或 THIRD_PARTY_NOTICES.txt，请不要用 BUNDLE_ASSETS=0 构建"
   fi
@@ -179,6 +197,7 @@ for arch in "${ARCH_LIST[@]}"; do
   sb_ver="${SINGBOX_VERSION:-$(sed -n 's/^[[:space:]]*1\. sing-box v\([0-9][0-9.]*\).*/\1/p' "$src/THIRD_PARTY_NOTICES.txt" | head -n 1)}"
   [ -n "$sb_ver" ] || die "无法从 $src/THIRD_PARTY_NOTICES.txt 读出内核版本，请设置 SINGBOX_VERSION"
   core="$(fetch_static_core "$sb_ver" "$arch")"
+  check_elf_arch "$core" "$arch"
 
   root="$CONTEXT_DIR/linux-${arch}"
   mkdir -p "$root/usr/bin" "$root/usr/lib/hs-prx" "$root/usr/share/hs-prx/rules" "$root/usr/share/doc/hs-prx"
@@ -209,6 +228,21 @@ check_local_arch() {
   [ "$got" = "$want" ] || die "本地镜像 ${IMAGE}:${VERSION} 的架构为 ${got}，期望 ${want}"
 }
 
+# check_archive <镜像包> <amd64|arm64>：镜像包里必须恰好一个镜像、架构正确、带有 ${IMAGE}:${VERSION} 标签。
+# 直接检查导出的文件，不依赖本地镜像存储（containerd 存储下 docker image inspect 显示的是本机平台）。
+check_archive() {
+  local out="$1" arch="$2" manifest config_path config_json
+  manifest="$(gzip -dc "$out" | tar -xOf - manifest.json)" || die "$out 中没有 manifest.json"
+  [ "$(printf '%s' "$manifest" | grep -o '"Config"' | wc -l | tr -d ' ')" = "1" ] \
+    || die "$out 中应恰好包含一个镜像（实际：$(printf '%s' "$manifest" | grep -o '"Config"' | wc -l | tr -d ' ') 个）"
+  printf '%s' "$manifest" | grep -q "\"${IMAGE}:${VERSION}\"" || die "$out 缺少标签 ${IMAGE}:${VERSION}"
+  config_path="$(printf '%s' "$manifest" | sed -n 's/.*"Config":"\([^"]*\)".*/\1/p')"
+  config_json="$(gzip -dc "$out" | tar -xOf - "$config_path")" || die "$out 中缺少镜像配置 $config_path"
+  printf '%s' "$config_json" | grep -q "\"architecture\":\"${arch}\"" \
+    || die "$out 的镜像架构不是 ${arch}"
+  printf '%s' "$config_json" | grep -q '"os":"linux"' || die "$out 的镜像系统不是 linux"
+}
+
 save_archive() {
   local arch="$1"
   local out="$DIST_DIR/hs-prx-image_${VERSION}_linux_${arch}.tar.gz"
@@ -217,29 +251,32 @@ save_archive() {
   if docker save --help 2>/dev/null | grep -q -- '--platform'; then
     platform_args=(--platform "linux/${arch}")
   fi
-  if ! docker save "${platform_args[@]}" "${IMAGE}:${VERSION}" | gzip -9 > "$out.tmp"; then
+  if ! docker save ${platform_args[@]+"${platform_args[@]}"} "${IMAGE}:${VERSION}" | gzip -9 > "$out.tmp"; then
     # 旧版存储驱动可能不支持 --platform；此时本地标签本来就只对应一个平台，整体导出即可。
     [ "${#platform_args[@]}" -gt 0 ] || die "docker save 失败"
     echo "docker save --platform 不可用，改为整体导出" >&2
     docker save "${IMAGE}:${VERSION}" | gzip -9 > "$out.tmp"
   fi
+  check_archive "$out.tmp" "$arch"
   mv "$out.tmp" "$out"
-  echo "已导出：${out}（$(du -h "$out" | awk '{print $1}')）"
+  echo "已导出并校验：${out}（$(du -h "$out" | awk '{print $1}')，linux/${arch}）"
 }
 
 # 冒烟测试：以 compose 同等的加固参数（非 root、只读根文件系统、cap_drop ALL）在无网络容器里启动服务，
 # 确认二进制与内核都能在 scratch 中执行、服务能写数据卷并就绪。
+SMOKE_NAME="hs-prx-smoke-$$"
+smoke_cleanup() {
+  docker rm -f "$SMOKE_NAME" >/dev/null 2>&1 || true
+  docker volume rm "$SMOKE_NAME" >/dev/null 2>&1 || true
+}
+
 smoke_test() {
-  local ref="$1" name="hs-prx-smoke-$$" status="" i=0
+  local ref="$1" name="$SMOKE_NAME" status="" i=0
   echo "冒烟测试 ${ref} ..."
   docker run --rm --network none "$ref" version
   docker run --rm --network none --entrypoint /usr/lib/hs-prx/hs-prx-core "$ref" version >/dev/null \
     || die "镜像内的内核 /usr/lib/hs-prx/hs-prx-core 无法执行（是否为静态链接？）"
 
-  smoke_cleanup() {
-    docker rm -f "$name" >/dev/null 2>&1 || true
-    docker volume rm "$name" >/dev/null 2>&1 || true
-  }
   trap smoke_cleanup EXIT
   docker volume create "$name" >/dev/null
   docker run -d --name "$name" --network none --init --user 65532:65532 --read-only --cap-drop ALL \
@@ -301,19 +338,25 @@ if [ "$PUSH" = "1" ]; then
     tag_note=" 与 latest"
   fi
   echo "推送 ${IMAGE}:${VERSION}${tag_note}（${platforms}）..."
-  build --platform "$platforms" --push "${tags[@]}"
+  meta_file="$DIST_DIR/image-push-metadata.json"
+  rm -f "$meta_file"
+  build --platform "$platforms" --push --metadata-file "$meta_file" "${tags[@]}"
+  PUSHED_DIGEST="$(sed -n 's/.*"containerimage\.digest"[[:space:]]*:[[:space:]]*"\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$meta_file" | head -n 1)"
+  [ -n "$PUSHED_DIGEST" ] || die "无法从 $meta_file 读取本次推送的镜像摘要"
+  echo "已推送：${IMAGE}@${PUSHED_DIGEST}"
 fi
 
 if [ "$SAVE" = "1" ]; then
   for arch in "${ORDERED[@]}"; do
     if [ "$PUSH" = "1" ]; then
-      echo "从仓库拉取 linux/${arch} 镜像并导出..."
-      docker pull --platform "linux/${arch}" "${IMAGE}:${VERSION}"
+      # 按本次推送的摘要拉取，避免同一版本标签被并发运行覆盖后导出到别的构建。
+      echo "从仓库拉取 linux/${arch} 镜像（${PUSHED_DIGEST}）并导出..."
+      docker pull --platform "linux/${arch}" "${IMAGE}@${PUSHED_DIGEST}"
+      docker tag "${IMAGE}@${PUSHED_DIGEST}" "${IMAGE}:${VERSION}"
     else
       echo "构建 linux/${arch} 镜像并导出..."
       build --platform "linux/${arch}" --load --tag "${IMAGE}:${VERSION}"
     fi
-    check_local_arch "$arch"
     save_archive "$arch"
   done
 fi

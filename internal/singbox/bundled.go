@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 const (
@@ -17,6 +18,14 @@ const (
 	SourceManaged = "managed"
 	SourceBundled = "bundled"
 	SourceSystem  = "system"
+)
+
+const (
+	// CoreBinaryName is the file / process name of the bundled and managed proxy core (an
+	// unmodified upstream sing-box release installed under a neutral name).
+	CoreBinaryName = "hs-prx-core"
+	// LegacyCoreBinaryName is the pre-1.11 file name, which is also the upstream release name.
+	LegacyCoreBinaryName = "sing-box"
 )
 
 // BundledRuleFilenames lists the default .srs rule-sets pre-packaged in installers.
@@ -36,6 +45,7 @@ type versionCacheKey struct {
 	path    string
 	size    int64
 	modNano int64
+	ino     uint64 // a replaced file (rename over) gets a new inode even if size/mtime match
 }
 
 var (
@@ -55,6 +65,9 @@ func cachedBinaryVersion(ctx context.Context, binPath string) (string, error) {
 		path:    binPath,
 		size:    info.Size(),
 		modNano: info.ModTime().UnixNano(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		key.ino = uint64(st.Ino)
 	}
 	versionCacheMu.RLock()
 	if ver, ok := versionCache[key]; ok {
@@ -109,41 +122,63 @@ func isExecutableFile(path string) bool {
 	return info.Mode().Perm()&0o111 != 0
 }
 
-// FindBundledBinary locates a sing-box binary pre-packaged alongside the HS-PRX installer.
-// If HS_PRX_BUNDLED_DIR is set, only that directory is searched (useful for isolated tests/custom layouts).
-func FindBundledBinary() string {
-	if overrideDir := strings.TrimSpace(os.Getenv("HS_PRX_BUNDLED_DIR")); overrideDir != "" {
-		p := filepath.Join(overrideDir, "sing-box")
-		if isExecutableFile(p) {
-			return p
-		}
-		return ""
-	}
+// bundledDir is a directory that may hold the installer-bundled core.
+type bundledDir struct {
+	dir string
+	// renameOK marks directories that belong to HS-PRX alone (…/lib/hs-prx, HS_PRX_BUNDLED_DIR),
+	// where a legacy "sing-box" file may be renamed in place. The executable's own directory can be
+	// a shared bin directory (/usr/local/bin) or a signed macOS .app bundle, so it is never modified.
+	renameOK bool
+}
 
-	var candidates []string
+func bundledDirs() []bundledDir {
+	if overrideDir := strings.TrimSpace(os.Getenv("HS_PRX_BUNDLED_DIR")); overrideDir != "" {
+		return []bundledDir{{dir: overrideDir, renameOK: true}}
+	}
+	var dirs []bundledDir
 	for _, dir := range executableDirs() {
-		// macOS: HS-PRX.app/Contents/MacOS/sing-box ; Linux tarball: <dir>/sing-box
-		candidates = append(candidates,
-			filepath.Join(dir, "sing-box"),
-			filepath.Clean(filepath.Join(dir, "..", "Resources", "bin", "sing-box")),
-			filepath.Clean(filepath.Join(dir, "..", "lib", "hs-prx", "sing-box")),
+		// macOS: HS-PRX.app/Contents/MacOS/<core> ; Linux tarball: <dir>/<core> ; FHS: ../lib/hs-prx/<core>
+		dirs = append(dirs,
+			bundledDir{dir: dir},
+			bundledDir{dir: filepath.Clean(filepath.Join(dir, "..", "Resources", "bin"))},
+			bundledDir{dir: filepath.Clean(filepath.Join(dir, "..", "lib", "hs-prx")), renameOK: true},
 		)
 	}
 	if runtime.GOOS == "linux" {
-		candidates = append(candidates, "/usr/lib/hs-prx/sing-box")
+		dirs = append(dirs, bundledDir{dir: "/usr/lib/hs-prx", renameOK: true})
 	}
-
 	seen := map[string]struct{}{}
-	for _, c := range candidates {
-		if _, ok := seen[c]; ok {
+	out := dirs[:0]
+	for _, d := range dirs {
+		if _, ok := seen[d.dir]; ok {
 			continue
 		}
-		seen[c] = struct{}{}
-		if isExecutableFile(c) {
-			return c
+		seen[d.dir] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
+// FindBundledBinary locates the proxy core (hs-prx-core) pre-packaged alongside the HS-PRX installer.
+// If HS_PRX_BUNDLED_DIR is set, only that directory is searched (useful for isolated tests/custom layouts).
+// Legacy "sing-box" file names are never returned; see adoptLegacyCores.
+func FindBundledBinary() string {
+	for _, d := range bundledDirs() {
+		if p := filepath.Join(d.dir, CoreBinaryName); isExecutableFile(p) {
+			return p
 		}
 	}
 	return ""
+}
+
+// findLegacyBundledBinary returns the first bundled core still using the pre-1.11 file name.
+func findLegacyBundledBinary() (string, bool) {
+	for _, d := range bundledDirs() {
+		if p := filepath.Join(d.dir, LegacyCoreBinaryName); isExecutableFile(p) {
+			return p, d.renameOK
+		}
+	}
+	return "", false
 }
 
 // FindBundledRulesDir locates a directory containing pre-packaged .srs rule-sets.

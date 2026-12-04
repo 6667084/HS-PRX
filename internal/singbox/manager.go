@@ -47,19 +47,19 @@ type Manager struct {
 	binaryPath   string
 	binarySource string
 	version      string
-	startedAt   time.Time
-	lastError   string
-	clashAddr   string
-	clashSecret string
-	probeAddr   string
-	probeSecret string
-	clashClient *ClashClient
-	meta        *CompiledMeta
-	logs        []string
-	maxLogs     int
-	stopping    bool
-	logSink     io.Writer
-	onExit      func(error)
+	startedAt    time.Time
+	lastError    string
+	clashAddr    string
+	clashSecret  string
+	probeAddr    string
+	probeSecret  string
+	clashClient  *ClashClient
+	meta         *CompiledMeta
+	logs         []string
+	maxLogs      int
+	stopping     bool
+	logSink      io.Writer
+	onExit       func(error)
 }
 
 func NewManager(paths config.Paths) *Manager {
@@ -81,15 +81,38 @@ func (m *Manager) SetOnUnexpectedExit(fn func(error)) {
 	m.onExit = fn
 }
 
+// Runtime file names. The pre-1.11 names are only read to clean up after an upgrade.
+const (
+	runtimeConfigName       = "core.json"
+	pidFileName             = "core.pid"
+	checkConfigName         = "core.check.json"
+	legacyRuntimeConfigName = "sing-box.json"
+	legacyPIDFileName       = "sing-box.pid"
+	legacyCheckConfigName   = "sing-box.check.json"
+)
+
 func (m *Manager) pidFilePath() string {
-	return filepath.Join(m.paths.RuntimeDir, "sing-box.pid")
+	return filepath.Join(m.paths.RuntimeDir, pidFileName)
 }
 
 func (m *Manager) runtimeConfigPath() string {
-	return filepath.Join(m.paths.RuntimeDir, "sing-box.json")
+	return filepath.Join(m.paths.RuntimeDir, runtimeConfigName)
 }
 
-// ResolveBinary returns the best available sing-box executable path.
+// coreCommand builds an exec.Cmd for the core whose argv[0] is always "hs-prx-core", so process
+// listings never show the upstream name even for custom or PATH-provided binaries.
+func coreCommand(ctx context.Context, binPath string, args ...string) *exec.Cmd {
+	var cmd *exec.Cmd
+	if ctx != nil {
+		cmd = exec.CommandContext(ctx, binPath, args...)
+	} else {
+		cmd = exec.Command(binPath, args...)
+	}
+	cmd.Args[0] = CoreBinaryName
+	return cmd
+}
+
+// ResolveBinary returns the best available core executable path.
 func (m *Manager) ResolveBinary(override string) (string, error) {
 	info, err := m.ResolveBinaryInfo(context.Background(), override)
 	if err != nil {
@@ -98,10 +121,11 @@ func (m *Manager) ResolveBinary(override string) (string, error) {
 	return info.Path, nil
 }
 
-// ResolveBinaryInfo resolves the active sing-box executable using priority:
-// 1. Explicit user override (core_binary_path)
-// 2. Managed updated binary (BinDir/sing-box) vs installer-bundled binary — whichever has the higher valid version
-// 3. System PATH fallback
+// ResolveBinaryInfo resolves the active core executable using priority:
+//  1. Explicit user override (core_binary_path), used as-is
+//  2. Managed updated binary (BinDir/hs-prx-core) vs installer-bundled hs-prx-core — whichever has
+//     the higher valid version (legacy "sing-box" files are renamed / copied first, never executed)
+//  3. System PATH fallback (hs-prx-core, then sing-box) reported as source "system"
 func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (BinaryInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -111,12 +135,14 @@ func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (Binar
 			ver, _ := cachedBinaryVersion(ctx, s)
 			return BinaryInfo{Path: s, Source: SourceCustom, Version: ver}, nil
 		}
-		return BinaryInfo{}, fmt.Errorf("configured sing-box binary not found: %s", s)
+		return BinaryInfo{}, fmt.Errorf("configured core binary not found: %s", s)
 	}
+
+	m.adoptLegacyCores(ctx)
 
 	managedPath := ""
 	if m.paths.BinDir != "" {
-		cand := filepath.Join(m.paths.BinDir, "sing-box")
+		cand := filepath.Join(m.paths.BinDir, CoreBinaryName)
 		if isExecutableFile(cand) {
 			managedPath = cand
 		}
@@ -147,19 +173,22 @@ func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (Binar
 		return BinaryInfo{Path: bundledPath, Source: SourceBundled, Version: ver}, nil
 	}
 
-	if p, err := exec.LookPath("sing-box"); err == nil {
-		ver, _ := cachedBinaryVersion(ctx, p)
-		return BinaryInfo{Path: p, Source: SourceSystem, Version: ver}, nil
+	// Lowest priority: a core from PATH (development builds, environments without a bundled core).
+	for _, name := range []string{CoreBinaryName, LegacyCoreBinaryName} {
+		if p, err := exec.LookPath(name); err == nil {
+			ver, _ := cachedBinaryVersion(ctx, p)
+			return BinaryInfo{Path: p, Source: SourceSystem, Version: ver}, nil
+		}
 	}
-	return BinaryInfo{}, errors.New("未找到 sing-box 内核，请在设置页点击「立即更新」或执行 hs-prx update core")
+	return BinaryInfo{}, errors.New("未找到代理内核（hs-prx-core），请在设置页点击「立即更新」或执行 hs-prx update core")
 }
 
 func QueryBinaryVersion(ctx context.Context, binPath string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, binPath, "version").CombinedOutput()
+	out, err := coreCommand(ctx, binPath, "version").CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("sing-box version failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("core version query failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
@@ -198,7 +227,7 @@ func (m *Manager) ValidateConfig(ctx context.Context, cfg config.Config, initial
 	if err != nil {
 		return err
 	}
-	tmpCfg := filepath.Join(m.paths.RuntimeDir, "sing-box.check.json")
+	tmpCfg := filepath.Join(m.paths.RuntimeDir, checkConfigName)
 	if err := writeFileAtomic(tmpCfg, compiled, 0o600); err != nil {
 		return err
 	}
@@ -206,7 +235,7 @@ func (m *Manager) ValidateConfig(ctx context.Context, cfg config.Config, initial
 
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(checkCtx, binPath, "check", "-c", tmpCfg).CombinedOutput()
+	out, err := coreCommand(checkCtx, binPath, "check", "-c", tmpCfg).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(out)))
 	}
@@ -254,7 +283,8 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 	}
 	_, _ = SeedBundledRules(m.paths.RulesDir)
 
-	// Reap any verified orphaned sing-box child left over from a previous abrupt crash.
+	// Reap any verified orphaned core child left over from a previous abrupt crash (including one
+	// started by a pre-1.11 version under the old runtime file names).
 	m.reapStalePID()
 
 	binInfo, err := m.ResolveBinaryInfo(ctx, cfg.Updates.CoreBinaryPath)
@@ -298,14 +328,15 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 
 	checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer checkCancel()
-	checkOut, checkErr := exec.CommandContext(checkCtx, binPath, "check", "-c", cfgPath).CombinedOutput()
+	checkOut, checkErr := coreCommand(checkCtx, binPath, "check", "-c", cfgPath).CombinedOutput()
 	if checkErr != nil {
 		err := fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(checkOut)))
 		m.setError(err)
 		return err
 	}
 
-	cmd := exec.Command(binPath, "run", "-c", cfgPath)
+	// Command line: hs-prx-core run -c <DataDir>/runtime/core.json
+	cmd := coreCommand(nil, binPath, "run", "-c", cfgPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -438,45 +469,78 @@ func (m *Manager) stopLocked() error {
 	return nil
 }
 
-// reapStalePID checks runtime/sing-box.pid and terminates ONLY a verified orphaned sing-box
-// process whose command line explicitly references this instance's runtime/sing-box.json.
+// reapStalePID terminates ONLY a verified orphaned core process recorded in runtime/core.pid (or
+// the pre-1.11 runtime/sing-box.pid) whose command line explicitly runs THIS instance's runtime
+// config ("run -c <RuntimeDir>/core.json", resp. sing-box.json). Processes are never matched by
+// name. Afterwards the legacy runtime files are removed for good.
 func (m *Manager) reapStalePID() {
-	raw, err := os.ReadFile(m.pidFilePath())
+	rt := m.paths.RuntimeDir
+	reapPIDFile(m.pidFilePath(), m.runtimeConfigPath())
+	reapPIDFile(filepath.Join(rt, legacyPIDFileName), filepath.Join(rt, legacyRuntimeConfigName))
+	_ = os.Remove(filepath.Join(rt, legacyRuntimeConfigName))
+	_ = os.Remove(filepath.Join(rt, legacyCheckConfigName))
+}
+
+func reapPIDFile(pidFile, cfgPath string) {
+	raw, err := os.ReadFile(pidFile)
 	if err != nil {
 		return
 	}
+	defer os.Remove(pidFile)
 	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 1 {
-		_ = os.Remove(m.pidFilePath())
+	if err != nil || pid <= 1 || pid == os.Getpid() {
 		return
 	}
-	// Verify exact process command line before touching it.
+	// Verify the exact process command line before touching it.
+	cmdline, ok := processCmdline(pid)
+	if !ok || !cmdlineRunsConfig(cmdline, cfgPath) {
+		return
+	}
+	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if syscall.Kill(pid, 0) != nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if syscall.Kill(pid, 0) == nil {
+		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	}
+}
+
+// cmdlineRunsConfig reports whether a process command line is "<core> run -c <cfgPath>".
+func cmdlineRunsConfig(cmdline, cfgPath string) bool {
+	if cfgPath == "" {
+		return false
+	}
+	needle := " run -c " + cfgPath
+	idx := strings.Index(cmdline, needle)
+	if idx < 0 {
+		return false
+	}
+	rest := cmdline[idx+len(needle):]
+	return rest == "" || rest[0] == ' '
+}
+
+// processCmdline returns the space-joined argv of pid (Linux: /proc, elsewhere: ps -ww).
+func processCmdline(pid int) (string, bool) {
+	if raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
+		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+		return strings.Join(args, " "), len(raw) > 0
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	out, err := exec.CommandContext(ctx, "ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
 	if err != nil {
-		_ = os.Remove(m.pidFilePath())
-		return
+		return "", false
 	}
 	cmdline := strings.TrimSpace(string(out))
-	if strings.Contains(cmdline, "sing-box") && strings.Contains(cmdline, m.runtimeConfigPath()) {
-		if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
-			_ = syscall.Kill(pid, syscall.SIGTERM)
-		}
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if syscall.Kill(pid, 0) != nil {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if syscall.Kill(pid, 0) == nil {
-			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
-		}
-	}
-	_ = os.Remove(m.pidFilePath())
+	return cmdline, cmdline != ""
 }
 
 func (m *Manager) SelectOutbound(ctx context.Context, endpointID, nodeID string) error {
@@ -485,7 +549,7 @@ func (m *Manager) SelectOutbound(ctx context.Context, endpointID, nodeID string)
 	ready := m.running && m.ready
 	m.mu.RUnlock()
 	if !ready || clash == nil {
-		return errors.New("sing-box 内核未运行")
+		return errors.New("代理内核未运行")
 	}
 	return clash.SelectOutbound(ctx, EndpointPoolTag(endpointID), NodeTag(nodeID))
 }

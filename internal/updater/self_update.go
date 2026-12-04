@@ -166,6 +166,12 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 	m.appOpMu.Lock()
 	defer m.appOpMu.Unlock()
 
+	// deb/rpm and container installs are never modified in place: the package database (resp. the
+	// image) is the single source of truth, and the hardened service cannot write /usr anyway.
+	if kind := m.InstallKind(); kind != InstallSelf && kind != "" {
+		return AppResult{}, &AppUpdateUnsupportedError{Kind: kind}
+	}
+
 	if err := m.paths.Ensure(); err != nil {
 		return AppResult{}, err
 	}
@@ -230,54 +236,10 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 		return AppResult{}, err
 	}
 
-	var officialURL, expectedDigest, sumsURL string
-	for _, a := range rel.Assets {
-		switch a.Name {
-		case assetName:
-			officialURL = a.BrowserDownloadURL
-			expectedDigest = strings.TrimSpace(a.Digest)
-		case "SHA256SUMS.txt":
-			sumsURL = a.BrowserDownloadURL
-		}
-	}
-	if officialURL == "" {
-		err := fmt.Errorf("发布版本 %s 缺少当前平台安装包 %s", rel.TagName, assetName)
-		m.setAppErr(err)
-		return AppResult{}, err
-	}
-
-	wantSHA256, err := m.resolveExpectedSHA256(ctx, assetName, expectedDigest, sumsURL)
+	archiveBytes, err := m.downloadReleaseAsset(ctx, rel, assetName, 160<<20, false)
 	if err != nil {
 		m.setAppErr(err)
 		return AppResult{}, err
-	}
-
-	mirrorPrefix := ""
-	if m.getConfig != nil {
-		mirrorPrefix = strings.TrimSpace(m.getConfig().Updates.GitHubMirror)
-	}
-	if mirrorPrefix != "" && wantSHA256 == "" {
-		err := errors.New("官方未提供 SHA-256 校验摘要，出于安全原因拒绝通过镜像下载应用更新包")
-		m.setAppErr(err)
-		return AppResult{}, err
-	}
-	mirrorURL := applyMirrorPrefix(officialURL, mirrorPrefix)
-
-	archiveBytes, err := m.downloadWithFallback(ctx, officialURL, mirrorURL, 160<<20)
-	if err != nil {
-		err = fmt.Errorf("下载 HS-PRX v%s 更新包失败：%w", latest, err)
-		m.setAppErr(err)
-		return AppResult{}, err
-	}
-
-	if wantSHA256 != "" {
-		sum := sha256.Sum256(archiveBytes)
-		got := hex.EncodeToString(sum[:])
-		if !strings.EqualFold(got, wantSHA256) {
-			err := fmt.Errorf("HS-PRX 更新包 SHA-256 校验不匹配（实得 %s，期望 %s）", got, wantSHA256)
-			m.setAppErr(err)
-			return AppResult{}, err
-		}
 	}
 
 	stageRoot, err := os.MkdirTemp(m.paths.DataDir, ".app-update-*")
@@ -304,7 +266,7 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 		return AppResult{}, err
 	}
 
-	if err := installStagedApp(stageRoot, target); err != nil {
+	if err := installStagedApp(stageRoot, target, true); err != nil {
 		m.setAppErr(err)
 		return AppResult{}, err
 	}
@@ -327,6 +289,57 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 		TargetPath:     target.path,
 		Message:        fmt.Sprintf("HS-PRX 已升级至 v%s（SHA-256 校验通过）", latest),
 	}, nil
+}
+
+// downloadReleaseAsset downloads a release asset through the configured GitHub mirror / proxy
+// fallback chain and verifies it against the asset digest or SHA256SUMS.txt. requireDigest refuses
+// assets without any published checksum (always the case for packages installed as root).
+func (m *Manager) downloadReleaseAsset(ctx context.Context, rel ghRelease, assetName string, maxBytes int64, requireDigest bool) ([]byte, error) {
+	var officialURL, expectedDigest, sumsURL string
+	for _, a := range rel.Assets {
+		switch a.Name {
+		case assetName:
+			officialURL = a.BrowserDownloadURL
+			expectedDigest = strings.TrimSpace(a.Digest)
+		case "SHA256SUMS.txt":
+			sumsURL = a.BrowserDownloadURL
+		}
+	}
+	if officialURL == "" {
+		return nil, fmt.Errorf("发布版本 %s 缺少当前平台安装包 %s", rel.TagName, assetName)
+	}
+
+	wantSHA256, err := m.resolveExpectedSHA256(ctx, assetName, expectedDigest, sumsURL)
+	if err != nil {
+		return nil, err
+	}
+	if requireDigest && wantSHA256 == "" {
+		return nil, fmt.Errorf("发布版本 %s 未提供 %s 的 SHA-256 校验信息，出于安全原因拒绝安装", rel.TagName, assetName)
+	}
+
+	mirrorPrefix := ""
+	if m.getConfig != nil {
+		mirrorPrefix = strings.TrimSpace(m.getConfig().Updates.GitHubMirror)
+	}
+	if mirrorPrefix != "" && wantSHA256 == "" {
+		return nil, errors.New("官方未提供 SHA-256 校验摘要，出于安全原因拒绝通过镜像下载应用更新包")
+	}
+	mirrorURL := applyMirrorPrefix(officialURL, mirrorPrefix)
+
+	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
+	data, err := m.downloadWithFallback(ctx, officialURL, mirrorURL, maxBytes)
+	if err != nil {
+		return nil, fmt.Errorf("下载 HS-PRX v%s 更新包失败：%w", latest, err)
+	}
+
+	if wantSHA256 != "" {
+		sum := sha256.Sum256(data)
+		got := hex.EncodeToString(sum[:])
+		if !strings.EqualFold(got, wantSHA256) {
+			return nil, fmt.Errorf("HS-PRX 更新包 SHA-256 校验不匹配（实得 %s，期望 %s）", got, wantSHA256)
+		}
+	}
+	return data, nil
 }
 
 func (m *Manager) resolveExpectedSHA256(ctx context.Context, assetName, digestField, sumsURL string) (string, error) {
@@ -537,7 +550,10 @@ func verifyStagedApp(ctx context.Context, stageRoot, expectedVer string) error {
 	return nil
 }
 
-func installStagedApp(stageRoot string, target appInstallTarget) error {
+// installStagedApp installs an extracted release. refreshSiblings also refreshes the bundled core
+// and rule-sets next to a Linux binary install (…/lib/hs-prx, …/share/hs-prx); it is only ever
+// true for self-managed installs, never for deb/rpm or container installations.
+func installStagedApp(stageRoot string, target appInstallTarget, refreshSiblings bool) error {
 	if runtime.GOOS == "darwin" && target.kind == "macos_app" {
 		srcApp := filepath.Join(stageRoot, "HS-PRX.app")
 		return installMacOSAppBundle(srcApp, target.path)
@@ -553,32 +569,44 @@ func installStagedApp(stageRoot string, target appInstallTarget) error {
 		return err
 	}
 
-	// On Linux, also refresh sibling bundled sing-box & .srs rules if the install directory is writable.
-	if runtime.GOOS == "linux" {
-		prefixDir := filepath.Dir(filepath.Dir(target.path))
-		stagedCore := filepath.Join(stageRoot, "sing-box")
-		if _, err := os.Stat(stagedCore); err == nil {
-			coreDest := filepath.Join(prefixDir, "lib", "hs-prx", "sing-box")
-			if _, statErr := os.Stat(filepath.Dir(coreDest)); statErr == nil {
-				_ = installBinaryAtomicNoElevate(stagedCore, coreDest)
+	// On Linux, also refresh sibling bundled core & .srs rules if the install directory is writable.
+	if runtime.GOOS == "linux" && refreshSiblings {
+		refreshSiblingAssets(stageRoot, filepath.Dir(filepath.Dir(target.path)))
+	}
+	return nil
+}
+
+// refreshSiblingAssets copies the core (hs-prx-core; release archives from before 1.11 call it
+// sing-box) and the .srs rule-sets from an extracted release into <prefix>/lib/hs-prx and
+// <prefix>/share/hs-prx/rules — only when those directories already exist. The core is always
+// written under the new name and a legacy lib/hs-prx/sing-box is removed afterwards.
+func refreshSiblingAssets(stageRoot, prefixDir string) {
+	stagedCore := filepath.Join(stageRoot, singbox.CoreBinaryName)
+	if _, err := os.Stat(stagedCore); err != nil {
+		stagedCore = filepath.Join(stageRoot, singbox.LegacyCoreBinaryName)
+	}
+	if _, err := os.Stat(stagedCore); err == nil {
+		libDir := filepath.Join(prefixDir, "lib", "hs-prx")
+		if _, statErr := os.Stat(libDir); statErr == nil {
+			if installBinaryAtomicNoElevate(stagedCore, filepath.Join(libDir, singbox.CoreBinaryName)) == nil {
+				_ = os.Remove(filepath.Join(libDir, singbox.LegacyCoreBinaryName))
 			}
 		}
-		stagedRulesDir := filepath.Join(stageRoot, "rules")
-		if entries, err := os.ReadDir(stagedRulesDir); err == nil {
-			rulesDestDir := filepath.Join(prefixDir, "share", "hs-prx", "rules")
-			if _, statErr := os.Stat(rulesDestDir); statErr == nil {
-				for _, e := range entries {
-					if e.IsDir() || !strings.HasSuffix(e.Name(), ".srs") {
-						continue
-					}
-					if b, rerr := os.ReadFile(filepath.Join(stagedRulesDir, e.Name())); rerr == nil {
-						_ = writeAtomicBytes(filepath.Join(rulesDestDir, e.Name()), b, 0o644)
-					}
+	}
+	stagedRulesDir := filepath.Join(stageRoot, "rules")
+	if entries, err := os.ReadDir(stagedRulesDir); err == nil {
+		rulesDestDir := filepath.Join(prefixDir, "share", "hs-prx", "rules")
+		if _, statErr := os.Stat(rulesDestDir); statErr == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".srs") {
+					continue
+				}
+				if b, rerr := os.ReadFile(filepath.Join(stagedRulesDir, e.Name())); rerr == nil {
+					_ = writeAtomicBytes(filepath.Join(rulesDestDir, e.Name()), b, 0o644)
 				}
 			}
 		}
 	}
-	return nil
 }
 
 func installMacOSAppBundle(srcApp, destApp string) error {
@@ -691,7 +719,10 @@ func installBinaryAtomic(srcBin, destBin string) error {
 			return fmt.Errorf("管理员授权更新失败：%s", msg)
 		}
 	}
-	return fmt.Errorf("当前用户无权写入 %s，请使用 sudo hs-prx update app 完成升级", destBin)
+	if errors.Is(err, syscall.EROFS) {
+		return fmt.Errorf("%s 所在文件系统为只读（服务运行在 systemd 安全沙箱中），请在服务器终端执行：%s", destBin, PackageUpdateCommand)
+	}
+	return fmt.Errorf("当前用户无权写入 %s，请使用 %s 完成升级", destBin, PackageUpdateCommand)
 }
 
 func installBinaryAtomicNoElevate(srcBin, destBin string) error {

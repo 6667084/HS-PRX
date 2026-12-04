@@ -100,16 +100,16 @@ type NodeRuntime struct {
 type Engine struct {
 	lifeMu sync.Mutex // Serializes lifecycle operations (Start/Stop/Reload/UpdateConfig).
 
-	mu             sync.RWMutex
-	store          *config.Store
-	cfg            config.Config
-	core           *singbox.Manager
-	monitor        *health.Monitor
-	prober         *health.SingboxProber
-	stats          *stats.Collector
-	notifier       *notify.Dispatcher
-	updater        *updater.Manager
-	logFile        *os.File
+	mu              sync.RWMutex
+	store           *config.Store
+	cfg             config.Config
+	core            *singbox.Manager
+	monitor         *health.Monitor
+	prober          *health.SingboxProber
+	stats           *stats.Collector
+	notifier        *notify.Dispatcher
+	updater         *updater.Manager
+	logFile         *os.File
 	ctx             context.Context
 	cancel          context.CancelFunc
 	onChange        func()
@@ -163,12 +163,12 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	monitor.SetGeoCache(geoip.NewCache(paths.DataDir))
 
 	eng := &Engine{
-		store:      store,
-		cfg:        cfg,
-		core:       coreMgr,
-		monitor:    monitor,
-		prober:     prober,
-		notifier:   notifier,
+		store:       store,
+		cfg:         cfg,
+		core:        coreMgr,
+		monitor:     monitor,
+		prober:      prober,
+		notifier:    notifier,
 		logFile:     logFile,
 		changeSubs:  map[chan struct{}]struct{}{},
 		restartSubs: map[chan updater.AppResult]struct{}{},
@@ -195,10 +195,12 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		c := eng.Config()
 		deploy := DetectDeployInfo()
 		msg := fmt.Sprintf("检测到新版本 HS-PRX v%s，可在「设置 → HS-PRX 应用程序」中一键升级", latest)
-		switch deploy.Env {
-		case DeployEnvDocker:
+		switch kind := upd.InstallKind(); {
+		case kind == updater.InstallContainer || deploy.Env == DeployEnvDocker:
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前为 Docker / 容器部署，请拉取最新镜像并重建容器完成升级", latest)
-		case DeployEnvLinuxHeadless, DeployEnvMacOSHeadless:
+		case kind.IsPackage():
+			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前通过系统包安装，请在服务器终端执行：%s", latest, updater.PackageUpdateCommand)
+		case deploy.Env == DeployEnvLinuxHeadless || deploy.Env == DeployEnvMacOSHeadless:
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，可在 Web「设置 → HS-PRX 应用程序」升级或执行 hs-prx update app", latest)
 		}
 		notifier.Emit(notify.Event{
@@ -219,7 +221,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 				Type:     notify.TypeCoreUpdated,
 				Severity: notify.SeverityInfo,
 				Title:    "HS-PRX 内核已更新",
-				Message:  fmt.Sprintf("sing-box 已更新至 %s", ver),
+				Message:  fmt.Sprintf("代理内核（sing-box）已更新至 %s", ver),
 			}, c.Alerts)
 			if coreMgr.Status().Running {
 				_ = eng.ReloadCore(eng.baseContext())

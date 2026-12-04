@@ -1943,13 +1943,31 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"check": true}); err != nil {
 			return 2
 		}
+		kind := updater.DetectInstallKind()
+		upgradeHint := "执行 hs-prx update app 即可一键升级"
+		switch {
+		case kind.IsPackage():
+			upgradeHint = "执行 " + updater.PackageUpdateCommand + " 通过系统包升级"
+		case kind == updater.InstallContainer:
+			upgradeHint = "请更换为新版本镜像后重建容器"
+		}
+		if !*checkOnly {
+			switch {
+			case kind == updater.InstallContainer:
+				return fail(errors.New(kind.UpdateHint()))
+			case kind.IsPackage():
+				// deb/rpm: upgrade locally through dpkg/rpm (never via the hardened service, which
+				// cannot and must not write /usr).
+				return cmdUpdateAppViaPackage(ctx)
+			}
+		}
 		if *checkOnly {
 			var chk updater.AppCheckResult
 			err := ctx.apiDo(http.MethodPost, "/api/updates/app/check", map[string]string{}, &chk)
 			if err == nil {
 				msg := fmt.Sprintf("当前已是最新版 HS-PRX v%s", chk.CurrentVersion)
 				if chk.HasUpdate {
-					msg = fmt.Sprintf("发现新版本：HS-PRX v%s（当前 v%s），执行 hs-prx update app 即可一键升级", chk.LatestVersion, chk.CurrentVersion)
+					msg = fmt.Sprintf("发现新版本：HS-PRX v%s（当前 v%s），%s", chk.LatestVersion, chk.CurrentVersion, upgradeHint)
 				}
 				return printResult(ctx, chk, msg)
 			}
@@ -1972,7 +1990,7 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 			}
 			msg := fmt.Sprintf("当前已是最新版 HS-PRX v%s", chk.CurrentVersion)
 			if chk.HasUpdate {
-				msg = fmt.Sprintf("发现新版本：HS-PRX v%s（当前 v%s），执行 hs-prx update app 即可一键升级", chk.LatestVersion, chk.CurrentVersion)
+				msg = fmt.Sprintf("发现新版本：HS-PRX v%s（当前 v%s），%s", chk.LatestVersion, chk.CurrentVersion, upgradeHint)
 			}
 			return printResult(ctx, chk, msg)
 		}
@@ -2074,7 +2092,7 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 		var res updater.CoreResult
 		err := ctx.apiDo(http.MethodPost, "/api/updates/core", nil, &res)
 		if err == nil {
-			return printResult(ctx, res, fmt.Sprintf("sing-box %s (updated=%v)", res.Version, res.Updated))
+			return printResult(ctx, res, fmt.Sprintf("内核 %s（updated=%v）", res.Version, res.Updated))
 		}
 		if !isDaemonUnreachable(err) {
 			return fail(err)
@@ -2088,7 +2106,7 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 		if err != nil {
 			return fail(err)
 		}
-		return printResult(ctx, res, fmt.Sprintf("sing-box %s installed at %s", res.Version, res.Path))
+		return printResult(ctx, res, fmt.Sprintf("内核 %s 已安装到 %s", res.Version, res.Path))
 	}
 
 	var res updater.RulesResult
@@ -2109,6 +2127,33 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 		return fail(err)
 	}
 	return printResult(ctx, res, fmt.Sprintf("rules updated=%v files=%d", res.Updated, len(res.Files)))
+}
+
+// cmdUpdateAppViaPackage upgrades a deb/rpm installation in this (root) process: download the
+// matching package of the latest release, verify SHA-256 and install it with dpkg / rpm. The
+// package's postinstall restarts a running service.
+func cmdUpdateAppViaPackage(ctx *cliContext) int {
+	if os.Geteuid() != 0 {
+		return fail(fmt.Errorf("当前通过系统包安装，升级需要 root 权限，请执行：%s", updater.PackageUpdateCommand))
+	}
+	cfg, _, err := ctx.store.LoadIfExists()
+	if err != nil {
+		return fail(err)
+	}
+	upd := updater.NewManager(ctx.paths, func() config.Config { return cfg })
+	buildMode := "headless"
+	if desktop.Supported() {
+		buildMode = "desktop"
+	}
+	upd.SetAppInfo(app.Version, buildMode)
+	if !ctx.jsonOut {
+		fmt.Println("正在下载并校验新版本安装包，随后交给系统包管理器安装…")
+	}
+	res, err := upd.UpdateAppViaPackage(context.Background())
+	if err != nil {
+		return fail(err)
+	}
+	return printResult(ctx, res, res.Message)
 }
 
 func cmdAlerts(ctx *cliContext, args []string) int {
@@ -3239,7 +3284,7 @@ func printHelp() {
   routing <get|mode|add|rm>   管理绕过中国大陆 / 白名单 / 黑名单分流规则
   dns <get|set|probe|fastest> 配置多厂商加密 DNS、经代理测速优选与 RFC 8767 乐观缓存
   update <status|app|core|rules>
-                              一键在线升级 HS-PRX 应用本身，或管理 sing-box 内核与 .srs 规则集自动更新
+                              一键在线升级 HS-PRX 应用本身（deb/rpm 安装请用 sudo hs-prx update app），或管理代理内核与 .srs 规则集自动更新
   alerts <test|events>        测试通知 / 强提醒弹窗或查看告警事件流
   daemon <install|uninstall|status|logs|migrate|unit> [--mode serve|app] [--system] [--memory-max 512M]
                               管理系统开机自启（--system 自动弹窗获取管理员权限；Linux root 使用 /etc/hs-prx 与 /var/lib/hs-prx）

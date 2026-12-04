@@ -48,14 +48,19 @@ var DefaultRuleSources = []RuleSource{
 }
 
 type State struct {
-	AppVersion     string            `json:"app_version,omitempty"`
-	AppLatest      string            `json:"app_latest,omitempty"`
-	AppHasUpdate   bool              `json:"app_has_update"`
-	AppReleaseURL  string            `json:"app_release_url,omitempty"`
-	AppCheckedAt   time.Time         `json:"app_checked_at,omitempty"`
-	AppUpdatedAt   time.Time         `json:"app_updated_at,omitempty"`
-	AppError       string            `json:"app_error,omitempty"`
-	AppUpdating    bool              `json:"app_updating"`
+	AppVersion    string    `json:"app_version,omitempty"`
+	AppLatest     string    `json:"app_latest,omitempty"`
+	AppHasUpdate  bool      `json:"app_has_update"`
+	AppReleaseURL string    `json:"app_release_url,omitempty"`
+	AppCheckedAt  time.Time `json:"app_checked_at,omitempty"`
+	AppUpdatedAt  time.Time `json:"app_updated_at,omitempty"`
+	AppError      string    `json:"app_error,omitempty"`
+	AppUpdating   bool      `json:"app_updating"`
+	// AppUpdateMode / AppUpdateHint describe how this installation is upgraded:
+	// "self" (in-app upgrade), "package" (deb/rpm, run `sudo hs-prx update app` in a terminal) or
+	// "container" (replace the image). The hint is empty for "self". Filled in by State().
+	AppUpdateMode  string            `json:"app_update_mode"`
+	AppUpdateHint  string            `json:"app_update_hint"`
 	CoreVersion    string            `json:"core_version,omitempty"`
 	CoreSource     string            `json:"core_source,omitempty"`
 	CoreLatest     string            `json:"core_latest,omitempty"`
@@ -110,6 +115,7 @@ type Manager struct {
 	appCurrentVersion        string
 	appBuildMode             string
 	appInstallTargetOverride string
+	installKind              InstallKind
 	lastCoreFail             time.Time
 	lastRulesFail            time.Time
 	lastAppFail              time.Time
@@ -136,6 +142,7 @@ func NewManager(paths config.Paths, getConfig func() config.Config) *Manager {
 		state: State{
 			RulesHashes: map[string]string{},
 		},
+		installKind: DetectInstallKind(),
 	}
 	m.loadState()
 	m.refreshLocalInventory()
@@ -187,8 +194,25 @@ func (m *Manager) State() State {
 	m.refreshRulesInventoryFast()
 	m.mu.RLock()
 	cp := m.state.deepCopy()
+	kind := m.installKind
 	m.mu.RUnlock()
+	cp.AppUpdateMode = kind.UpdateMode()
+	cp.AppUpdateHint = kind.UpdateHint()
 	return cp
+}
+
+// InstallKind reports how this HS-PRX installation was set up (self / deb / rpm / container).
+func (m *Manager) InstallKind() InstallKind {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.installKind
+}
+
+// SetInstallKind overrides the detected installation kind (tests).
+func (m *Manager) SetInstallKind(k InstallKind) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.installKind = k
 }
 
 func (m *Manager) StartScheduler(ctx context.Context) {
@@ -317,7 +341,9 @@ func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 }
 
 // UpdateCore downloads, SHA-256 verifies (when GitHub provides asset digest), validates, and
-// atomically installs the latest sing-box binary for the host OS/arch.
+// atomically installs the latest upstream core release for the host OS/arch as BinDir/hs-prx-core.
+// Everything (including the temporary file) is written inside BinDir, i.e. the data directory, so
+// it also works with a read-only root filesystem (containers, hardened systemd unit).
 func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	m.coreOpMu.Lock()
 	defer m.coreOpMu.Unlock()
@@ -357,7 +383,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	m.state.CoreLatest = ver
 	m.mu.Unlock()
 
-	destPath := filepath.Join(m.paths.BinDir, "sing-box")
+	destPath := filepath.Join(m.paths.BinDir, singbox.CoreBinaryName)
 	if curInfo, err := singbox.NewManager(m.paths).ResolveBinaryInfo(ctx, ""); err == nil && curInfo.Version != "" {
 		if singbox.CompareVersions(curInfo.Version, ver) >= 0 {
 			m.mu.Lock()
@@ -419,7 +445,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		return CoreResult{}, err
 	}
 
-	tmpFile, err := os.CreateTemp(m.paths.BinDir, ".sing-box-new-*")
+	tmpFile, err := os.CreateTemp(m.paths.BinDir, ".core-new-*")
 	if err != nil {
 		m.setCoreErr(err)
 		return CoreResult{}, err
@@ -451,11 +477,11 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 
 	verifiedVer, err := singbox.QueryBinaryVersion(ctx, tmpPath)
 	if err != nil {
-		m.setCoreErr(fmt.Errorf("downloaded sing-box failed verification: %w", err))
+		m.setCoreErr(fmt.Errorf("downloaded core failed verification: %w", err))
 		return CoreResult{}, err
 	}
 	if !strings.HasPrefix(verifiedVer, ver) {
-		err := fmt.Errorf("downloaded sing-box version mismatch: got %q expected %q", verifiedVer, ver)
+		err := fmt.Errorf("downloaded core version mismatch: got %q expected %q", verifiedVer, ver)
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
@@ -466,6 +492,8 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	}
 	cleanup = false
 	syncDir(m.paths.BinDir)
+	// A pre-1.11 managed copy would otherwise linger next to the new one.
+	_ = os.Remove(filepath.Join(m.paths.BinDir, singbox.LegacyCoreBinaryName))
 
 	m.mu.Lock()
 	m.state.CoreVersion = verifiedVer
@@ -621,6 +649,8 @@ func (m *Manager) fetchLatestRelease(ctx context.Context, apiURL string) (ghRele
 	return rel, nil
 }
 
+// extractSingboxBinary returns the core executable from an upstream release archive. Upstream names
+// the file "sing-box"; the caller stores it as hs-prx-core.
 func extractSingboxBinary(archiveBytes []byte) ([]byte, error) {
 	gz, err := gzip.NewReader(bytes.NewReader(archiveBytes))
 	if err != nil {
@@ -639,7 +669,7 @@ func extractSingboxBinary(archiveBytes []byte) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read sing-box tar: %w", err)
 		}
-		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == "sing-box" && binBytes == nil {
+		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == singbox.LegacyCoreBinaryName && binBytes == nil {
 			const maxBin int64 = 180 << 20
 			data, err := readAllStrict(tr, maxBin)
 			if err != nil {

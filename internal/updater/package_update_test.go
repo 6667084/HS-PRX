@@ -1,0 +1,408 @@
+package updater
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/singbox"
+)
+
+func withInstallKindHooks(t *testing.T) {
+	t.Helper()
+	oldGOOS, oldEnv, oldExe, oldLook, oldRun := installKindGOOS, installKindGetenv, installKindExecutable, installKindLookPath, installKindRun
+	t.Cleanup(func() {
+		installKindGOOS, installKindGetenv, installKindExecutable, installKindLookPath, installKindRun = oldGOOS, oldEnv, oldExe, oldLook, oldRun
+	})
+}
+
+func TestDetectInstallKind(t *testing.T) {
+	withInstallKindHooks(t)
+	var queried []string
+	set := func(goos, container, exe string, dpkgOwns, rpmOwns, haveDpkg, haveRPM bool) {
+		queried = nil
+		installKindGOOS = goos
+		installKindGetenv = func(k string) string {
+			if k == "HS_PRX_CONTAINER" {
+				return container
+			}
+			return ""
+		}
+		installKindExecutable = func() (string, error) { return exe, nil }
+		installKindLookPath = func(name string) (string, error) {
+			if (name == "dpkg-query" && haveDpkg) || (name == "rpm" && haveRPM) {
+				return "/usr/bin/" + name, nil
+			}
+			return "", errors.New("not found")
+		}
+		installKindRun = func(name string, args ...string) error {
+			queried = append(queried, name+" "+strings.Join(args, " "))
+			if (name == "dpkg-query" && dpkgOwns) || (name == "rpm" && rpmOwns) {
+				return nil
+			}
+			return errors.New("not owned")
+		}
+	}
+
+	cases := []struct {
+		name                                 string
+		goos, container, exe                 string
+		dpkgOwns, rpmOwns, haveDpkg, haveRPM bool
+		want                                 InstallKind
+	}{
+		{"container env wins", "linux", "1", "/usr/bin/hs-prx", true, false, true, false, InstallContainer},
+		{"container env true", "linux", "true", "/app/hs-prx", false, false, false, false, InstallContainer},
+		{"macOS app", "darwin", "", "/Applications/HS-PRX.app/Contents/MacOS/hs-prx", false, false, false, false, InstallSelf},
+		{"script install", "linux", "", "/usr/local/bin/hs-prx", true, true, true, true, InstallSelf},
+		{"deb", "linux", "", "/usr/bin/hs-prx", true, false, true, true, InstallDeb},
+		{"rpm", "linux", "", "/usr/bin/hs-prx", false, true, false, true, InstallRPM},
+		{"unowned /usr/bin", "linux", "", "/usr/bin/hs-prx", false, false, true, true, InstallSelf},
+		{"container off", "linux", "0", "/usr/bin/hs-prx", true, false, true, false, InstallDeb},
+	}
+	for _, tc := range cases {
+		set(tc.goos, tc.container, tc.exe, tc.dpkgOwns, tc.rpmOwns, tc.haveDpkg, tc.haveRPM)
+		if got := detectInstallKind(); got != tc.want {
+			t.Errorf("%s: detectInstallKind() = %q, want %q (queries %v)", tc.name, got, tc.want, queried)
+		}
+	}
+
+	// Only the packaged path is ever queried, and with the exact ownership commands.
+	set("linux", "", "/usr/bin/hs-prx", false, true, true, true)
+	_ = detectInstallKind()
+	want := []string{"dpkg-query -S /usr/bin/hs-prx", "rpm -qf /usr/bin/hs-prx"}
+	if strings.Join(queried, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected ownership queries %v", queried)
+	}
+}
+
+func TestStateReportsAppUpdateMode(t *testing.T) {
+	root := t.TempDir()
+	mgr := NewManager(testUpdaterPaths(root), nil)
+	for kind, want := range map[InstallKind][2]string{
+		InstallSelf:      {AppUpdateModeSelf, ""},
+		InstallDeb:       {AppUpdateModePackage, "sudo hs-prx update app"},
+		InstallRPM:       {AppUpdateModePackage, "sudo hs-prx update app"},
+		InstallContainer: {AppUpdateModeContainer, "镜像"},
+	} {
+		mgr.SetInstallKind(kind)
+		st := mgr.State()
+		if st.AppUpdateMode != want[0] {
+			t.Errorf("%s: app_update_mode=%q want %q", kind, st.AppUpdateMode, want[0])
+		}
+		if want[1] == "" && st.AppUpdateHint != "" || want[1] != "" && !strings.Contains(st.AppUpdateHint, want[1]) {
+			t.Errorf("%s: app_update_hint=%q should contain %q", kind, st.AppUpdateHint, want[1])
+		}
+		raw, _ := json.Marshal(st)
+		if !strings.Contains(string(raw), `"app_update_mode":"`+want[0]+`"`) || !strings.Contains(string(raw), `"app_update_hint":`) {
+			t.Errorf("%s: JSON field names changed: %s", kind, raw)
+		}
+	}
+}
+
+func testUpdaterPaths(root string) config.Paths {
+	return config.Paths{
+		ConfigDir:  filepath.Join(root, "cfg"),
+		ConfigFile: filepath.Join(root, "cfg", "config.json"),
+		DataDir:    filepath.Join(root, "data"),
+		BinDir:     filepath.Join(root, "data", "bin"),
+		RulesDir:   filepath.Join(root, "data", "rules"),
+		RuntimeDir: filepath.Join(root, "data", "runtime"),
+		StateFile:  filepath.Join(root, "data", "updater-state.json"),
+	}
+}
+
+func TestUpdateAppRefusesPackageAndContainerInstalls(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	target := filepath.Join(root, "usr", "bin", "hs-prx")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(testUpdaterPaths(root), nil)
+	mgr.SetAppInfo("1.4.0", "headless")
+	mgr.SetAppReleaseEndpoint(srv.URL+"/app-release", target)
+
+	for _, kind := range []InstallKind{InstallDeb, InstallRPM, InstallContainer} {
+		mgr.SetInstallKind(kind)
+		_, err := mgr.UpdateApp(context.Background())
+		if !IsAppUpdateUnsupported(err) || err.Error() != kind.UpdateHint() {
+			t.Fatalf("%s: expected unsupported error with hint, got %v", kind, err)
+		}
+		if st := mgr.State(); st.AppError != "" || st.AppUpdating {
+			t.Fatalf("%s: a refused in-app upgrade must not be recorded as a failure: %+v", kind, st)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("refused upgrades must not touch the network (hits=%d)", hits.Load())
+	}
+	if data, _ := os.ReadFile(target); string(data) != "old" {
+		t.Fatalf("installed binary modified: %q", data)
+	}
+
+	// Checking for updates stays available in every mode.
+	mgr.SetInstallKind(InstallContainer)
+	if _, err := mgr.CheckAppUpdate(context.Background()); err == nil || hits.Load() == 0 {
+		t.Fatalf("CheckAppUpdate should still query the release API in container mode (err=%v hits=%d)", err, hits.Load())
+	}
+}
+
+func TestSelectPackageAssetNameMatchesPackagingScript(t *testing.T) {
+	cases := []struct {
+		goarch, mode string
+		kind         InstallKind
+		want         string
+	}{
+		{"amd64", "headless", InstallDeb, "hs-prx_1.11.0_amd64.deb"},
+		{"arm64", "desktop", InstallDeb, "hs-prx-desktop_1.11.0_arm64.deb"},
+		{"amd64", "headless", InstallRPM, "hs-prx-1.11.0-1.x86_64.rpm"},
+		{"arm64", "desktop", InstallRPM, "hs-prx-desktop-1.11.0-1.aarch64.rpm"},
+	}
+	for _, tc := range cases {
+		got, err := selectPackageAssetName("v1.11.0", tc.goarch, tc.mode, tc.kind)
+		if err != nil || got != tc.want {
+			t.Errorf("selectPackageAssetName(%s,%s,%s) = %q, %v; want %q", tc.goarch, tc.mode, tc.kind, got, err, tc.want)
+		}
+	}
+	if _, err := selectPackageAssetName("1.11.0", "386", "headless", InstallDeb); err == nil {
+		t.Errorf("unsupported architecture must be rejected")
+	}
+	// Guard against drift with the names scripts/package-linux.sh produces.
+	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "package-linux.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tpl := range []string{
+		`DEB_OUT="$DIST_DIR/${PKG_NAME}_${VERSION}_${GOARCH}.deb"`,
+		`RPM_OUT="$DIST_DIR/${PKG_NAME}-${VERSION}-1.${RPM_ARCH}.rpm"`,
+		`PKG_NAME="hs-prx-desktop"`,
+		`PKG_NAME="hs-prx"`,
+	} {
+		if !strings.Contains(string(script), tpl) {
+			t.Fatalf("scripts/package-linux.sh no longer contains %q; update selectPackageAssetName", tpl)
+		}
+	}
+}
+
+type fakePackageRelease struct {
+	srv       *httptest.Server
+	assetName string
+	payload   []byte
+	sums      string // SHA256SUMS.txt content ("" = not published)
+	dlHits    atomic.Int32
+}
+
+func newFakePackageRelease(t *testing.T, ver, assetName string) *fakePackageRelease {
+	t.Helper()
+	f := &fakePackageRelease{assetName: assetName, payload: []byte("fake-package-" + assetName)}
+	sum := sha256.Sum256(f.payload)
+	f.sums = fmt.Sprintf("%s  %s\n%s  other.tar.gz\n", hex.EncodeToString(sum[:]), assetName, strings.Repeat("a", 64))
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app-release":
+			assets := []map[string]string{{"name": assetName, "browser_download_url": f.srv.URL + "/dl/" + assetName}}
+			if f.sums != "" {
+				assets = append(assets, map[string]string{"name": "SHA256SUMS.txt", "browser_download_url": f.srv.URL + "/dl/SHA256SUMS.txt"})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": "v" + ver, "assets": assets})
+		case "/dl/" + assetName:
+			f.dlHits.Add(1)
+			_, _ = w.Write(f.payload)
+		case "/dl/SHA256SUMS.txt":
+			_, _ = w.Write([]byte(f.sums))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func withPackageHooks(t *testing.T, euid int, run func(ctx context.Context, name string, args ...string) ([]byte, error)) {
+	t.Helper()
+	oldEUID, oldArch, oldRun := packageGeteuid, packageGOARCH, packageRun
+	t.Cleanup(func() { packageGeteuid, packageGOARCH, packageRun = oldEUID, oldArch, oldRun })
+	packageGeteuid = func() int { return euid }
+	packageGOARCH = "amd64"
+	packageRun = run
+}
+
+func TestUpdateAppViaPackageDeb(t *testing.T) {
+	rel := newFakePackageRelease(t, "1.5.0", "hs-prx_1.5.0_amd64.deb")
+	root := t.TempDir()
+	paths := testUpdaterPaths(root)
+
+	var calls []string
+	var installedPayload []byte
+	withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		switch name {
+		case "dpkg":
+			if len(args) != 2 || args[0] != "-i" || !strings.HasPrefix(args[1], paths.DataDir+string(os.PathSeparator)) {
+				return nil, fmt.Errorf("unexpected dpkg args %v", args)
+			}
+			installedPayload, _ = os.ReadFile(args[1])
+			return []byte("Setting up hs-prx (1.5.0) ..."), nil
+		case PackagedExecutable:
+			return []byte("hs-prx 1.5.0 (linux/amd64, headless)\n"), nil
+		}
+		return nil, fmt.Errorf("unexpected command %s", name)
+	})
+
+	cfg := config.DefaultConfig()
+	mgr := NewManager(paths, func() config.Config { return cfg })
+	mgr.SetInstallKind(InstallDeb)
+	mgr.SetAppInfo("1.4.0", "headless")
+	mgr.SetAppReleaseEndpoint(rel.srv.URL+"/app-release", "")
+
+	res, err := mgr.UpdateAppViaPackage(context.Background())
+	if err != nil {
+		t.Fatalf("UpdateAppViaPackage: %v", err)
+	}
+	if !res.Updated || res.Version != "1.5.0" || res.TargetKind != "deb" || !strings.Contains(res.Message, "dpkg") {
+		t.Fatalf("unexpected result %+v", res)
+	}
+	if string(installedPayload) != string(rel.payload) {
+		t.Fatalf("dpkg received %q, want the verified package", installedPayload)
+	}
+	if len(calls) != 2 || !strings.HasPrefix(calls[0], "dpkg -i ") || calls[1] != PackagedExecutable+" version" {
+		t.Fatalf("unexpected commands %v", calls)
+	}
+	entries, _ := os.ReadDir(paths.DataDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".pkg-update-") {
+			t.Fatalf("package staging dir left behind: %s", e.Name())
+		}
+	}
+	if st := mgr.State(); st.AppVersion != "1.5.0" || st.AppHasUpdate || st.AppError != "" {
+		t.Fatalf("unexpected state after package upgrade: %+v", st)
+	}
+
+	// Already up to date: nothing is downloaded or installed.
+	calls = nil
+	mgr.SetAppInfo("1.5.0", "headless")
+	res, err = mgr.UpdateAppViaPackage(context.Background())
+	if err != nil || res.Updated || len(calls) != 0 || rel.dlHits.Load() != 1 {
+		t.Fatalf("expected no-op when current, got res=%+v err=%v calls=%v dl=%d", res, err, calls, rel.dlHits.Load())
+	}
+}
+
+func TestUpdateAppViaPackageRejectsBadOrMissingChecksum(t *testing.T) {
+	rel := newFakePackageRelease(t, "1.5.0", "hs-prx_1.5.0_amd64.deb")
+	root := t.TempDir()
+	installed := false
+	withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		installed = true
+		return nil, nil
+	})
+	mgr := NewManager(testUpdaterPaths(root), nil)
+	mgr.SetInstallKind(InstallDeb)
+	mgr.SetAppInfo("1.4.0", "headless")
+	mgr.SetAppReleaseEndpoint(rel.srv.URL+"/app-release", "")
+
+	rel.sums = strings.Repeat("0", 64) + "  " + rel.assetName + "\n"
+	if _, err := mgr.UpdateAppViaPackage(context.Background()); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("expected checksum mismatch, got %v", err)
+	}
+	rel.sums = ""
+	if _, err := mgr.UpdateAppViaPackage(context.Background()); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("expected refusal without published checksum, got %v", err)
+	}
+	if installed {
+		t.Fatalf("package manager must not run for unverified packages")
+	}
+}
+
+func TestUpdateAppViaPackageRPMDesktopAndPrivileges(t *testing.T) {
+	rel := newFakePackageRelease(t, "1.5.0", "hs-prx-desktop-1.5.0-1.x86_64.rpm")
+	root := t.TempDir()
+	var calls []string
+	run := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if name == PackagedExecutable {
+			return []byte("hs-prx 1.5.0 (linux/amd64, desktop)"), nil
+		}
+		return nil, nil
+	}
+
+	// Non-root: refused before any download.
+	withPackageHooks(t, 1000, run)
+	mgr := NewManager(testUpdaterPaths(root), nil)
+	mgr.SetInstallKind(InstallRPM)
+	mgr.SetAppInfo("1.4.0", "desktop")
+	mgr.SetAppReleaseEndpoint(rel.srv.URL+"/app-release", "")
+	if _, err := mgr.UpdateAppViaPackage(context.Background()); err == nil || !strings.Contains(err.Error(), PackageUpdateCommand) {
+		t.Fatalf("expected root requirement with sudo hint, got %v", err)
+	}
+	if rel.dlHits.Load() != 0 || len(calls) != 0 {
+		t.Fatalf("non-root must not download or install anything")
+	}
+
+	packageGeteuid = func() int { return 0 }
+	res, err := mgr.UpdateAppViaPackage(context.Background())
+	if err != nil || !res.Updated || res.TargetKind != "rpm" {
+		t.Fatalf("rpm upgrade failed: %+v err=%v", res, err)
+	}
+	if len(calls) == 0 || !strings.HasPrefix(calls[0], "rpm -Uvh ") || !strings.HasSuffix(calls[0], "hs-prx-desktop-1.5.0-1.x86_64.rpm") {
+		t.Fatalf("unexpected rpm invocation %v", calls)
+	}
+
+	// Self-managed installs never go through the package manager.
+	mgr.SetInstallKind(InstallSelf)
+	if _, err := mgr.UpdateAppViaPackage(context.Background()); err == nil {
+		t.Fatalf("self installs must not use UpdateAppViaPackage")
+	}
+}
+
+func TestRefreshSiblingAssetsUsesNewCoreName(t *testing.T) {
+	for _, stagedName := range []string{singbox.CoreBinaryName, singbox.LegacyCoreBinaryName} {
+		t.Run(stagedName, func(t *testing.T) {
+			stage := t.TempDir()
+			prefix := t.TempDir()
+			if err := os.WriteFile(filepath.Join(stage, stagedName), []byte("new-core"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			libDir := filepath.Join(prefix, "lib", "hs-prx")
+			if err := os.MkdirAll(libDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(libDir, singbox.LegacyCoreBinaryName), []byte("old-core"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			refreshSiblingAssets(stage, prefix)
+			if data, err := os.ReadFile(filepath.Join(libDir, singbox.CoreBinaryName)); err != nil || string(data) != "new-core" {
+				t.Fatalf("core not refreshed under the new name: %q err=%v", data, err)
+			}
+			if _, err := os.Stat(filepath.Join(libDir, singbox.LegacyCoreBinaryName)); !os.IsNotExist(err) {
+				t.Fatalf("legacy lib/hs-prx/sing-box must be removed after refresh (err=%v)", err)
+			}
+		})
+	}
+
+	// Without an existing lib/hs-prx nothing is created.
+	stage, prefix := t.TempDir(), t.TempDir()
+	_ = os.WriteFile(filepath.Join(stage, singbox.CoreBinaryName), []byte("x"), 0o755)
+	refreshSiblingAssets(stage, prefix)
+	if _, err := os.Stat(filepath.Join(prefix, "lib")); !os.IsNotExist(err) {
+		t.Fatalf("refresh must not create install directories (err=%v)", err)
+	}
+}

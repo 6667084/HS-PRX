@@ -182,10 +182,10 @@ func TestSelectPackageAssetNameMatchesPackagingScript(t *testing.T) {
 		kind         InstallKind
 		want         string
 	}{
-		{"amd64", "headless", InstallDeb, "hs-prx_1.11.0_amd64.deb"},
-		{"arm64", "desktop", InstallDeb, "hs-prx-desktop_1.11.0_arm64.deb"},
-		{"amd64", "headless", InstallRPM, "hs-prx-1.11.0-1.x86_64.rpm"},
-		{"arm64", "desktop", InstallRPM, "hs-prx-desktop-1.11.0-1.aarch64.rpm"},
+		{"amd64", PackageHeadless, InstallDeb, "hs-prx_1.11.0_amd64.deb"},
+		{"arm64", PackageDesktop, InstallDeb, "hs-prx-desktop_1.11.0_arm64.deb"},
+		{"amd64", PackageHeadless, InstallRPM, "hs-prx-1.11.0-1.x86_64.rpm"},
+		{"arm64", PackageDesktop, InstallRPM, "hs-prx-desktop-1.11.0-1.aarch64.rpm"},
 	}
 	for _, tc := range cases {
 		got, err := selectPackageAssetName("v1.11.0", tc.goarch, tc.mode, tc.kind)
@@ -193,8 +193,11 @@ func TestSelectPackageAssetNameMatchesPackagingScript(t *testing.T) {
 			t.Errorf("selectPackageAssetName(%s,%s,%s) = %q, %v; want %q", tc.goarch, tc.mode, tc.kind, got, err, tc.want)
 		}
 	}
-	if _, err := selectPackageAssetName("1.11.0", "386", "headless", InstallDeb); err == nil {
+	if _, err := selectPackageAssetName("1.11.0", "386", PackageHeadless, InstallDeb); err == nil {
 		t.Errorf("unsupported architecture must be rejected")
+	}
+	if _, err := selectPackageAssetName("1.11.0", "amd64", "sing-box", InstallDeb); err == nil {
+		t.Errorf("unknown package names must be rejected")
 	}
 	// Guard against drift with the names scripts/package-linux.sh produces.
 	script, err := os.ReadFile(filepath.Join("..", "..", "scripts", "package-linux.sh"))
@@ -271,10 +274,12 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 			}
 			return nil, errors.New("inactive")
 		}
+		if out, ok := pkgDBAnswer(PackageHeadless, "1.4.0", name, args); ok {
+			calls = append(calls, name+" "+args[0])
+			return out, nil
+		}
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		switch name {
-		case "dpkg-query":
-			return []byte("1.4.0-1"), nil
 		case "dpkg":
 			if len(args) != 2 || args[0] != "-i" || !strings.HasPrefix(args[1], paths.DataDir+string(os.PathSeparator)) {
 				return nil, fmt.Errorf("unexpected dpkg args %v", args)
@@ -307,7 +312,7 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 	if string(installedPayload) != string(rel.payload) {
 		t.Fatalf("dpkg received %q, want the verified package", installedPayload)
 	}
-	if len(calls) != 3 || calls[0] != "dpkg-query -W -f=${Version} hs-prx" || !strings.HasPrefix(calls[1], "dpkg -i ") || calls[2] != PackagedExecutable+" version" {
+	if len(calls) != 4 || calls[0] != "dpkg-query -S" || calls[1] != "dpkg-query -W" || !strings.HasPrefix(calls[2], "dpkg -i ") || calls[3] != PackagedExecutable+" version" {
 		t.Fatalf("unexpected commands %v", calls)
 	}
 	entries, _ := os.ReadDir(paths.DataDir)
@@ -344,8 +349,8 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 	calls = nil
 	packageRun = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
-		if name == "dpkg-query" {
-			return []byte("1.5.0-1"), nil
+		if out, ok := pkgDBAnswer(PackageHeadless, "1.5.0", name, args); ok {
+			return out, nil
 		}
 		return nil, fmt.Errorf("unexpected command %s", name)
 	}
@@ -354,7 +359,7 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 	}
 	calls = nil
 	res, err = mgr.UpdateAppViaPackage(context.Background())
-	if err != nil || res.Updated || len(calls) != 1 || rel.dlHits.Load() != 3 {
+	if err != nil || res.Updated || len(calls) != 2 || rel.dlHits.Load() != 3 {
 		t.Fatalf("expected no-op when current, got res=%+v err=%v calls=%v dl=%d", res, err, calls, rel.dlHits.Load())
 	}
 }
@@ -387,8 +392,8 @@ func TestUpdateAppViaPackageRejectsBadOrMissingChecksum(t *testing.T) {
 	root := t.TempDir()
 	installed := false
 	withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if name == "dpkg-query" {
-			return []byte("1.4.0-1"), nil
+		if out, ok := pkgDBAnswer(PackageHeadless, "1.4.0", name, args); ok {
+			return out, nil
 		}
 		installed = true
 		return nil, nil
@@ -416,8 +421,8 @@ func TestUpdateAppViaPackageRPMDesktopAndPrivileges(t *testing.T) {
 	root := t.TempDir()
 	var calls []string
 	run := func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if name == "rpm" && len(args) > 0 && args[0] == "-q" {
-			return []byte("1.4.0"), nil
+		if out, ok := pkgDBAnswer(PackageDesktop, "1.4.0", name, args); ok {
+			return out, nil
 		}
 		if name == "systemctl" {
 			return nil, errors.New("inactive")
@@ -510,5 +515,111 @@ func TestLocalEndpointProxy(t *testing.T) {
 	cfg.Endpoints = nil
 	if _, ok = LocalEndpointProxy(cfg); ok {
 		t.Fatalf("no enabled endpoint must yield no proxy")
+	}
+}
+
+// pkgDBAnswer answers dpkg/rpm database queries for a fake installation of pkg at version ver.
+func pkgDBAnswer(pkg, ver, name string, args []string) ([]byte, bool) {
+	if len(args) == 0 {
+		return nil, false
+	}
+	switch {
+	case name == "dpkg-query" && args[0] == "-S":
+		return []byte(pkg + ": " + PackagedExecutable + "\n"), true
+	case name == "dpkg-query" && args[0] == "-W":
+		return []byte(ver + "-1"), true
+	case name == "rpm" && args[0] == "-qf":
+		return []byte(pkg + "\n"), true
+	case name == "rpm" && args[0] == "-q":
+		return []byte(ver), true
+	}
+	return nil, false
+}
+
+func TestOwnerPackageParsing(t *testing.T) {
+	cases := []struct {
+		kind    InstallKind
+		out     string
+		err     error
+		want    string
+		wantErr bool
+	}{
+		{InstallDeb, "hs-prx: /usr/bin/hs-prx\n", nil, PackageHeadless, false},
+		{InstallDeb, "hs-prx-desktop: /usr/bin/hs-prx\n", nil, PackageDesktop, false},
+		{InstallDeb, "hs-prx-desktop:arm64: /usr/bin/hs-prx\n", nil, PackageDesktop, false},
+		{InstallDeb, "diversion by foo from: /usr/bin/hs-prx\nhs-prx: /usr/bin/hs-prx\n", nil, PackageHeadless, false},
+		{InstallRPM, "hs-prx-desktop\n", nil, PackageDesktop, false},
+		{InstallRPM, "hs-prx\n", nil, PackageHeadless, false},
+		{InstallDeb, "hs-prx, hs-prx-desktop: /usr/bin/hs-prx\n", nil, "", true},
+		{InstallDeb, "other-pkg: /usr/bin/hs-prx\n", nil, "", true},
+		{InstallRPM, "file /usr/bin/hs-prx is not owned by any package\n", errors.New("exit status 1"), "", true},
+		{InstallDeb, "", errors.New("exit status 1"), "", true},
+	}
+	for _, tc := range cases {
+		var gotArgs []string
+		withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			gotArgs = append([]string{name}, args...)
+			return []byte(tc.out), tc.err
+		})
+		got, err := ownerPackage(context.Background(), tc.kind)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("ownerPackage(%s, %q) = %q, %v; want %q (err=%v)", tc.kind, tc.out, got, err, tc.want, tc.wantErr)
+		}
+		wantCmd := "dpkg-query -S /usr/bin/hs-prx"
+		if tc.kind == InstallRPM {
+			wantCmd = "rpm -qf --qf %{NAME}\n /usr/bin/hs-prx"
+		}
+		if strings.Join(gotArgs, " ") != wantCmd {
+			t.Errorf("unexpected owner query %q", strings.Join(gotArgs, " "))
+		}
+	}
+}
+
+// A desktop installation upgraded over SSH (no DISPLAY, so the binary reports "headless") must
+// download hs-prx-desktop, never the conflicting headless package; an unknown owner aborts.
+func TestUpdateAppViaPackageUsesOwningPackageNotBuildMode(t *testing.T) {
+	rel := newFakePackageRelease(t, "1.5.0", "hs-prx-desktop_1.5.0_amd64.deb")
+	root := t.TempDir()
+	owner := PackageDesktop
+	var installedPkg string
+	withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "dpkg-query" && len(args) > 0 && args[0] == "-S" && owner == "" {
+			return []byte("dpkg-query: no path found matching pattern /usr/bin/hs-prx"), errors.New("exit status 1")
+		}
+		if out, ok := pkgDBAnswer(owner, "1.4.0", name, args); ok {
+			return out, nil
+		}
+		switch name {
+		case "dpkg":
+			installedPkg = filepath.Base(args[len(args)-1])
+			return nil, nil
+		case PackagedExecutable:
+			return []byte("hs-prx 1.5.0 (linux/amd64, desktop)"), nil
+		case "systemctl":
+			return nil, errors.New("inactive")
+		}
+		return nil, fmt.Errorf("unexpected command %s", name)
+	})
+	mgr := NewManager(testUpdaterPaths(root), nil)
+	mgr.SetInstallKind(InstallDeb)
+	mgr.SetAppInfo("1.4.0", "headless") // what a desktop build reports without a display
+	mgr.SetAppReleaseEndpoint(rel.srv.URL+"/app-release", "")
+
+	chk, err := mgr.CheckAppUpdate(context.Background())
+	if err != nil || chk.AssetName != "hs-prx-desktop_1.5.0_amd64.deb" {
+		t.Fatalf("check must name the desktop package, got %+v err=%v", chk, err)
+	}
+	res, err := mgr.UpdateAppViaPackage(context.Background())
+	if err != nil || !res.Updated || installedPkg != "hs-prx-desktop_1.5.0_amd64.deb" {
+		t.Fatalf("expected hs-prx-desktop to be installed, got %q res=%+v err=%v", installedPkg, res, err)
+	}
+
+	owner, installedPkg = "", ""
+	before := rel.dlHits.Load()
+	if _, err := mgr.UpdateAppViaPackage(context.Background()); err == nil || !strings.Contains(err.Error(), "所属的软件包") {
+		t.Fatalf("unknown owner must abort the upgrade, got %v", err)
+	}
+	if installedPkg != "" || rel.dlHits.Load() != before {
+		t.Fatalf("nothing may be downloaded or installed when the owner is unknown")
 	}
 }

@@ -886,7 +886,12 @@ WantedBy=%s
 // system layout (/etc/hs-prx + /var/lib/hs-prx). Only directives that cannot affect proxying are
 // used: the core still listens on any port, dials out freely and updates itself inside the data
 // directory. Legacy migration and package installation run outside this sandbox (postinstall /
-// terminal), which is why the service itself never needs /root or /usr.
+// terminal), which is why the service itself never needs to write /root or /usr.
+//
+// Home directories are read-only rather than hidden: a migrated root service may still point
+// updates.core_binary_path at a file below /root or /home and must keep running it. Deeper
+// ReadWritePaths= entries (a self-installed binary below a home dir) override the read-only
+// mount, and StateDirectory=/the config dir live outside the protected trees.
 func linuxSystemHardening(absBin string, paths config.Paths) string {
 	var b strings.Builder
 	b.WriteString("# 安全加固：服务只写配置目录与数据目录；旧目录迁移与系统包升级在沙箱外（安装脚本 / 终端）完成\n")
@@ -908,9 +913,7 @@ func linuxSystemHardening(absBin string, paths config.Paths) string {
 		}
 		b.WriteString("ReadWritePaths=" + strings.Join(words, " ") + "\n")
 	}
-	if !config.HomeDirPath(absBin) {
-		b.WriteString("ProtectHome=yes\n")
-	}
+	b.WriteString("ProtectHome=read-only\n")
 	b.WriteString("PrivateTmp=yes\n")
 	b.WriteString("ProtectKernelTunables=yes\n")
 	b.WriteString("ProtectKernelModules=yes\n")

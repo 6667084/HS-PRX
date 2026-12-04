@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,9 +134,6 @@ func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (Binar
 		if info, err := os.Stat(s); err == nil && !info.IsDir() {
 			ver, _ := cachedBinaryVersion(ctx, s)
 			return BinaryInfo{Path: s, Source: SourceCustom, Version: ver}, nil
-		}
-		if runtime.GOOS == "linux" && config.HomeDirPath(s) {
-			return BinaryInfo{}, fmt.Errorf("configured core binary not found: %s（系统服务启用了 ProtectHome，无法访问用户主目录下的内核；请移到 /usr/local/lib/hs-prx 等位置或清空 core_binary_path）", s)
 		}
 		return BinaryInfo{}, fmt.Errorf("configured core binary not found: %s", s)
 	}

@@ -127,11 +127,14 @@ func (m *Manager) CheckAppUpdate(ctx context.Context) (AppCheckResult, error) {
 	hasUpdate := curVer != "" && singbox.CompareVersions(latest, curVer) > 0
 	var assetName string
 	if kind := m.InstallKind(); kind.IsPackage() {
-		// Same decision as UpdateAppViaPackage: the package database version counts.
-		installed := effectivePackageVersion(ctx, kind, buildMode, curVer)
-		hasUpdate = installed != "" && singbox.CompareVersions(latest, installed) > 0
-		assetName, _ = selectPackageAssetName(latest, packageGOARCH, buildMode, kind)
-	} else {
+		// Same decision as UpdateAppViaPackage: the owning package and its recorded version count.
+		// If the owner cannot be determined, report on the binary version and name no asset.
+		if pkg, perr := ownerPackage(ctx, kind); perr == nil {
+			installed := effectivePackageVersion(ctx, kind, pkg, curVer)
+			hasUpdate = installed != "" && singbox.CompareVersions(latest, installed) > 0
+			assetName, _ = selectPackageAssetName(latest, packageGOARCH, pkg, kind)
+		}
+	} else if kind != InstallPackageUnverified {
 		assetName, _ = selectAppAssetName(latest, runtime.GOOS, runtime.GOARCH, buildMode)
 	}
 	releaseURL := strings.TrimSpace(rel.HTMLURL)
@@ -175,7 +178,8 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 	defer m.appOpMu.Unlock()
 
 	// deb/rpm and container installs are never modified in place: the package database (resp. the
-	// image) is the single source of truth, and the hardened service cannot write /usr anyway.
+	// image) is the single source of truth, and the hardened service cannot write /usr anyway. The
+	// same holds while ownership of /usr/bin/hs-prx could not be verified (package-unverified).
 	if kind := m.InstallKind(); kind != InstallSelf && kind != "" {
 		return AppResult{}, &AppUpdateUnsupportedError{Kind: kind}
 	}

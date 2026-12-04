@@ -1,0 +1,5 @@
+# 镜像构建只需要 scripts/build-image.sh 整理好的上下文与许可证文件，
+# 其余一律不送入构建上下文。
+*
+!LICENSE
+!dist/image-context

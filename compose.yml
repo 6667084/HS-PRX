@@ -1,0 +1,68 @@
+# HS-PRX · Docker Compose（默认推荐：Linux 服务器，host 网络）
+#
+# 首次使用：
+#   1) 启动：docker compose up -d
+#   2) 立即设置 Web 登录凭据（二选一；账号密码只在你的终端显示这一次，不会写进 docker logs，请当场保存）：
+#        docker exec -it hs-prx hs-prx web passwd
+#            生成登录账号与随机密码（终端里会询问账号，直接回车随机生成）
+#        docker exec -it hs-prx hs-prx web enable --domain prx.example.com
+#            同时声明 HTTPS 反向代理域名，并输出可直接粘贴的 Nginx / Caddy 配置
+#      在设置凭据之前，宿主机上的任何本地用户都能无密码访问 127.0.0.1:23330，请不要跳过这一步。
+#      想自己指定密码时：docker exec -i hs-prx hs-prx web passwd --user 账号 --pass-stdin < 密码文件
+#
+# 日常：
+#   docker compose logs hs-prx                 # 查看运行日志
+#   docker exec hs-prx hs-prx status           # 查看内核与代理端口状态
+#   docker exec -it hs-prx hs-prx web passwd   # 忘记密码时重置（新密码只显示这一次）
+#   docker exec hs-prx hs-prx node import "anytls://..." --bind ep-default
+#
+# 网络取舍（network_mode: host）：
+#   + 容器直接使用宿主机网络，Web 管理（127.0.0.1:23330）与代理端口（127.0.0.1:23333）
+#     监听在宿主机回环地址上，宿主机上的程序可直接使用代理；以后新增代理端口也不用改本文件。
+#   - 没有网络隔离：容器能访问宿主机上所有回环端口（如本机数据库、面板），容器内进程被攻破时
+#     影响面更大。需要隔离或在 macOS（Docker Desktop / OrbStack）上运行时，请改用 compose.bridge.yml。
+#   - 默认只监听 127.0.0.1，外部无法直接访问。远程管理请用 SSH 隧道：
+#       ssh -N -L 23330:127.0.0.1:23330 用户@服务器      # 然后在本地浏览器打开 http://127.0.0.1:23330
+#     或在宿主机的 Nginx / Caddy 里反向代理到 127.0.0.1:23330（务必启用 HTTPS）。
+#
+# 中国大陆服务器拉不到 GHCR 时：在开发机下载 Release 附件 hs-prx-image_<版本>_linux_<架构>.tar.gz，
+# 按 SHA256SUMS.txt 校验后上传，执行 `docker load -i <文件>`，再 `docker compose up -d`。
+#
+# 备份：配置与数据都在命名卷 hs-prx_data（容器内 /data）里，备份这一个卷即可。
+
+name: hs-prx
+
+services:
+  hs-prx:
+    # 版本号：可在同目录的 .env 文件里写 HS_PRX_VERSION=x.y.z 覆盖
+    image: ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.11.0}
+    container_name: hs-prx
+    network_mode: host
+    restart: unless-stopped
+    # 镜像默认命令为 serve --daemon（前台运行守护服务）。不会自动生成登录凭据，也不会把密码写进日志：
+    # 首次使用请按文件开头的步骤用 docker exec -it 设置。
+    init: true # 由 docker-init 作 1 号进程，负责转发信号、回收僵尸进程
+    user: "65532:65532" # 非 root（与镜像 USER 一致）
+    read_only: true # 根文件系统只读；程序只写 /data（配置、规则、运行时文件、内核更新）
+    cap_drop: [ALL] # 默认端口 >1024，不需要任何 Linux capability
+    security_opt:
+      - no-new-privileges:true
+    # 内存上限：常驻约 20–60 MiB，连接多、规则集大时会上升；512m 留足余量，防止异常时拖垮宿主机。
+    # 小内存 VPS 可调到 256m；设得过低会被 OOM 杀掉后由 restart 策略拉起。
+    mem_limit: 512m
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "/usr/bin/hs-prx", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:

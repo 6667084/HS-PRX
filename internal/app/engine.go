@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.10.2"
+	Version   = "1.11.0"
 	BuildMode = "cli"
 )
 
@@ -206,6 +206,8 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前为 Docker / 容器部署，请拉取最新镜像并重建容器完成升级", latest)
 		case kind.IsPackage():
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前通过系统包安装，请在服务器终端执行：%s", latest, updater.PackageUpdateCommand)
+		case kind == updater.InstallPackageUnverified:
+			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s。%s", latest, kind.UpdateHint())
 		case deploy.Env == DeployEnvLinuxHeadless || deploy.Env == DeployEnvMacOSHeadless:
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，可在 Web「设置 → HS-PRX 应用程序」升级或执行 hs-prx update app", latest)
 		}

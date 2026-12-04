@@ -116,18 +116,20 @@ type Manager struct {
 	appBuildMode             string
 	appInstallTargetOverride string
 	installKind              InstallKind
+	installKindPinned        bool // set by SetInstallKind: never re-detected
 	lastCoreFail             time.Time
 	lastRulesFail            time.Time
 	lastAppFail              time.Time
 	lastNotifiedAppVer       string
 	proxyTriggerDelay        time.Duration
 
-	proxyTriggerBusy atomic.Bool
-	schedMu          sync.Mutex
-	schedCancel      context.CancelFunc
-	coreOpMu         sync.Mutex
-	rulesOpMu        sync.Mutex
-	appOpMu          sync.Mutex
+	proxyTriggerBusy    atomic.Bool
+	installKindRedetect atomic.Bool
+	schedMu             sync.Mutex
+	schedCancel         context.CancelFunc
+	coreOpMu            sync.Mutex
+	rulesOpMu           sync.Mutex
+	appOpMu             sync.Mutex
 }
 
 func NewManager(paths config.Paths, getConfig func() config.Config) *Manager {
@@ -194,18 +196,41 @@ func (m *Manager) State() State {
 	m.refreshRulesInventoryFast()
 	m.mu.RLock()
 	cp := m.state.deepCopy()
-	kind := m.installKind
 	m.mu.RUnlock()
+	kind := m.InstallKind()
 	cp.AppUpdateMode = kind.UpdateMode()
 	cp.AppUpdateHint = kind.UpdateHint()
 	return cp
 }
 
 // InstallKind reports how this HS-PRX installation was set up (self / deb / rpm / container).
+// While the kind is InstallPackageUnverified (ownership query failed) detection is retried in the
+// background, so a transient dpkg/rpm database failure does not disable upgrades until restart.
 func (m *Manager) InstallKind() InstallKind {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.installKind
+	k, pinned := m.installKind, m.installKindPinned
+	m.mu.RUnlock()
+	if k == InstallPackageUnverified && !pinned {
+		m.redetectInstallKind()
+	}
+	return k
+}
+
+// redetectInstallKind re-runs detection off the caller's goroutine (DetectInstallKind throttles
+// the actual queries); the result applies to later calls.
+func (m *Manager) redetectInstallKind() {
+	if !m.installKindRedetect.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.installKindRedetect.Store(false)
+		k := DetectInstallKind()
+		m.mu.Lock()
+		if !m.installKindPinned {
+			m.installKind = k
+		}
+		m.mu.Unlock()
+	}()
 }
 
 // SetInstallKind overrides the detected installation kind (tests).
@@ -213,6 +238,7 @@ func (m *Manager) SetInstallKind(k InstallKind) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.installKind = k
+	m.installKindPinned = true
 }
 
 func (m *Manager) StartScheduler(ctx context.Context) {

@@ -22,6 +22,45 @@ var stdinIsTerminal = func() bool {
 	return isTerminalFD(os.Stdin.Fd())
 }
 
+// stdoutIsTerminal reports whether standard output is an interactive terminal (as opposed to
+// journald, docker logs or a pipe). Secrets are only ever shown on a terminal.
+var stdoutIsTerminal = func() bool {
+	return isTerminalFD(os.Stdout.Fd())
+}
+
+// errSecretTooLong is returned when a line exceeds maxSecretInputBytes; it is never silently
+// truncated into a shorter (and therefore different) secret.
+var errSecretTooLong = fmt.Errorf("输入过长（单行最多 %d 字节）", maxSecretInputBytes)
+
+// readLineCapped reads one line (without its terminator) and fails instead of truncating when
+// the line is longer than limit bytes. It never consumes more than limit+1 bytes of a line, so
+// an endless stream or a huge file cannot exhaust memory. io.EOF is returned only when nothing
+// at all could be read.
+func readLineCapped(r *bufio.Reader, limit int) (string, error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		buf = append(buf, chunk...)
+		content := len(buf)
+		if content > 0 && buf[content-1] == '\n' {
+			content--
+		}
+		if content > limit {
+			return "", errSecretTooLong
+		}
+		switch {
+		case err == nil:
+			return strings.TrimRight(string(buf), "\r\n"), nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF) && len(buf) > 0:
+			return strings.TrimRight(string(buf), "\r\n"), nil
+		default:
+			return "", err
+		}
+	}
+}
+
 var (
 	stdinSource *os.File
 	stdinReader *bufio.Reader
@@ -33,21 +72,18 @@ var (
 func sharedStdin() *bufio.Reader {
 	if stdinReader == nil || stdinSource != os.Stdin {
 		stdinSource = os.Stdin
-		stdinReader = bufio.NewReaderSize(io.LimitReader(os.Stdin, maxSecretInputBytes), 4096)
+		stdinReader = bufio.NewReaderSize(os.Stdin, 4096)
 	}
 	return stdinReader
 }
 
 // readStdinLine reads a single line from standard input without its line terminator.
 func readStdinLine() (string, error) {
-	line, err := sharedStdin().ReadString('\n')
-	if err != nil && !(errors.Is(err, io.EOF) && line != "") {
-		if errors.Is(err, io.EOF) {
-			return "", errors.New("标准输入为空")
-		}
-		return "", err
+	line, err := readLineCapped(sharedStdin(), maxSecretInputBytes)
+	if errors.Is(err, io.EOF) {
+		return "", errors.New("标准输入为空")
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	return line, err
 }
 
 // setTerminalEcho toggles echo of the terminal attached to stdin via stty(1), which exists on
@@ -150,11 +186,10 @@ func resolveSecretFlag(inline string, fromStdin bool, filePath string) (secret s
 		defer f.Close()
 		// Stop at the first newline: never wait for EOF (a FIFO may stay open) and never read
 		// more than the first line of whatever the path points to.
-		line, err := bufio.NewReader(io.LimitReader(f, maxSecretInputBytes)).ReadString('\n')
+		line, err := readLineCapped(bufio.NewReader(f), maxSecretInputBytes)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return "", false, fmt.Errorf("读取密码文件失败：%w", err)
 		}
-		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			return "", false, fmt.Errorf("密码文件 %s 的第一行为空", filePath)
 		}

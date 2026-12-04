@@ -37,7 +37,7 @@ fi
 migrate_ok=1
 if migrate_out="$(/usr/bin/hs-prx daemon migrate --no-restart 2>&1)"; then
   case "$migrate_out" in
-    *已迁移* | *跳过迁移*) echo "HS-PRX：$migrate_out" ;;
+    *已迁移* | *跳过迁移*) echo "HS-PRX：$(printf '%s\n' "$migrate_out" | head -n 1)" ;;
   esac
 else
   migrate_ok=0

@@ -82,6 +82,9 @@ func run(rawArgs []string) int {
 		case "help", "-h", "--help":
 			printHelp()
 			return 0
+		case "healthcheck":
+			// Liveness probe for container HEALTHCHECK / monitoring: no config writes, no HOME.
+			return cmdHealthcheck(ctx, args[1:])
 		}
 	}
 
@@ -149,6 +152,8 @@ func run(rawArgs []string) int {
 		return cmdAlerts(ctx, sub)
 	case "daemon":
 		return cmdDaemon(ctx, sub)
+	case "doctor":
+		return cmdDoctor(ctx, sub)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", cmd)
 		printHelp()
@@ -1305,14 +1310,42 @@ func cmdPort(ctx *cliContext, args []string) int {
 		authPassFile := fs.String("auth-pass-file", "", "从文件第一行读取端口认证密码（推荐）")
 		groupID := fs.String("group", "", "node group ID to route automatically by group order")
 		nodes := fs.String("nodes", "", "comma-separated ordered node IDs")
-		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"auth-pass-stdin": true}); err != nil {
+		docker := fs.Bool("docker", false, "添加给 Docker 容器 / 局域网使用的代理端口：默认绑定 docker0 网桥地址并强制账号密码认证")
+		bridge := fs.String("bridge", "", "与 --docker 合用：绑定指定网桥（如 1Panel 的 br-xxxx）的 IPv4 地址")
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"auth-pass-stdin": true, "docker": true}); err != nil {
 			return 2
 		}
-		authPassValue, _, secErr := resolveSecretFlag(*authPass, *authPassStdin, *authPassFile)
+		authPassValue, authPassGiven, secErr := resolveSecretFlag(*authPass, *authPassStdin, *authPassFile)
 		if secErr != nil {
 			return fail(secErr)
 		}
 		*authPass = authPassValue
+		if *docker {
+			set := map[string]bool{}
+			fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+			opts := dockerPortOptions{
+				Name:          *name,
+				Bridge:        *bridge,
+				AuthUser:      *authUser,
+				AuthPass:      authPassValue,
+				AuthPassGiven: authPassGiven,
+				GroupID:       strings.TrimSpace(*groupID),
+				Nodes:         *nodes,
+			}
+			if set["listen"] {
+				opts.Listen = *listen
+			}
+			if set["port"] {
+				opts.Port = *port
+			}
+			if set["protocol"] {
+				opts.Protocol = *proto
+			}
+			return cmdPortAddDocker(ctx, opts)
+		}
+		if strings.TrimSpace(*bridge) != "" {
+			return fail(errors.New("--bridge 只能与 --docker 一起使用"))
+		}
 		var nids []string
 		if *nodes != "" && strings.TrimSpace(*groupID) == "" {
 			for _, s := range strings.Split(*nodes, ",") {
@@ -2992,6 +3025,10 @@ func printHelp() {
                               管理 AnyTLS 节点、手动指定国家代码及分别/逐一测速
   port <ls|add|set|bind|use|reorder|rm>
                               管理多端口代理监听、排序、认证与节点/分组路由绑定
+  port add --docker [--bridge 网桥 | --listen IP] [--port 端口] [--name 名称]
+           [--auth-user 用户] [--auth-pass-stdin | --auth-pass-file 文件]
+                              添加给 Docker 容器 / 局域网用的代理端口：默认绑定 docker0 网桥地址、
+                              强制账号密码认证（未提供时自动生成，密码只显示一次），并给出容器内代理环境变量写法
   routing <get|mode|add|rm>   管理绕过中国大陆 / 白名单 / 黑名单分流规则
   dns <get|set|probe|fastest> 配置多厂商加密 DNS、经代理测速优选与 RFC 8767 乐观缓存
   update <status|app|core|rules>
@@ -2999,6 +3036,9 @@ func printHelp() {
   alerts <test|events>        测试通知 / 强提醒弹窗或查看告警事件流
   daemon <install|uninstall|status|logs|migrate|unit> [--mode serve|app] [--system] [--memory-max 512M]
                               管理系统开机自启（--system 自动弹窗获取管理员权限；Linux root 使用 /etc/hs-prx 与 /var/lib/hs-prx）
+  doctor [--json]             一次检查服务、Web 管理、对外域名、代理端口、内核、节点、出口与安装方式，
+                              逐项给出结论与修复命令（有错误项时退出码为 1，不修改任何配置）
+  healthcheck                 健康检查（供容器 HEALTHCHECK / 监控使用）：服务正常时静默退出 0，否则输出原因并退出 1
   version                     查看版本号与构建模式
 `)
 }

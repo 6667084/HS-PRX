@@ -90,6 +90,9 @@ type EndpointRuntime struct {
 	AllDown          bool            `json:"all_down"`
 	LastSwitchAt     time.Time       `json:"last_switch_at,omitempty"`
 	LastSwitchMsg    string          `json:"last_switch_msg,omitempty"`
+	// ListenUnavailable marks an enabled port that is not listening because its listen address
+	// is not assigned to any local interface yet (see listenGuard).
+	ListenUnavailable bool `json:"listen_unavailable,omitempty"`
 }
 
 type NodeRuntime struct {
@@ -130,6 +133,8 @@ type Engine struct {
 	crashStreak int
 	lastStartAt time.Time
 	lastCrashAt time.Time
+
+	listen *listenGuard // proxy ports waiting for their listen address to appear
 }
 
 func NewEngine(paths config.Paths) (*Engine, error) {
@@ -173,6 +178,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		changeSubs:  map[chan struct{}]struct{}{},
 		restartSubs: map[chan updater.AppResult]struct{}{},
 		dnsStates:   map[string]DNSServerStatus{},
+		listen:      newListenGuard(),
 	}
 
 	statsCol := stats.NewCollector(paths.DataDir, eng.Config)
@@ -563,7 +569,7 @@ func (e *Engine) startCoreLocked() error {
 	opCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 	defer cancel()
 
-	cfg := e.Config()
+	cfg := e.coreConfigLocked(e.Config())
 	e.monitor.SetPaused(true)
 	if err := e.core.Start(opCtx, cfg, e.monitor.ActiveMap()); err != nil {
 		e.monitor.SetPaused(false)
@@ -624,7 +630,7 @@ func (e *Engine) reloadCoreLocked() error {
 	e.monitor.SetPaused(true)
 	e.monitor.Stop()
 
-	if err := e.core.Reload(opCtx, cfg, e.monitor.ActiveMap()); err != nil {
+	if err := e.core.Reload(opCtx, e.coreConfigLocked(cfg), e.monitor.ActiveMap()); err != nil {
 		// If Reload rejected candidate during preflight, core is still running -> resume monitor cleanly.
 		if e.core.Status().Running {
 			e.monitor.SetPaused(false)
@@ -679,7 +685,8 @@ func (e *Engine) UpdateConfigSmart(_ context.Context, mutate func(*config.Config
 	wasRunning := e.core.Status().Running
 	if reloadCore && wasRunning {
 		valCtx, cancel := context.WithTimeout(e.baseContext(), 10*time.Second)
-		valErr := e.core.ValidateConfig(valCtx, next, e.monitor.ActiveMap())
+		coreView, _ := e.listen.filter(next)
+		valErr := e.core.ValidateConfig(valCtx, coreView, e.monitor.ActiveMap())
 		cancel()
 		if valErr != nil {
 			return config.Config{}, valErr
@@ -917,6 +924,8 @@ func (e *Engine) Status() StatusSnapshot {
 			AllDown:          ep.Enabled && st.AllDown && hostNet.Online,
 			LastSwitchAt:     st.LastSwitchAt,
 			LastSwitchMsg:    st.LastSwitchMsg,
+			// A port waiting for its listen address is not listening; only enabled ports wait.
+			ListenUnavailable: ep.Enabled && e.listen.isSkipped(ep.ID),
 		})
 	}
 

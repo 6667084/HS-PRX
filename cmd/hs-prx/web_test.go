@@ -101,8 +101,12 @@ func withStdin(t *testing.T, content string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = w.WriteString(content)
-	_ = w.Close()
+	// Write from a goroutine: content larger than the pipe buffer would otherwise block
+	// until someone reads it.
+	go func() {
+		_, _ = w.WriteString(content)
+		_ = w.Close()
+	}()
 	orig := os.Stdin
 	os.Stdin = r
 	t.Cleanup(func() {
@@ -540,5 +544,83 @@ func TestWebEnableKeepsWildcardListenWithoutHost(t *testing.T) {
 	}
 	if loadCfg(t, paths).API.Listen != listen {
 		t.Fatal("persisted listen changed")
+	}
+}
+
+func TestSSHTunnelUsesActualLoopbackAddress(t *testing.T) {
+	cases := map[string]string{
+		"127.0.0.1:23330": "ssh -N -L 23330:127.0.0.1:23330 ",
+		"[::1]:23330":     "ssh -N -L 23330:[::1]:23330 ",
+		"localhost:24001": "ssh -N -L 24001:127.0.0.1:24001 ",
+		"127.0.0.2:24002": "ssh -N -L 24002:127.0.0.2:24002 ",
+		"[::]:24003":      "ssh -N -L 24003:[::1]:24003 ",
+	}
+	for listen, want := range cases {
+		if got := sshTunnelCommand(listen); !strings.HasPrefix(got, want) {
+			t.Errorf("sshTunnelCommand(%q) = %q, want prefix %q", listen, got, want)
+		}
+	}
+}
+
+func TestOnePanelGuideRequiresHostNetwork(t *testing.T) {
+	guide := buildReverseProxySnippets([]string{"panel.example.test"}, "127.0.0.1:24567").OnePanel
+	if !strings.Contains(guide, "host 网络") || !strings.Contains(guide, "改回 host 网络") || strings.Contains(guide, "宿主机可达地址") {
+		t.Fatalf("1Panel guide must only support host networking:\n%s", guide)
+	}
+}
+
+func TestBootstrapPasswordOnlyShownOnTerminal(t *testing.T) {
+	const genPass = "placeholder-generated-pass"
+	h, err := config.HashPassword(genPass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &webBootstrap{Username: "u-placeholder", Password: genPass}
+	live := config.APIConfig{WebUsername: "u-placeholder", WebPasswordHash: h}
+
+	var term, logs, changed strings.Builder
+	printBootstrapCredentials(&term, b, live, true)
+	if !strings.Contains(term.String(), genPass) || !strings.Contains(term.String(), "u-placeholder") {
+		t.Fatalf("interactive terminal must show the generated password once:\n%s", term.String())
+	}
+	printBootstrapCredentials(&logs, b, live, false)
+	if strings.Contains(logs.String(), genPass) {
+		t.Fatalf("non-terminal output (journald / docker logs) must never contain the password:\n%s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "已生成登录账号 u-placeholder") || !strings.Contains(logs.String(), "hs-prx web passwd") {
+		t.Fatalf("non-terminal output must name the account and how to set a password:\n%s", logs.String())
+	}
+	other, _ := config.HashPassword("placeholder-other-pass")
+	printBootstrapCredentials(&changed, b, config.APIConfig{WebUsername: "u-placeholder", WebPasswordHash: other}, true)
+	if strings.Contains(changed.String(), genPass) || !strings.Contains(changed.String(), "hs-prx web passwd") {
+		t.Fatalf("credentials changed meanwhile: must not print a stale password:\n%s", changed.String())
+	}
+}
+
+func TestOverlongSecretInputIsRejected(t *testing.T) {
+	nonInteractive(t)
+	exact := strings.Repeat("p", maxSecretInputBytes)
+	tooLong := exact + "p"
+	dir := t.TempDir()
+
+	f := filepath.Join(dir, "exact")
+	_ = os.WriteFile(f, []byte(exact+"\n"), 0o600)
+	if v, ok, err := resolveSecretFlag("", false, f); err != nil || !ok || v != exact {
+		t.Fatalf("a line of exactly the limit must be accepted: len=%d err=%v", len(v), err)
+	}
+	for name, content := range map[string]string{"with newline": tooLong + "\n", "without newline": tooLong, "crlf": tooLong + "\r\n"} {
+		_ = os.WriteFile(f, []byte(content), 0o600)
+		if v, _, err := resolveSecretFlag("", false, f); err == nil {
+			t.Fatalf("file %s: over-long line must fail instead of being truncated (got len %d)", name, len(v))
+		}
+	}
+
+	withStdin(t, tooLong+"\n")
+	if v, _, err := resolveSecretFlag("", true, ""); err == nil {
+		t.Fatalf("stdin: over-long line must fail instead of being truncated (got len %d)", len(v))
+	}
+	withStdin(t, exact+"\nnext\n")
+	if v, _, err := resolveSecretFlag("", true, ""); err != nil || v != exact {
+		t.Fatalf("stdin: a line of exactly the limit must be accepted: len=%d err=%v", len(v), err)
 	}
 }

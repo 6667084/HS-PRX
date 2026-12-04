@@ -427,7 +427,20 @@ sudo systemctl start hs-prx
 
 ### 7.3 备份容器命名卷
 
-镜像是 scratch，里面没有 `tar`，请用其他镜像（例如 `alpine` 或 `busybox`）读取卷：
+最简单的办法是用 `docker cp` 直接复制，不需要额外镜像（适合无法访问 Docker Hub 的服务器）：
+
+```bash
+docker compose stop
+sudo docker cp -a hs-prx:/data ./hs-prx-data-backup     # -a 保留 65532 属主与权限
+docker compose start
+
+# 恢复（例如到新机器）：先 docker compose create，再把备份放回卷
+docker compose create
+sudo docker cp -a ./hs-prx-data-backup/. hs-prx:/data/
+docker compose start
+```
+
+也可以用带 `tar` 的镜像（如 `alpine`、`busybox`）打包成单个文件（HS-PRX 镜像是 scratch，没有 `tar`）：
 
 ```bash
 docker compose stop
@@ -439,7 +452,7 @@ docker run --rm -v hs-prx_data:/data -v "$PWD":/backup alpine \
   sh -c 'tar xzf /backup/hs-prx-data.tgz -C /data && chown -R 65532:65532 /data && chmod 700 /data/config && chmod 600 /data/config/config.json'
 ```
 
-卷名：`compose.yml` 为 `hs-prx_data`，`compose.bridge.yml` 为 `hs-prx-bridge_data`（也可用 `docker volume ls` 确认）。也可直接在容器内导出：`docker exec hs-prx hs-prx config export --scope all -o /tmp/backup.json` 后用 `docker cp` 取出，或 `docker exec hs-prx hs-prx config export --scope all > backup.json`（参数见 7.1）。
+卷名：`compose.yml` 为 `hs-prx_data`，`compose.bridge.yml` 为 `hs-prx-bridge_data`（也可用 `docker volume ls` 确认）。只备份配置时：`docker cp hs-prx:/data/config/config.json ./`（保留密码哈希、令牌与域名），或 `docker exec hs-prx hs-prx config export --scope all > backup.json`（会清除凭据与域名，参数见 7.1；容器根文件系统只读，不要用 `-o` 写到容器内）。
 
 ---
 

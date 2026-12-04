@@ -1,6 +1,8 @@
 # 安装与卸载指南
 
-HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`、`.deb`、`.rpm`）、轻量压缩包（`.tar.gz`）以及一键安装脚本。所有官方安装包均**内置对应架构的 `sing-box` 内核与 3 套默认 `.srs` 路由规则集**，首次安装无需先连接 GitHub 即可直接启动使用；接入节点连通后自动经代理通道检查更新。所有发布包均可在 **[GitHub Releases](https://github.com/6667084/HS-PRX/releases/latest)** 获取。
+> 服务器部署（deb / rpm / 一键脚本 / Docker 容器的对比、反向代理、SSH 隧道、备份迁移与 1.10.x 升级注意事项）请阅读 **[服务器部署指南](server.md)**。
+
+HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`、`.deb`、`.rpm`）、轻量压缩包（`.tar.gz`）以及一键安装脚本。所有官方安装包均**内置对应架构的内核与 3 套默认 `.srs` 路由规则集**，首次安装无需先连接 GitHub 即可直接启动使用；接入节点连通后自动经代理通道检查更新。所有发布包均可在 **[GitHub Releases](https://github.com/6667084/HS-PRX/releases/latest)** 获取。
 
 ---
 
@@ -10,10 +12,10 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
 
 ### 方式 1（首选 · M 系列芯片最高效率）：单架构原生 `.dmg`
 
-- **Apple Silicon（M1 / M2 / M3 / M4+）**：直接下载 **`HS-PRX-1.10.2-macos-arm64.dmg`**。
-  - 主程序与内置 `sing-box` 均为纯原生单架构 `arm64` Mach-O 二进制，不含 `x86_64` 胖二进制冗余切片，零 Rosetta 2、体积减半、启动与运行效率最高。
+- **Apple Silicon（M1 / M2 / M3 / M4+）**：直接下载 **`HS-PRX-1.11.0-macos-arm64.dmg`**。
+  - 主程序与内置内核均为纯原生单架构 `arm64` Mach-O 二进制，不含 `x86_64` 胖二进制冗余切片，零 Rosetta 2、体积减半、启动与运行效率最高。
   - 可在终端执行 `uname -m` 确认架构：输出 `arm64` 即为 M 系列芯片。
-- **Intel Mac（`x86_64`）**：下载 **`HS-PRX-1.10.2-macos-amd64.dmg`**。
+- **Intel Mac（`x86_64`）**：下载 **`HS-PRX-1.11.0-macos-amd64.dmg`**。
 
 安装步骤：
 1. 双击打开对应的 `.dmg`（M 系列芯片认准 `arm64.dmg`）。
@@ -29,17 +31,17 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
 
 ### 方式 2（跨芯片分发 / 一键含命令行）：通用版 `.dmg` 或 `.pkg`
 
-- 如需在同时存在 Apple Silicon 与 Intel 的多台 Mac 上统一分发，可选择 `HS-PRX-1.10.2-macos-universal.dmg`。
-- 如希望通过安装向导一步同时安装 `/Applications/HS-PRX.app` 与 `/usr/local/bin/hs-prx` 命令，可双击安装 `HS-PRX-1.10.2-macos-universal.pkg`（原生支持 `arm64` 与 `x86_64`，无需 Rosetta 2）。
+- 如需在同时存在 Apple Silicon 与 Intel 的多台 Mac 上统一分发，可选择 `HS-PRX-1.11.0-macos-universal.dmg`。
+- 如希望通过安装向导一步同时安装 `/Applications/HS-PRX.app` 与 `/usr/local/bin/hs-prx` 命令，可双击安装 `HS-PRX-1.11.0-macos-universal.pkg`（原生支持 `arm64` 与 `x86_64`，无需 Rosetta 2）。
 
 ### 已安装旧版本如何升级？（全部配置自动保留）
 
-HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.config/hs-prx/config.json`，升级软件**绝不会丢失任何配置**：
+HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.config/hs-prx/config.json`（Linux 系统包为 `/etc/hs-prx/config.json`），升级软件**绝不会丢失任何配置**：
 
 - **从 `v1.5.0` 及以上版本升级（推荐 · 应用内一键升级）**：
   - 打开 **HS-PRX → 设置 → HS-PRX 应用程序**，点击 **一键升级**（或在终端执行 `hs-prx update app`）；
   - 程序会自动经代理或直连下载对应芯片的纯原生更新包，完成 SHA-256 与版本双重校验后原子替换应用并自动重启。
-- **从更早的旧版本（`v1.2.x` / `v1.3.0` / `v1.4.0`）升级到最新 `v1.10.2`**：
+- **从更早的旧版本（`v1.2.x` / `v1.3.0` / `v1.4.0`）升级到最新 `v1.11.0`**：
   - **方法 A（终端一行命令原地升级，自动停止旧版并重启最新版）**：
     ```bash
     # 若需通过本机已运行的 HS-PRX 代理下载，可直接附加 HTTPS_PROXY=http://127.0.0.1:23333
@@ -47,7 +49,7 @@ HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.con
     ```
   - **方法 B（图形化覆盖替换）**：
     1. 右键退出正在运行的旧版 HS-PRX；
-    2. 下载最新 `HS-PRX-1.10.2-macos-arm64.dmg`（Intel 下载 `amd64.dmg`），将 `HS-PRX.app` 拖入「应用程序」并点击 **替换**，重新打开即可。
+    2. 下载最新 `HS-PRX-1.11.0-macos-arm64.dmg`（Intel 下载 `amd64.dmg`），将 `HS-PRX.app` 拖入「应用程序」并点击 **替换**，重新打开即可。
 
 ### 首次打开提示「无法验证开发者 / 已损坏」如何放行？
 
@@ -96,8 +98,9 @@ HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.con
 
 HS-PRX 为 Linux 提供两种发行变体（同一台机器二选一，包管理器自动互斥替换）：
 
-- **桌面版（`hs-prx-desktop`）**：内置 GTK3 + WebKitGTK 4.1 原生窗口、系统托盘、桌面快捷方式、应用图标、内置 `sing-box` 内核与规则集、命令行与 systemd 服务。
-- **服务器 / 无头版（`hs-prx`）**：纯静态编译（`CGO_ENABLED=0`），**零图形库依赖**，适合云服务器、软路由、容器宿主机与树莓派，内置 `sing-box` 内核与规则集、与桌面版完全一致的 **Web 管理界面**、命令行与 systemd 服务。
+- **桌面版（`hs-prx-desktop`）**：内置 GTK3 + WebKitGTK 4.1 原生窗口、系统托盘、桌面快捷方式、应用图标、内置内核与规则集、命令行与 systemd 服务。
+- **服务器 / 无头版（`hs-prx`）**：纯静态编译（`CGO_ENABLED=0`），**零图形库依赖**，适合云服务器、软路由、容器宿主机与树莓派，内置内核与规则集、与桌面版完全一致的 **Web 管理界面**、命令行与 systemd 服务。装完 `sudo systemctl enable --now hs-prx` 即可使用，系统服务固定使用 `/etc/hs-prx`（配置）与 `/var/lib/hs-prx`（数据）。
+- **Docker 容器**：官方镜像 `ghcr.io/6667084/hs-prx:<版本>` 与 `compose.yml`，详见 [服务器部署指南](server.md)。
 
 ### 方式 A：Linux 纯终端一键安装（推荐 · 自动补齐依赖 / 可选 Web 管理与账号认证 / 防火墙放行）
 
@@ -105,51 +108,59 @@ HS-PRX 为 Linux 提供两种发行变体（同一台机器二选一，包管理
 curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.sh | sh
 ```
 
-脚本在纯终端 Linux 上会自动完成以下全部工作：
+脚本在纯终端 Linux 上会自动完成以下工作：
 
 1. **自动识别发行版与包管理器并安装依赖**：自动读取 `/etc/os-release`，支持 Debian / Ubuntu (`apt`)、CentOS / Rocky / Alma / RHEL / Fedora (`dnf`/`yum`)、Alpine (`apk`)、Arch (`pacman`)、openSUSE (`zypper`)，自动检查并补齐 `curl`、`tar`、`gzip`、`ca-certificates`、`iproute2`。
-2. **可选开启 Web 管理界面（随机端口 + 账号密码身份验证）**：
-   - 交互式终端安装时会询问是否启用 Web 管理界面（默认可选），并允许自定义管理账号与登录密码（留空则自动生成 14 位易读强密码，端口自动在 `20000-59999` 区间随机分配）；
-   - 如只需纯命令行使用，可直接选择不开启（或传入 `--no-web`），脚本将自动禁用静态 Web 页面并仅保留本机 CLI 控制接口；
-   - 如需在自动化脚本中明确开启，可传入 `--with-web --web-user admin --web-pass '你的密码'`（或 `--web-port 28888`）；
-   - 开启后支持 `HttpOnly; SameSite=Strict` 会话 Cookie 登录验证，并可随时在 Web 界面 **设置 → 修改账号密码** 或终端执行 `hs-prx web passwd` 修改账号与密码，随时通过 `hs-prx web info` 查看访问地址与凭据。
-3. **自动检测防火墙并放行 / 给出引导提示**（仅在开启 Web 管理时执行）：
-   - 若检测到活跃的 `ufw` 或 `firewalld`（且具备 root/sudo 权限），自动放行随机分配的 Web 管理 TCP 端口并输出执行命令；
-   - 若检测到自定义 `iptables` / `nftables` 规则、无提权权限或传入 `--no-firewall`，绝不强行改写，而是打印精确的手动放行命令；
-   - 同时提醒云服务器用户（阿里云 / 腾讯云 / AWS / GCP / Oracle Cloud 等）在云控制台安全组放行对应 TCP 端口。
-4. **自动注册 systemd 后台自启服务**：支持常用参数如 `--headless`、`--with-web`、`--no-web`、`--web-user`、`--web-pass`、`--web-port 28888`、`--no-firewall`、`--no-service`、`--mirror https://gh-proxy.com/`。
+2. **可选开启 Web 管理界面**：
+   - 交互式终端安装时会询问是否启用 Web 管理界面；新安装**不再默认账号 `admin`**，可自行输入账号（回车则随机生成），密码留空则自动生成并只显示这一次；
+   - 如只需纯命令行使用，可选择不开启（或传入 `--no-web`），仅保留本机 CLI 控制接口；
+   - Web 管理默认只监听本机 `127.0.0.1`，远程访问请用 SSH 隧道或声明域名后走 HTTPS 反向代理（见 [服务器部署指南](server.md)）；
+   - 开启后支持 `HttpOnly; SameSite=Strict` 会话 Cookie 登录；随时可在 Web 界面 **设置 → Web 管理界面 → 修改账号 / 密码** 或终端执行 `hs-prx web passwd` 修改；`hs-prx web info` 只显示访问地址与账号，**不显示密码与令牌**。
+3. **防火墙不再静默修改**：交互安装时先询问是否放行；非交互默认不改，只打印所需的放行命令；检测到 1Panel 时提示在面板防火墙里放行；云服务器用户请同时在云控制台安全组放行对应端口。
+4. **自动注册 systemd 后台自启服务**，结束时自动运行 `hs-prx doctor` 自检。常用参数：`--headless`、`--with-web`、`--no-web`、`--web-user`、`--web-port`、`--no-firewall`、`--no-service`、`--mirror https://gh-proxy.com/`。
+
+1.11.0 新增参数：`--web-listen <地址>`、`--web-domain <域名>`（结尾输出 Nginx / Caddy 片段）、`--web-pass-file <路径>`（或环境变量 `HS_PRX_WEB_PASS`）、`--open-firewall`（仅对外监听时放行端口；检测到 1Panel 时只提示）、`--non-interactive`；`--web-pass` 仍兼容但会留在进程列表中，不推荐。完整说明见 [服务器部署指南](server.md#方式-b一键脚本) 或 `sh install.sh --help`。
 
 ### Debian / Ubuntu / Linux Mint / Pop!_OS（`.deb`）
 
 ```bash
 # 桌面环境（自动安装 libgtk-3 与 libwebkit2gtk-4.1 依赖）
 sudo apt update
-sudo apt install ./hs-prx-desktop_1.10.2_amd64.deb    # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx-desktop_1.11.0_amd64.deb    # ARM64 请换为 arm64.deb
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo apt install ./hs-prx_1.10.2_amd64.deb            # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx_1.11.0_amd64.deb            # ARM64 请换为 arm64.deb
+sudo systemctl enable --now hs-prx                    # 系统服务开箱即用，使用 /etc/hs-prx 与 /var/lib/hs-prx
 ```
 
 ### Fedora / RHEL / Rocky Linux / AlmaLinux / openSUSE（`.rpm`）
 
 ```bash
 # 桌面环境（Fedora / RHEL / Rocky）
-sudo dnf install ./hs-prx-desktop-1.10.2-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-desktop-1.11.0-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo dnf install ./hs-prx-1.10.2-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-1.11.0-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
+sudo systemctl enable --now hs-prx
 
 # openSUSE 用户可使用 zypper
-sudo zypper install --allow-unsigned-rpm ./hs-prx-1.10.2-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./hs-prx-1.11.0-1.x86_64.rpm
 ```
+
+#### 从 1.10.x 升级系统包
+
+直接安装新版 deb / rpm 即可：postinst 会自动把 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到 `/etc/hs-prx`、`/var/lib/hs-prx`（服务在运行时先停、迁移、再自动重启），旧目录保留作回滚并写入 `MIGRATED.txt`；也可手动执行 `sudo hs-prx daemon migrate [--dry-run] [--json]`。此后系统包的应用升级请在终端执行 `sudo hs-prx update app`（下载对应 deb/rpm、按 `SHA256SUMS.txt` 校验并由 dpkg/rpm 安装），Web「一键升级」只会给出这条提示。详见 [服务器部署指南](server.md)。
 
 ### Linux 配置系统重启自动启动
 
 - **桌面环境一键配置**：在界面 **设置** 页点击 **开机后台自启**，自动调用系统 Polkit（`pkexec`）弹窗获取管理员授权后完成配置；点击 **登录后托盘自启** 则写入 `~/.config/autostart/hs-prx.desktop` 与用户级 systemd。
-- **无头服务器命令行配置**：
+- **无头服务器命令行配置**（deb / rpm 已自带系统服务，只需 `sudo systemctl enable --now hs-prx`）：
   ```bash
-  # 系统级服务（通电重启无需登录即运行，推荐服务器使用）
+  # 系统级服务（通电重启无需登录即运行，推荐服务器使用；可选 --memory-max 512M 限制内存）
   sudo hs-prx daemon install --system
+
+  # 查看将要使用的系统级 systemd 单元
+  hs-prx daemon unit --system
 
   # 或用户级后台服务（自动开启 loginctl enable-linger）
   hs-prx daemon install
@@ -168,8 +179,9 @@ hs-prx daemon uninstall || true
 sudo apt remove hs-prx-desktop hs-prx       # Debian / Ubuntu
 # sudo dnf remove hs-prx-desktop hs-prx     # Fedora / RHEL / Rocky
 
-# 3. （可选）清除配置与数据目录
-rm -rf ~/.config/hs-prx ~/.local/share/hs-prx
+# 3. （可选）清除配置与数据目录（删除前请确认已备份）
+sudo rm -rf /etc/hs-prx /var/lib/hs-prx          # 系统包 / root 安装
+rm -rf ~/.config/hs-prx ~/.local/share/hs-prx    # 桌面版 / 普通用户安装
 ```
 
 ---
@@ -190,7 +202,13 @@ HS_PRX_BIN_DIR=/usr/local/bin curl -fsSL https://raw.githubusercontent.com/66670
 
 ---
 
-## 四、SHA-256 完整性校验
+## 四、Docker 容器
+
+官方镜像 `ghcr.io/6667084/hs-prx:<版本>` 与 `compose.yml`（Linux 服务器默认 host 网络）、`compose.bridge.yml`（macOS Docker Desktop / OrbStack 或需要网络隔离）的使用方法、无法拉取 GHCR 时的离线镜像包 `hs-prx-image_<版本>_linux_<amd64|arm64>.tar.gz` 以及从 deb 迁移到容器的步骤，见 [服务器部署指南](server.md)。
+
+---
+
+## 五、SHA-256 完整性校验
 
 每次版本发布均附带 `SHA256SUMS.txt` 校验清单：
 
@@ -204,7 +222,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ---
 
-## 五、从源码构建系统安装包
+## 六、从源码构建系统安装包
 
 需安装 Go 1.24+；构建 Linux `.deb` / `.rpm` 需安装 `nfpm`（macOS 可运行 `brew install nfpm`）：
 

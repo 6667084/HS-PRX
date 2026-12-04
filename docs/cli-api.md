@@ -6,13 +6,19 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 
 ## 一、命令行速查
 
-所有查询与配置变更命令均支持 `--json`（输出结构化 JSON）与 `--api <地址>`（指定控制面地址，默认 `http://127.0.0.1:23330`）。若后台服务尚未启动，配置类命令会自动原子读写本地 `~/.config/hs-prx/config.json`。
+所有查询与配置变更命令均支持 `--json`（输出结构化 JSON）与 `--api <地址>`（指定控制面地址，默认 `http://127.0.0.1:23330`）。若后台服务尚未启动，配置类命令会自动原子读写本地配置文件（默认 `~/.config/hs-prx/config.json`；Linux 上 root 用户与 deb/rpm 系统服务使用 `/etc/hs-prx/config.json`；可用 `HS_PRX_CONFIG_DIR` / `HS_PRX_DATA_DIR` 覆盖）。
 
 | 命令 | 说明 |
 |---|---|
 | `hs-prx` / `hs-prx app [--minimized]` | 启动原生桌面菜单栏应用（若后台守护服务已在运行则自动附着；无图形环境自动降级为 `serve`） |
 | `hs-prx serve [--listen 127.0.0.1:23330] [--web-random] [--no-web] [--daemon]` | 运行代理核心、本地/远程 Web 管理界面与 API（`--web-random` 启用随机端口与登录认证，`--no-web` 仅运行纯 API/CLI 控制面并禁用静态 Web UI） |
-| `hs-prx web <info\|on\|off\|enable\|passwd\|disable\|rotate-token> [--listen 0.0.0.0] [--port 0] [--user admin] [--pass <密码>] [--disable-ui]` | 开关或配置 Web 管理界面与账号密码认证：macOS 默认关闭外部 Web 界面，`on`/`off` 即时开关外部浏览器访问（桌面端与命令行不受影响），`enable` 开启远程随机端口与账号密码，`passwd` 在线/离线修改账号密码，`disable --disable-ui` 关闭远程并停用 Web 界面，`info` 查看状态与凭据 |
+| `hs-prx web <info\|on\|off\|enable\|passwd\|domain\|proxy-config\|token\|disable>` | 开关或配置 Web 管理界面（`hs-prx web help` 查看完整用法）。`info` 查看状态、访问地址与账号（**不显示密码与令牌**）；`on`/`off` 即时开关外部浏览器访问（桌面端与命令行不受影响）；`enable [--listen 127.0.0.1] [--public] [--port 端口] [--domain 域名]... [--user 账号] [--pass-stdin\|--pass-file 文件] [--rotate-token]` 开启 Web 管理，**默认只监听 `127.0.0.1`**（端口默认 23330，并输出 SSH 隧道命令），`--public` 等同 `--listen 0.0.0.0`（明文 HTTP，有风险提示）；`passwd [--user 账号] [--pass-stdin\|--pass-file 文件]` 修改账号或密码（不提供密码则自动生成并只显示一次，密码最短 8 位）；`disable [--disable-ui]` 关闭远程访问并切回仅本机监听 |
+| `hs-prx web domain <ls\|add\|rm\|clear> [域名...]` | 管理经 HTTPS 反向代理访问的对外域名（可逗号分隔）；只有声明过的域名 + `https://` 才被放行，其余主机名一律拒绝 |
+| `hs-prx web proxy-config [--domain 域名]` | 重新打印 Nginx / Caddy 反向代理片段与 1Panel 操作说明 |
+| `hs-prx web token [--show\|--rotate]` | 查看是否已设置 API 令牌；`--show` 显示令牌，`--rotate` 轮换令牌（`web rotate-token` 为兼容别名） |
+| `hs-prx config <export\|import> [--scope all\|nodes] [--format json\|uris] [--mode merge\|replace] [-o 文件]` | 导出或导入全部配置或仅节点（`import` 的文件参数为 `-` 时读取标准输入）；完整导出会清除 Web 密码哈希、令牌与对外域名 |
+| `hs-prx doctor [--json]` | 一次检查服务状态、监听端口、Web 管理与对外域名、节点数量与连通性、代理出口、内核来源与安装方式，每项给出结论（`ok`/`warn`/`error`/`skip`）与修复建议，有 `error` 时退出码为 `1` |
+| `hs-prx healthcheck` | 容器健康检查专用：检查本机 `GET /healthz`，健康时静默退出 `0`，否则输出原因并退出 `1` |
 | `hs-prx status [--json]` | 查看内核状态、端口激活节点、国旗与真实延迟、今日流量汇总、分流模式、窗口配置与更新状态 |
 | `hs-prx stats [reset] [--json]` | 查看流量统计、实时速率、近一年 52 周用量热力图与节点/端口排行（`reset` 清空统计） |
 | `hs-prx group <ls\|add\|rename\|assign\|reorder\|rm>` | 管理节点分组：创建/重命名/删除分组、设置分组内节点归类与排序、调整分组排列顺序 |
@@ -23,8 +29,9 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx node rm <节点ID>` | 删除节点 |
 | `hs-prx node probe [节点ID] [--mode real\|tcp\|speed\|all]` | 按需分别或逐一测试**真实代理延迟**、**TCP Ping** 与 **真实下载速度** |
 | `hs-prx port ls [--json]` | 列出所有本地 / 局域网代理端口与绑定的分组或节点队列 |
-| `hs-prx port add --name 局域网 --protocol mixed --listen 0.0.0.0 --port 23334 [--group 分组ID] [--auth-user u --auth-pass p]` | 新增代理端口（可直接绑定分组或指定节点） |
-| `hs-prx port set <端口ID> [--protocol ...] [--listen ...] [--port ...] [--auth-enabled true\|false]` | 修改端口参数、监听地址与认证 |
+| `hs-prx port add --name 局域网 --protocol mixed --listen 0.0.0.0 --port 23334 [--group 分组ID] [--auth-user <用户> --auth-pass-stdin\|--auth-pass-file 文件]` | 新增代理端口（可直接绑定分组或指定节点；端口认证密码推荐 `--auth-pass-stdin` / `--auth-pass-file`，原 `--auth-pass` 仍兼容但会留在 shell 历史与进程列表中） |
+| `hs-prx port add --docker [--bridge 网桥 \| --listen IP] [--port 端口] [--name 名称] [--auth-user 用户] [--auth-pass-stdin\|--auth-pass-file 文件]` | 新增给 Docker 容器 / 局域网使用的 mixed 代理端口：默认绑定 docker0 网桥 IPv4 地址，强制账号密码（未提供密码则自动生成并只显示一次），默认从 23334 起选空闲端口；输出容器代理环境变量、`docker run` / compose 写法与防火墙放行命令。详见 [服务器部署指南](server.md) |
+| `hs-prx port set <端口ID> [--protocol ...] [--listen ...] [--port ...] [--auth-user ...] [--auth-pass-stdin\|--auth-pass-file 文件] [--auth-enabled true\|false]` | 修改端口参数、监听地址与认证 |
 | `hs-prx port bind <端口ID> <节点1,节点2,... \| --all \| --group 分组ID>` | 为端口绑定有序节点队列，或直接绑定分组（自动跟随组内节点排序路由） |
 | `hs-prx port use <端口ID> <节点ID>` | 手动热切端口当前激活节点 |
 | `hs-prx port reorder <端口1,端口2,...>` | 按指定顺序重排代理端口展示与配置顺序 |
@@ -36,25 +43,39 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx dns get\|set [--remote ...] [--fallbacks 列表] [--direct ...] [--optimistic true\|false] [--auto-failover true\|false] [--cache-capacity 8192]` | 读写多厂商加密 DNS、乐观缓存与自动故障切换配置 |
 | `hs-prx dns probe` / `hs-prx dns fastest` | 经当前代理出口并发测速全部候选加密 DNS，或一键优选切换至最快厂商 |
 | `hs-prx update status [--json]` | 查看应用、内核与规则集版本、来源及自动更新配置 |
-| `hs-prx update app [--check]` | 检查或一键在线升级 HS-PRX 应用本体（SHA-256 校验、原地替换并自动重启） |
-| `hs-prx update core [--auto on\|off] [--interval 24]` | 立即更新 `sing-box` 内核或配置独立自动更新 |
+| `hs-prx update app [--check]` | 检查或一键在线升级 HS-PRX 应用本体。tarball / 脚本安装：SHA-256 校验后原地替换并自动重启；**deb / rpm 安装请用 `sudo hs-prx update app`**：下载对应 deb/rpm、按 `SHA256SUMS.txt` 校验并由 dpkg/rpm 安装；容器内禁用（更换镜像） |
+| `hs-prx update core [--auto on\|off] [--interval 24]` | 立即更新内核（`hs-prx-core`）或配置独立自动更新 |
 | `hs-prx update rules [--auto on\|off] [--interval 24]` | 立即更新 `.srs` 规则集或配置独立自动更新 |
 | `hs-prx alerts test [--critical]` | 发送测试提醒（普通系统通知或全节点故障置顶强弹窗） |
 | `hs-prx alerts events [--limit 50] [--json]` | 查看最近故障转移、恢复与更新事件 |
-| `hs-prx daemon install\|uninstall\|status\|logs [--mode serve\|app] [--system]` | 管理开机自启（桌面环境下 `--system` 自动弹出原生系统管理员授权窗口） |
+| `hs-prx daemon install\|uninstall\|status\|logs [--mode serve\|app] [--system] [--memory-max 512M]` | 管理开机自启（桌面环境下 `--system` 自动弹出原生系统管理员授权窗口；`--memory-max` 写入 systemd `MemoryMax=`，仅 Linux）。Linux root 使用 `/etc/hs-prx` 与 `/var/lib/hs-prx` |
+| `hs-prx daemon migrate [--dry-run] [--no-restart] [--json]` | 把 1.10.x 的 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到系统目录（deb/rpm 升级时自动执行；旧目录保留并写 `MIGRATED.txt`） |
+| `hs-prx daemon unit [--system] [--user 用户] [--bin 路径] [--memory-max 512M] [--json]` | 打印将要使用的 systemd 单元（含安全加固配置） |
 | `hs-prx version [--json]` | 查看版本号、构建模式与系统架构 |
+
+**密码与敏感输入**：所有收密码的参数都支持标准输入或文件——`--pass-stdin`、`--pass-file <文件>`（读取第一行）；端口认证为 `--auth-pass-stdin`、`--auth-pass-file`。推荐写法：
+
+```bash
+printf '%s\n' '<密码>' | hs-prx web passwd --pass-stdin
+read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
+```
+
+原 `--pass` / `--auth-pass` / `--web-pass` 仍兼容，但会留在 shell 历史与进程列表中。
 
 ---
 
 ## 二、本地 REST 与 SSE 接口
 
-默认监听 `http://127.0.0.1:23330`。支持 **账号密码登录会话 Cookie（`hs_prx_session`，`HttpOnly; SameSite=Strict`）** 与 **Bearer 令牌（`Authorization: Bearer <令牌>`）** 两种身份验证方式；macOS 默认关闭外部浏览器 Web 管理界面（`api.web_ui_enabled: false`，外部访问返回 `404`，桌面客户端经本机隔离密钥 `hs_prx_desktop` Cookie 正常运行）。所有写接口均强制校验 Host、同源策略及 `Content-Type: application/json`。
+默认监听 `http://127.0.0.1:23330`。支持 **账号密码登录会话 Cookie（`sid`，`HttpOnly; SameSite=Strict`；经 HTTPS 反代时带 `Secure`）** 与 **Bearer 令牌（`Authorization: Bearer <令牌>`）** 两种身份验证方式；macOS 默认关闭外部浏览器 Web 管理界面（`api.web_ui_enabled: false`，外部访问返回 `404`，桌面客户端经本机隔离密钥 Cookie 正常运行）。所有写接口均强制校验 Host、同源策略及 `Content-Type: application/json`。
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /api/auth/info` | 查询当前登录验证模式（是否需登录、Web 管理界面是否开启、是否桌面客户端会话、账号密码/令牌验证状态及用户名） |
-| `POST /api/auth/login` / `POST /api/auth/logout` | 使用账号密码（或令牌）登录签发 `HttpOnly` 会话 Cookie（含单 IP 防暴力破解限流），或退出并吊销当前会话 |
+| `GET /api/auth/info` | 查询当前登录验证模式。**未登录时只返回 `{"auth_required":true,"authenticated":false}`**（不泄露产品名、版本、部署环境、用户名）；登录后返回是否需登录、Web 管理界面是否开启、是否桌面客户端会话、账号密码/令牌验证状态及用户名 |
+| `GET /healthz` | 免登录健康检查，只返回 `ok`；本机发起的请求不校验 Host（容器 `HEALTHCHECK`、systemd 使用） |
+| `POST /api/auth/login` / `POST /api/auth/logout` | 使用账号密码（或令牌）登录签发 `HttpOnly` 会话 Cookie（连续失败 5 次后按来源递增锁定：1 分钟起、翻倍、封顶 15 分钟，只按来源不按账号），或退出并吊销当前会话 |
 | `PUT /api/auth/credentials` | 校验当前密码（或 CLI 令牌）后在线修改 Web 管理账号与密码，并自动使其他浏览器旧会话失效 |
+| `GET /api/web/domains` / `PUT /api/web/domains` | 读取或整体替换经 HTTPS 反向代理访问的对外域名（`{"public_hosts":["prx.example.com"]}`） |
+| `POST /api/web/token/rotate` | 轮换 API 令牌并仅返回一次新令牌；只允许本机（命令行等非外部 Web 客户端）调用，浏览器会话会被拒绝 |
 | `PUT /api/web` | 实时开关外部浏览器 Web 管理界面（`{"enabled":true\|false}`；关闭时自动吊销外部浏览器登录会话，不影响原生桌面端与命令行） |
 | `GET /api/status` | 聚合运行快照（内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、窗口配置、更新状态与告警事件） |
 | `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效） |
@@ -79,8 +100,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `GET /api/health-config` / `PUT /api/health-config` | 读写健康检测与故障转移阈值参数 |
 | `GET /api/alerts` / `PUT /api/alerts` / `POST /api/alerts/test` | 读写告警配置或触发测试通知/弹窗 |
 | `GET /api/alerts/permission` / `POST /api/alerts/request-permission` | 查询原生系统通知权限状态，或弹出 macOS 授权请求 / 直达系统通知设置 |
-| `GET /api/updates` / `PUT /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期 |
-| `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用 |
+| `GET /api/updates` / `PUT /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期。新增字段 `app_update_mode`（`self` 就地升级 / `package` deb·rpm 请在终端执行 `sudo hs-prx update app` / `container` 更换镜像）与 `app_update_hint`（非 `self` 时给出的升级提示文案） |
+| `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用（系统包或容器安装下返回 HTTP 409，`error` 字段即 `app_update_hint` 那句提示，含升级命令：系统包请在终端执行 `sudo hs-prx update app`，容器请更换镜像） |
 | `POST /api/updates/core` / `POST /api/updates/rules` | 立即检查并更新内核或规则集 |
 | `GET /api/daemon/status` | 查询系统级与用户级开机自启综合状态 |
 | `POST /api/daemon/install` / `POST /api/daemon/uninstall` | 安装或卸载开机自启（系统级操作自动弹出原生管理员授权窗口） |

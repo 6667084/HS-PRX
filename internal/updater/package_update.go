@@ -42,12 +42,20 @@ var (
 	}
 )
 
+// Package names produced by scripts/package-linux.sh.
+const (
+	PackageHeadless = "hs-prx"
+	PackageDesktop  = "hs-prx-desktop"
+)
+
 // selectPackageAssetName returns the release asset produced by scripts/package-linux.sh:
-// deb: <pkg>_<ver>_<goarch>.deb, rpm: <pkg>-<ver>-1.<rpmarch>.rpm, where <pkg> is hs-prx
-// (headless) or hs-prx-desktop.
-func selectPackageAssetName(ver, goarch, buildMode string, kind InstallKind) (string, error) {
+// deb: <pkg>_<ver>_<goarch>.deb, rpm: <pkg>-<ver>-1.<rpmarch>.rpm, where <pkg> is the installed
+// package (hs-prx or hs-prx-desktop, see ownerPackage).
+func selectPackageAssetName(ver, goarch, pkg string, kind InstallKind) (string, error) {
 	ver = strings.TrimPrefix(strings.TrimSpace(ver), "v")
-	pkg := packageName(buildMode)
+	if pkg != PackageHeadless && pkg != PackageDesktop {
+		return "", fmt.Errorf("未知的 HS-PRX 软件包名 %q", pkg)
+	}
 	switch kind {
 	case InstallDeb:
 		if goarch != "amd64" && goarch != "arm64" {
@@ -65,19 +73,62 @@ func selectPackageAssetName(ver, goarch, buildMode string, kind InstallKind) (st
 	}
 }
 
-// packageName is the deb/rpm package of a build variant.
-func packageName(buildMode string) string {
-	if buildMode == "desktop" {
-		return "hs-prx-desktop"
+// ownerPackage asks the package database which package owns /usr/bin/hs-prx (hs-prx or
+// hs-prx-desktop). The build mode of the running binary is deliberately not used: over SSH or a
+// sudo without DISPLAY a desktop build reports "headless", and installing the headless package
+// would replace hs-prx-desktop (it conflicts/replaces it). Unknown owners are an error, never a guess.
+func ownerPackage(ctx context.Context, kind InstallKind) (string, error) {
+	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var out []byte
+	var err error
+	switch kind {
+	case InstallDeb:
+		out, err = packageRun(qctx, "dpkg-query", "-S", PackagedExecutable)
+	case InstallRPM:
+		out, err = packageRun(qctx, "rpm", "-qf", "--qf", "%{NAME}\n", PackagedExecutable)
+	default:
+		return "", fmt.Errorf("安装方式 %q 不是系统包", kind)
 	}
-	return "hs-prx"
+	if err != nil {
+		return "", fmt.Errorf("无法从系统包数据库确定 %s 所属的软件包：%v（%s）", PackagedExecutable, err, tailText(string(out), 300))
+	}
+	var found []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "diversion by") {
+			continue
+		}
+		names := line
+		if kind == InstallDeb {
+			// "hs-prx-desktop: /usr/bin/hs-prx" (optionally "pkg:arch", several packages comma-separated)
+			i := strings.Index(line, ": ")
+			if i < 0 {
+				continue
+			}
+			names = line[:i]
+		}
+		for _, name := range strings.Split(names, ",") {
+			name = strings.TrimSpace(name)
+			if j := strings.IndexByte(name, ':'); j > 0 {
+				name = name[:j]
+			}
+			if name != "" {
+				found = append(found, name)
+			}
+		}
+	}
+	if len(found) == 1 && (found[0] == PackageHeadless || found[0] == PackageDesktop) {
+		return found[0], nil
+	}
+	return "", fmt.Errorf("%s 的所属软件包无法识别（查询结果：%q），为避免装错变体已停止升级", PackagedExecutable, strings.TrimSpace(string(out)))
 }
 
 // effectivePackageVersion is the version an upgrade decision is based on for deb/rpm installs:
 // the lower of the running binary's version and the version recorded by the package manager.
-func effectivePackageVersion(ctx context.Context, kind InstallKind, buildMode, binaryVer string) string {
+func effectivePackageVersion(ctx context.Context, kind InstallKind, pkg, binaryVer string) string {
 	v := binaryVer
-	if pkgVer := installedPackageVersion(ctx, kind, packageName(buildMode)); pkgVer != "" {
+	if pkgVer := installedPackageVersion(ctx, kind, pkg); pkgVer != "" {
 		if v == "" || singbox.CompareVersions(pkgVer, v) < 0 {
 			v = pkgVer
 		}
@@ -140,7 +191,6 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 	m.state.AppError = ""
 	apiURL := m.appReleaseAPIURL
 	curVer := m.appCurrentVersion
-	buildMode := m.appBuildMode
 	m.mu.Unlock()
 
 	succeeded := false
@@ -177,7 +227,11 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 	// The package database is the source of truth: an installation whose binary was replaced in
 	// place by an older in-app upgrade still reports the old package version and gets repaired
 	// (unit file, directories, file list) by installing the current package.
-	installedVer := effectivePackageVersion(ctx, kind, buildMode, curVer)
+	pkg, err := ownerPackage(ctx, kind)
+	if err != nil {
+		return fail(err)
+	}
+	installedVer := effectivePackageVersion(ctx, kind, pkg, curVer)
 	if installedVer != "" && singbox.CompareVersions(installedVer, latest) >= 0 {
 		m.mu.Lock()
 		m.state.AppHasUpdate = false
@@ -192,7 +246,7 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 		}, nil
 	}
 
-	assetName, err := selectPackageAssetName(latest, packageGOARCH, buildMode, kind)
+	assetName, err := selectPackageAssetName(latest, packageGOARCH, pkg, kind)
 	if err != nil {
 		return fail(err)
 	}

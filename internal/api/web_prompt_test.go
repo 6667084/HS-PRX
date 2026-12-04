@@ -289,8 +289,9 @@ func TestUpdateGuideByDeployEnvAndDockerGuard(t *testing.T) {
 		}
 	})
 
-	// Auth-protected Web UI: unauthenticated GET /update-guide redirects to login gate.
-	t.Run("auth_protected_redirect", func(t *testing.T) {
+	// Auth-protected Web UI: unauthenticated GET /update-guide gets the neutral sign-in page
+	// (like every other page), never the deployment-specific guide.
+	t.Run("auth_protected_login_page", func(t *testing.T) {
 		t.Setenv("HS_PRX_DEPLOY_ENV", app.DeployEnvDocker)
 		_, err := eng.UpdateConfig(context.Background(), func(c *config.Config) error {
 			c.API.WebUsername = "admin"
@@ -310,10 +311,16 @@ func TestUpdateGuideByDeployEnvAndDockerGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
+		raw, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusFound {
-			t.Fatalf("expected 302 redirect for unauthenticated /update-guide, got %d", resp.StatusCode)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" ||
+			!strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+			t.Fatalf("expected the no-store sign-in page for unauthenticated /update-guide, got %d %v", resp.StatusCode, resp.Header)
+		}
+		for _, leak := range []string{"Docker / 容器部署", "docker compose pull", "HS-PRX", "hs-prx"} {
+			if strings.Contains(string(raw), leak) {
+				t.Fatalf("unauthenticated /update-guide leaks %q", leak)
+			}
 		}
 	})
 }

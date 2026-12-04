@@ -5568,7 +5568,7 @@ document.getElementById('routeQuickSeg').addEventListener('click', e => {
 
 function showWebAuthModal() {
   const hasExisting = !!(status && status.web_auth_enabled);
-  const curUser = (status && status.web_username) || 'admin';
+  const curUser = (status && status.web_username) || '';
   openModal(hasExisting ? '修改管理账号与密码' : '设置管理账号与密码', `
     <form id="webAuthForm" class="stack-sm">
       <div class="small muted">开启账号密码验证后，通过浏览器访问 Web 管理界面需登录验证；修改密码后其他已登录浏览器将自动失效。</div>

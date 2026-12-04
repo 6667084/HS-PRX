@@ -2,7 +2,7 @@ VERSION ?= 1.11.0
 MACOSX_DEPLOYMENT_TARGET ?= 12.0
 LDFLAGS := -s -w -X github.com/6667084/HS-PRX/internal/app.Version=$(VERSION)
 
-.PHONY: all build build-desktop build-headless build-linux-desktop build-linux-headless app-macos package-macos package-macos-arm64 package-linux-headless package-linux test vet clean
+.PHONY: all build build-desktop build-headless build-linux-desktop build-linux-headless app-macos package-macos package-macos-arm64 package-linux-headless package-linux image image-save image-push test vet clean
 
 all: build
 
@@ -36,6 +36,16 @@ package-linux-headless:
 
 package-linux:
 	VERSION=$(VERSION) MODE=both PACKAGE=1 ./scripts/build-linux.sh
+
+# 容器镜像（scratch）：本机架构加载到本地 / 导出 amd64+arm64 离线镜像包 / 推送多架构到 GHCR
+image:
+	VERSION=$(VERSION) ./scripts/build-image.sh
+
+image-save:
+	VERSION=$(VERSION) SAVE=1 ./scripts/build-image.sh
+
+image-push:
+	VERSION=$(VERSION) PUSH=1 ./scripts/build-image.sh
 
 test:
 	go test -race -v ./...

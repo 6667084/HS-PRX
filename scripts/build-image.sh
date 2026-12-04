@@ -351,6 +351,9 @@ if [ "$SAVE" = "1" ]; then
     if [ "$PUSH" = "1" ]; then
       # 按本次推送的摘要拉取，避免同一版本标签被并发运行覆盖后导出到别的构建。
       echo "从仓库拉取 linux/${arch} 镜像（${PUSHED_DIGEST}）并导出..."
+      # 上一个架构已导出完毕：先删掉本地同一清单摘要的引用与版本标签，否则经典镜像存储会报
+      # "cannot overwrite digest"，无法在同一摘要下拉取另一个架构。
+      docker image rm -f "${IMAGE}@${PUSHED_DIGEST}" "${IMAGE}:${VERSION}" >/dev/null 2>&1 || true
       docker pull --platform "linux/${arch}" "${IMAGE}@${PUSHED_DIGEST}"
       docker tag "${IMAGE}@${PUSHED_DIGEST}" "${IMAGE}:${VERSION}"
     else

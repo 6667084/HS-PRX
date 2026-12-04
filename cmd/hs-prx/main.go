@@ -2180,6 +2180,9 @@ func cmdUpdateAppViaPackage(ctx *cliContext) int {
 		return fail(err)
 	}
 	upd := updater.NewManager(ctx.paths, func() config.Config { return cfg })
+	// The package to download (hs-prx vs hs-prx-desktop) is taken from the package database by the
+	// updater, not from the build mode: over SSH / sudo without DISPLAY a desktop build would look
+	// headless here.
 	buildMode := "headless"
 	if desktop.Supported() {
 		buildMode = "desktop"

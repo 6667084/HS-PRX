@@ -1,0 +1,427 @@
+# 服务器部署指南
+
+本文面向在 Linux 服务器（云主机、软路由、NAS、树莓派）或常开的 Mac 上运行 HS-PRX 的用户，覆盖三种部署方式、Web 管理界面的安全访问（SSH 隧道与 HTTPS 反向代理）、容器代理端口、自检、备份迁移以及从 1.10.x 升级的注意事项。
+
+> 文中所有域名、用户名、密码、节点链接均为占位值（`prx.example.com`、`<你的域名>`、`<用户>`、`<密码>`、`anytls://<节点链接>`），请替换为你自己的值，不要把真实凭据写进脚本或提交到仓库。
+
+---
+
+## 一、三种装法怎么选
+
+| | **deb / rpm 系统包** | **一键脚本 `scripts/install.sh`** | **Docker 容器** |
+|---|---|---|---|
+| 适用场景 | Debian / Ubuntu / RHEL 系长期运行的服务器，希望由 `apt` / `dnf` 统一管理 | 发行版不便装包、Alpine / Arch 等、想要最快上手、macOS 命令行安装 | 已用 Docker 管理服务、希望隔离与最小权限、需要快速迁移 / 回滚 |
+| 安装包 | `hs-prx_<版本>_<amd64\|arm64>.deb`、`hs-prx-<版本>-1.<x86_64\|aarch64>.rpm` | 脚本自动下载对应架构压缩包并校验 `SHA256SUMS.txt` | `ghcr.io/6667084/hs-prx:<版本>`（scratch 镜像，非 root 用户 65532，只读根文件系统） |
+| 配置目录 | `/etc/hs-prx`（权限 0700，`config.json` 为 0600） | Linux 以 root 运行时同系统包使用 `/etc/hs-prx`；普通用户为 `~/.config/hs-prx`（以 `hs-prx daemon status` 显示为准） | 命名卷 `/data` |
+| 数据目录 | `/var/lib/hs-prx` | root 为 `/var/lib/hs-prx`；普通用户为 `~/.local/share/hs-prx`；macOS 为 `~/Library/Application Support/hs-prx` | 同一命名卷 `/data` |
+| 开机自启 | `sudo systemctl enable --now hs-prx`（装包后即可用，单元带安全加固） | 脚本自动注册 systemd 服务 | `restart: unless-stopped` |
+| 升级方式 | 终端执行 `sudo hs-prx update app`（下载 deb/rpm、校验 SHA-256、由 dpkg/rpm 安装） | Web「一键升级」或 `hs-prx update app`（就地替换并重启） | 换镜像：`docker compose pull && docker compose up -d`（容器内应用自升级已禁用；内核与规则集更新写入数据卷） |
+| 回滚 | 安装旧版本包（见第八节关于配置兼容的说明） | 重新运行脚本安装旧版本 | 指回旧镜像标签 |
+
+选择建议：
+
+- **Linux 服务器首选 deb/rpm**：开箱即用、与系统包管理一致、systemd 加固单元默认开启。
+- **已有 Docker 体系 / 想隔离**：选容器，Linux 服务器默认用 host 网络（`compose.yml`）。
+- **macOS 常开机器**：桌面版见 [桌面应用说明](desktop.md)；Docker Desktop / OrbStack 请使用 `compose.bridge.yml`。
+- **没有合适包 / 临时试用**：一键脚本。
+
+---
+
+## 二、安装步骤
+
+### 方式 A：deb / rpm 系统包
+
+先在 [GitHub Releases](https://github.com/6667084/HS-PRX/releases/latest) 下载对应架构的安装包与 `SHA256SUMS.txt`，校验后安装：
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+
+# Debian / Ubuntu
+sudo apt install ./hs-prx_1.11.0_amd64.deb        # ARM64 换成 arm64.deb
+
+# Fedora / RHEL / Rocky / Alma
+sudo dnf install ./hs-prx-1.11.0-1.x86_64.rpm     # ARM64 换成 aarch64.rpm
+
+# 启动并设置开机自启
+sudo systemctl enable --now hs-prx
+sudo hs-prx doctor
+```
+
+要点：
+
+- 系统级服务固定使用 `/etc/hs-prx`（配置）与 `/var/lib/hs-prx`（数据），单元里显式设置了 `HS_PRX_CONFIG_DIR` 与 `HS_PRX_DATA_DIR`，不再依赖 `HOME`。
+- 用 root 在终端直接运行 `hs-prx ...` 会自动使用同一份配置，无需额外环境变量。
+- 内置内核文件为 `/usr/lib/hs-prx/hs-prx-core`，随包自带，无需先联网下载。
+- 单元带有安全加固（`NoNewPrivileges`、`ProtectSystem=strict`、`ProtectHome`、`PrivateTmp`、`ProtectKernel*`、`RestrictAddressFamilies` 等），可用 `hs-prx daemon unit --system` 查看完整单元。
+- 限制内存：`sudo hs-prx daemon install --system --memory-max 512M`，或 `sudo systemctl edit hs-prx` 写入 drop-in：
+
+  ```ini
+  [Service]
+  MemoryMax=512M
+  ```
+
+- 由于加固，Web 界面里的「安装 / 卸载开机自启」会提示改在终端执行 systemctl；Web「一键升级」也会提示在终端执行 `sudo hs-prx update app`。
+
+导入节点（节点链接为占位示例）：
+
+```bash
+sudo hs-prx node import "anytls://<节点链接>" --bind ep-default
+sudo hs-prx node probe
+curl -x http://127.0.0.1:23333 https://api.ipify.org
+```
+
+### 方式 B：一键脚本
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.sh | sh
+```
+
+脚本自动识别发行版并补齐依赖、下载并校验安装包、注册 systemd 服务，结束时自动运行 `hs-prx doctor`。脚本安装的单元与升级方式（就地自升级）保持原样。
+
+TODO（待补充）：安装脚本 1.11.0 新参数（`--web-domain`、`--web-listen`、`--web-pass-file`、环境变量 `HS_PRX_WEB_PASS`、`--open-firewall`）的最终说明与示例，以及「不再静默改防火墙、检测到 1Panel 时提示在面板防火墙放行」的实际输出文案。请以 `scripts/install.sh --help` 为准。
+
+### 方式 C：Docker 容器
+
+官方镜像为 `ghcr.io/6667084/hs-prx:<版本>`：scratch 基础镜像、非 root 用户（65532）、只读根文件系统，所有可写内容都在命名卷 `/data`。
+
+**Linux 服务器（默认推荐，host 网络）**——使用仓库中的 `compose.yml`：
+
+```bash
+docker compose -f compose.yml up -d
+docker exec hs-prx hs-prx status
+# 首次使用：设置 Web 管理密码（只在终端显示一次）
+docker exec -it hs-prx hs-prx web passwd
+# 或同时声明对外域名（见第三节反向代理）
+docker exec -it hs-prx hs-prx web enable --domain prx.example.com
+```
+
+`compose.yml` 的要点：host 网络、Web 与代理端口只监听 `127.0.0.1`、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`mem_limit`、json-file 日志大小限制、命名卷挂载 `/data`、健康检查 `hs-prx healthcheck`（退出码 0 健康 / 1 异常）。
+
+**macOS Docker Desktop / OrbStack，或需要网络隔离**——使用 `compose.bridge.yml`（bridge 网络，只把需要的端口发布到宿主机回环地址）：
+
+```bash
+docker compose -f compose.bridge.yml up -d
+```
+
+**无法拉取 GHCR 的服务器**：Release 附件包含用 `docker save` 导出的镜像包 `hs-prx-image_<版本>_linux_<amd64|arm64>.tar.gz`（已计入 `SHA256SUMS.txt`）：
+
+```bash
+# 在能访问 GitHub 的机器上下载、校验
+sha256sum -c --ignore-missing SHA256SUMS.txt
+# 上传到服务器后加载
+scp hs-prx-image_1.11.0_linux_amd64.tar.gz <用户>@<服务器地址>:~
+ssh <用户>@<服务器地址> 'docker load -i hs-prx-image_1.11.0_linux_amd64.tar.gz'
+```
+
+容器行为说明：
+
+- 容器内应用自升级被禁用（Web 里会提示更换镜像）；内核与规则集的更新写入数据卷，不丢失。
+- 在容器里执行命令：`docker exec hs-prx hs-prx <子命令>`；需要输入密码的命令加 `-it`。
+
+TODO（待补充）：`compose.yml` / `compose.bridge.yml` 的最终文件名、完整内容、端口映射、卷名、环境变量以及镜像标签（由容器相关代理实现后核对）。
+
+---
+
+## 三、Web 管理界面与反向代理
+
+### 3.1 默认只监听本机
+
+`hs-prx web enable` 默认只绑定 `127.0.0.1`（端口默认 23330），并输出 SSH 隧道命令。已有安装升级到 1.11.0 后监听地址不会改变。
+
+```bash
+sudo hs-prx web enable
+```
+
+需要从公网用域名访问时，**推荐 HTTPS 反向代理**；不推荐直接把管理端口暴露到公网（`--listen 0.0.0.0` / `--public` 是明文 HTTP，命令会给出风险提示）。
+
+### 3.2 SSH 隧道（最简单、最安全）
+
+在你自己的电脑上执行（端口以 `hs-prx web info` 显示为准，默认 23330）：
+
+```bash
+ssh -N -L 23330:127.0.0.1:23330 <用户>@<服务器地址>
+```
+
+随后在本机浏览器打开 `http://127.0.0.1:23330`。
+
+### 3.3 声明对外域名，再复制反代片段
+
+流程只有两步：
+
+1. **在服务器上声明域名**（可多次或用逗号分隔）：
+
+   ```bash
+   sudo hs-prx web enable --domain prx.example.com
+   # 或对已启用的 Web 增删域名
+   sudo hs-prx web domain add prx.example.com
+   sudo hs-prx web domain ls
+   sudo hs-prx web domain rm prx.example.com
+   sudo hs-prx web domain clear
+   ```
+
+   声明后命令会直接输出可粘贴的 Nginx、Caddy 片段与 1Panel 操作说明；之后随时可用 `hs-prx web proxy-config [--domain prx.example.com]` 重新打印。
+
+2. **把片段粘贴到你的反向代理里**并启用 HTTPS。
+
+安全模型（与反代相关）：
+
+- 只有声明过的域名并且使用 `https://` 才会被放行，其他主机名一律拒绝（防 DNS 重绑定）；被拒时浏览器看到说明页与修复命令。
+- 经反向代理访问**必须已设置账号密码**，且**必须通过 HTTPS 登录**；HTTPS 反代下会话 Cookie 带 `Secure`。
+- 只在对端是本机回环时才信任 `X-Forwarded-For` / `X-Forwarded-Proto`；登录限流按真实来源计算。
+- 前面再套一层站点 Basic 认证也兼容（`Authorization: Basic` 不影响会话登录）。
+
+> 界面依赖 SSE 长连接推送实时状态，反向代理**必须**：`proxy_buffering off`、`proxy_read_timeout 3600s`、`proxy_http_version 1.1`，并传递 `Host $host`、`X-Forwarded-For`、`X-Forwarded-Proto`。缺少这些设置会出现页面能打开但数据不刷新、频繁断线。
+
+**Nginx**（`hs-prx web proxy-config` 输出的片段，证书路径按实际调整）：
+
+```nginx
+server {
+    listen 80;
+    server_name prx.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name prx.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/prx.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/prx.example.com/privkey.pem;
+
+    client_max_body_size 8m;
+
+    location / {
+        proxy_pass http://127.0.0.1:23330;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+```
+
+**Caddy**（自动申请并续期证书，自动传递 `Host` 与 `X-Forwarded-*`）：
+
+```caddyfile
+prx.example.com {
+    reverse_proxy 127.0.0.1:23330 {
+        flush_interval -1
+    }
+}
+```
+
+**1Panel**：
+
+1. 「网站」→「创建网站」→「反向代理」，主域名填 `prx.example.com`，代理地址填 `http://127.0.0.1:23330`。
+2. 进入该网站「HTTPS」页，申请或选择证书并启用 HTTPS，建议开启「HTTP 自动跳转 HTTPS」。
+3. 「反向代理」→「源文」，确认 location 中含 `proxy_http_version 1.1;`、`proxy_buffering off;`、`proxy_read_timeout 3600s;` 以及 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 三个头。
+4. 1Panel 自带的 OpenResty 默认使用 host 网络，可以直接访问 `127.0.0.1`；若你把它改成了桥接网络，`127.0.0.1` 指向容器自身，需改用宿主机可达地址。
+5. 如需再加一层站点 Basic 认证，可在 1Panel 站点里开启，与 HS-PRX 自身登录叠加使用。
+
+### 3.4 账号与密码
+
+- 新安装不再默认 `admin`：交互终端会提示输入账号（回车则随机），非交互时随机生成（形如 `u` 加 7 位字母数字）。已有账号保持不变。
+- 密码只在生成或重置的那一次显示；`hs-prx web info` **不再显示密码和令牌**。忘记密码：`sudo hs-prx web passwd`（生成新密码并显示一次），或自定义：
+
+  ```bash
+  printf '%s\n' '<密码>' | sudo hs-prx web passwd --pass-stdin
+  sudo hs-prx web passwd --pass-file /path/to/secret    # 读取文件第一行
+  # 或交互读取，避免进入历史记录
+  read -rs P && printf '%s\n' "$P" | sudo hs-prx web passwd --pass-stdin
+  ```
+
+- 密码最短 8 位。所有收密码的参数都支持标准输入与文件：`--pass-stdin`、`--pass-file <文件>`；端口认证为 `--auth-pass-stdin`、`--auth-pass-file`。原 `--pass` / `--auth-pass` / `--web-pass` 仍兼容，但会留在 shell 历史与进程列表中，不推荐。
+- Web 界面「设置 → Web 管理界面 → 修改账号 / 密码」可同时修改账号和密码（新密码留空 = 只改账号）。
+- API 令牌：`hs-prx web token [--show|--rotate]`（`web rotate-token` 为兼容别名）。命令行会自己从 0600 的配置文件读取令牌，通常无需亲眼看到它。
+- 登录连续失败 5 次后按来源锁定：1 分钟起、逐次翻倍、封顶 15 分钟；只按来源计、不按账号计，攻击者无法把正常用户锁在外面。
+- 未登录访客只看到中性登录页（不显示产品名、版本、部署环境、用户名）；`/api/auth/info` 未登录只返回 `{"auth_required":true,"authenticated":false}`。
+- 健康检查 `GET /healthz` 免登录，只返回 `ok`；本机发起的请求不校验 Host。
+
+---
+
+## 四、给容器使用的代理端口
+
+宿主机上的其他容器要使用 HS-PRX 代理时，新增一个绑定 docker0 网桥地址、强制账号密码的端口：
+
+```bash
+printf '%s\n' '<密码>' | sudo hs-prx port add --docker --auth-user <用户> --auth-pass-stdin
+sudo hs-prx port ls
+```
+
+TODO（待补充）：`port add --docker` 的最终参数、默认端口与名称、输出示例（由 doctor / 端口相关代理实现后核对）。
+
+然后在容器里设置代理环境变量（地址以 `port ls` 显示的 docker0 网桥地址为准，下面是占位示例）：
+
+```bash
+export HTTP_PROXY="http://<用户>:<密码>@<docker0网桥地址>:<端口>"
+export HTTPS_PROXY="$HTTP_PROXY"
+export ALL_PROXY="socks5h://<用户>:<密码>@<docker0网桥地址>:<端口>"
+export NO_PROXY="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+```
+
+---
+
+## 五、安全建议
+
+- **不要裸奔 `0.0.0.0`**：管理端口与代理端口默认只监听 `127.0.0.1`。确实要对局域网开放代理端口时，务必开启账号密码认证（`--auth-user` + `--auth-pass-stdin`）。
+- 管理界面对外只走 **HTTPS 反向代理** 或 **SSH 隧道**；不要使用 `--public` 的明文 HTTP 暴露到公网。
+- 配置防火墙 / 云安全组，只放行确实需要的端口（例如反代的 80、443）；管理端口 23330 与代理端口无需对公网开放。
+- 使用强密码，不要把密码写入脚本；使用 `--pass-stdin` / `--pass-file`。
+- 配置文件、令牌权限为 0600，请勿把 `/etc/hs-prx`、命名卷内容提交到仓库或公开分享。
+- 需要时限制内存：`--memory-max 512M`（见方式 A）。
+- 定期执行 `sudo hs-prx doctor` 自检。
+
+---
+
+## 六、自检：`hs-prx doctor`
+
+```bash
+sudo hs-prx doctor          # 人类可读
+sudo hs-prx doctor --json   # 结构化输出，便于脚本与智能体
+```
+
+一次检查服务状态、监听端口、Web 管理与对外域名、节点数量与连通性、代理出口、内核来源、安装方式，每一项都给出结论与修复建议；一键脚本结束时会自动运行。`hs-prx healthcheck` 供容器健康检查使用，健康时退出码为 0，否则为 1。
+
+TODO（待补充）：doctor 各检查项的最终名称与示例输出（待 doctor 实现合入后核对）。
+
+---
+
+## 七、备份与迁移
+
+### 7.1 导出 / 导入配置（跨设备、跨安装方式）
+
+```bash
+# 导出全部配置（节点、端口、分流、DNS 等）
+sudo hs-prx config export --scope all -o ~/hs-prx-backup.json
+# 仅导出节点与分组（也可导出为 anytls:// 链接文本）
+sudo hs-prx config export --scope nodes -o ~/hs-prx-nodes.json
+sudo hs-prx config export --scope nodes --format uris -o ~/hs-prx-nodes.txt
+
+# 导入：--scope all|nodes，--mode merge|replace（nodes 默认 merge）；文件参数为 - 时读标准输入
+sudo hs-prx config import --scope all ~/hs-prx-backup.json
+sudo hs-prx config import --scope nodes --mode merge ~/hs-prx-nodes.json
+```
+
+导出文件为 0600 权限，**含节点密码，请妥善保管**。注意：完整导出（`--scope all`）会**清除** Web 密码（哈希）、API 令牌与对外域名声明与内核路径；导入到新环境后需要重新执行 `hs-prx web passwd`、`hs-prx web domain add ...` 等。
+
+### 7.2 直接备份目录（保留全部状态）
+
+```bash
+# deb/rpm 安装：先停服务再打包，保证文件一致
+sudo systemctl stop hs-prx
+sudo tar -czf hs-prx-backup.tar.gz -C / etc/hs-prx var/lib/hs-prx
+sudo systemctl start hs-prx
+```
+
+`/etc/hs-prx/config.json` 已包含密码哈希、令牌与域名，原样恢复即可保留登录凭据。
+
+### 7.3 备份容器命名卷
+
+镜像是 scratch，里面没有 `tar`，请用其他镜像（例如 `busybox`）读取卷：
+
+```bash
+docker compose stop
+docker run --rm -v <卷名>:/data -v "$PWD":/backup busybox tar czf /backup/hs-prx-data.tar.gz -C /data .
+docker compose start
+
+# 恢复到一个空卷
+docker run --rm -v <卷名>:/data -v "$PWD":/backup busybox \
+  sh -c 'tar xzf /backup/hs-prx-data.tar.gz -C /data && chown -R 65532:65532 /data && chmod 700 /data'
+```
+
+卷名可用 `docker volume ls` 确认（compose 项目名会作为前缀）。
+
+---
+
+## 八、从 deb 安装迁移到容器
+
+适用于 deb/rpm 安装想改用容器运行的场景。**整个过程保留原 deb 安装作为回滚手段**。
+
+1. **导出或复制配置**。推荐直接复制 `/etc/hs-prx/config.json`（保留密码哈希、令牌、域名）；也可用 `hs-prx config export --scope all -o ~/hs-prx-backup.json`（需要之后重设 Web 密码与域名）：
+
+   ```bash
+   sudo cp /etc/hs-prx/config.json ~/config.json.bak
+   sudo chown "$USER" ~/config.json.bak && chmod 600 ~/config.json.bak
+   ```
+
+2. **停用并禁用 systemd 服务**（避免与容器争用端口）：
+
+   ```bash
+   sudo systemctl disable --now hs-prx
+   ```
+
+3. **准备卷并放入配置**。容器以非 root 用户 65532 运行，卷内文件属主必须是 65532，目录权限 0700、`config.json` 权限 0600：
+
+   ```bash
+   docker volume create <卷名>
+   docker run --rm -v <卷名>:/data -v ~/config.json.bak:/in/config.json:ro busybox \
+     sh -c 'cp /in/config.json /data/config.json && chown -R 65532:65532 /data && chmod 700 /data && chmod 600 /data/config.json'
+   ```
+
+   TODO（待补充）：容器内配置文件在卷中的确切路径（`/data/config.json` 还是 `/data/config/config.json`）与 compose 中卷名，待容器实现合入后核对。
+
+   此外，原配置里的监听地址与 `Environment=` 之类 systemd 细节不会带入容器；内核与规则集由镜像自带，无需迁移 `/var/lib/hs-prx`。
+
+4. **启动容器**：
+
+   ```bash
+   docker compose -f compose.yml up -d
+   ```
+
+5. **验证**：
+
+   ```bash
+   docker exec hs-prx hs-prx doctor
+   docker exec hs-prx hs-prx status
+   curl -x http://127.0.0.1:23333 https://api.ipify.org
+   ```
+
+6. **回滚**：
+
+   ```bash
+   docker compose down
+   sudo systemctl enable --now hs-prx
+   sudo hs-prx doctor
+   ```
+
+   迁移过程中没有改动 `/etc/hs-prx` 与 `/var/lib/hs-prx`，回滚后即回到迁移前状态；在容器内产生的新配置变更不会同步回来，需要时用 `config export` 取出。
+
+---
+
+## 九、从 1.10.x 升级
+
+1. **deb / rpm**：`sudo apt install ./hs-prx_1.11.0_amd64.deb`（或 `dnf install`）。postinst 会自动把 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到 `/etc/hs-prx`、`/var/lib/hs-prx`（服务在运行则先停、迁移、再自动重启）。旧目录保留作回滚用，并写入 `MIGRATED.txt`。也可手动执行：
+
+   ```bash
+   sudo hs-prx daemon migrate --dry-run   # 只检查
+   sudo hs-prx daemon migrate             # 实际迁移（可加 --json）
+   ```
+
+2. 1.10.x 时为绕过启动失败而加的 drop-in `Environment=HOME=/root` 现在可以删除（若打算回滚到 1.10.x，回滚完成前请保留）。
+3. 一键脚本 / tarball 安装：照常用 Web「一键升级」或 `hs-prx update app`。
+4. 升级后所有人需要**重新登录一次**（会话 Cookie 已改名）。
+5. **降级注意**：1.11.0 起密码以 PBKDF2-SHA256 哈希存储（`api.web_password_hash`），1.11.0 之前的版本读不到哈希，因此在 1.10.x 里无法用 1.11.0 设置的密码登录，`hs-prx web passwd` 也无法解决。降级前请先备份配置；deb 升级时保留的旧目录里是迁移前的配置，回滚到 1.10.x 时可直接使用那份配置。
+
+---
+
+## 十、1.11.0 行为变更
+
+| 变更 | 说明 |
+|---|---|
+| 默认监听改为回环 | `hs-prx web enable` 默认只绑 `127.0.0.1`；对外需显式 `--listen 0.0.0.0` / `--public`（明文 HTTP，有风险提示）或使用域名 + 反向代理。已有安装的监听地址不会因升级而改变 |
+| 安装脚本不再静默改防火墙 | 交互安装时先询问；非交互默认不改，只打印所需命令；可用 `--open-firewall` 明确同意。检测到 1Panel 时提示在面板防火墙里放行 |
+| 密码与令牌不再回显 | 密码只在生成或重置时显示一次，`web info` 不显示密码与令牌；令牌用 `web token --show` 取用 |
+| 新安装不再默认 `admin` | 交互提示输入（回车随机），非交互随机生成；已有账号不变 |
+| 密码哈希存储且最短 8 位 | 以 PBKDF2-SHA256 存储；老配置里的明文密码首次加载时自动迁移；降级注意见第九节 |
+| 内核文件改名 `hs-prx-core` | Linux `/usr/lib/hs-prx/hs-prx-core`，macOS `HS-PRX.app/Contents/MacOS/hs-prx-core`，托管更新位于数据目录 `bin/hs-prx-core`；运行时文件为 `runtime/core.json`、`core.pid`；进程列表不再出现上游名称，旧文件名升级后自动接管改名。上游项目名称与 GPL 许可声明仍保留在 `THIRD_PARTY_NOTICES.txt`，登录后界面里的内核版本信息照常显示 |
+| 系统包使用系统目录并自动迁移 | 配置 `/etc/hs-prx`、数据 `/var/lib/hs-prx`，不再依赖 `HOME`；postinst 自动迁移旧目录 |
+| 系统包升级改用 `sudo hs-prx update app` | 不再就地替换文件，由 dpkg/rpm 安装，包数据库与实际文件保持一致；Web「一键升级」只给出提示 |
+| 会话 Cookie 改名为 `sid` | 升级后需要重新登录一次 |
+| 未登录只见中性登录页 | 不显示产品名、版本、部署环境、用户名；`/api/auth/info` 未登录只返回最小字段 |
+| 新增 | `hs-prx doctor`、`hs-prx healthcheck`、`GET /healthz`、官方容器镜像与 compose、`port add --docker`、`web domain` / `proxy-config` / `token`、`daemon migrate` / `unit` / `--memory-max`、`--pass-stdin` / `--pass-file` |

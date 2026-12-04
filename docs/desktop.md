@@ -5,8 +5,8 @@
 ## 一、macOS 桌面应用（Magpie 风格菜单栏吸附）
 
 ### 1. 系统安装包选择
-- **Apple Silicon M 系列芯片（M1 / M2 / M3 / M4+ · 首选最高效率）**：直接安装纯原生单架构 `HS-PRX-1.10.2-macos-arm64.dmg`（主程序与内置 `sing-box` 均为纯 `arm64`，无 `x86_64` 冗余切片，体积减半、启动与常驻效率最高）。
-- **Intel Mac**：安装纯原生 `HS-PRX-1.10.2-macos-amd64.dmg`。
+- **Apple Silicon M 系列芯片（M1 / M2 / M3 / M4+ · 首选最高效率）**：直接安装纯原生单架构 `HS-PRX-1.11.0-macos-arm64.dmg`（主程序与内置内核均为纯 `arm64`，无 `x86_64` 冗余切片，体积减半、启动与常驻效率最高）。
+- **Intel Mac**：安装纯原生 `HS-PRX-1.11.0-macos-amd64.dmg`。
 - **跨架构 / 一键含命令行**：另提供通用版 `.dmg` 与 `.pkg`（一键安装 `/Applications/HS-PRX.app` 并自动链接 `/usr/local/bin/hs-prx`），详见 [安装与卸载指南](install.md)。
 
 ### 2. 顶部菜单栏吸附与状态栏隐藏（Magpie 风格双视图）
@@ -35,23 +35,24 @@
 
 ## 二、Linux 桌面版与无头服务器版
 
-- **系统安装包**：提供原生 `.deb`（Debian / Ubuntu / Mint）与 `.rpm`（Fedora / RHEL / Rocky / openSUSE），均区分 `hs-prx-desktop`（桌面版）与 `hs-prx`（无头服务器版），内置对应架构 `sing-box` 内核、3 套 `.srs` 规则集与 `systemd` 服务单元。
+- **系统安装包**：提供原生 `.deb`（Debian / Ubuntu / Mint）与 `.rpm`（Fedora / RHEL / Rocky / openSUSE），均区分 `hs-prx-desktop`（桌面版）与 `hs-prx`（无头服务器版），内置对应架构内核、3 套 `.srs` 规则集与 `systemd` 服务单元。
 - **桌面版**：基于 GTK3 + WebKitGTK 4.1，左键点击系统托盘图标可展开/隐藏窗口，右键打开全中文快捷菜单；支持隐藏任务栏图标与托盘图标；在设置页点击 **开机后台自启** 自动调用 `pkexec` 弹出系统 Polkit 授权窗口完成安装。
-- **无头服务器版**：纯静态编译（`CGO_ENABLED=0`），零图形库依赖，通过 `hs-prx serve` 或 `sudo hs-prx daemon install --system` 开机自启；全节点故障告警自动降级为界面红色告警栏、结构化日志、SSE 推送与可选 Webhook。
+- **无头服务器版**：纯静态编译（`CGO_ENABLED=0`），零图形库依赖，通过 `hs-prx serve` 或 `sudo hs-prx daemon install --system` 开机自启（deb/rpm 安装后直接 `sudo systemctl enable --now hs-prx`；容器、反向代理与安全建议见 [服务器部署指南](server.md)）；全节点故障告警自动降级为界面红色告警栏、结构化日志、SSE 推送与可选 Webhook。
 
 ---
 
 ## 三、配置文件与数据目录
 
-- **配置文件**（权限 `0600`，原子写入）：`~/.config/hs-prx/config.json`（可通过环境变量 `HS_PRX_CONFIG_DIR` 覆盖）
+- **配置文件**（权限 `0600`，原子写入）：`~/.config/hs-prx/config.json`（可通过环境变量 `HS_PRX_CONFIG_DIR` 覆盖）；Linux 系统包（deb/rpm）安装的服务固定使用 `/etc/hs-prx/config.json`，root 在终端运行 `hs-prx` 时自动使用同一份配置
 - **数据目录**（已更新的内核、规则集、运行日志）：
   - macOS：`~/Library/Application Support/hs-prx`
-  - Linux：`~/.local/share/hs-prx`（可通过环境变量 `HS_PRX_DATA_DIR` 覆盖）
+  - Linux：`~/.local/share/hs-prx`（可通过环境变量 `HS_PRX_DATA_DIR` 覆盖）；系统服务使用 `/var/lib/hs-prx`
+- **内核文件**：内置内核统一命名为 `hs-prx-core`（macOS 位于 `HS-PRX.app/Contents/MacOS/hs-prx-core`，Linux 位于 `/usr/lib/hs-prx/hs-prx-core`，托管更新位于数据目录 `bin/hs-prx-core`）；运行时文件为 `runtime/core.json` 与 `core.pid`。旧文件名在升级后自动接管改名
 
 ---
 
 ## 四、内置资源与代理通道独立自动更新
 
-- 官方安装包已内置 `sing-box` 内核与 3 套默认 `.srs` 规则集，首次启动零前置下载即可运行。
-- 当节点连通上线后，HS-PRX 自动通过内部代理通道检查更新，并在有新版本时原子写入 `<数据目录>/bin/sing-box` 与 `<数据目录>/rules/*.srs` 后平滑重载。
+- 官方安装包已内置内核与 3 套默认 `.srs` 规则集，首次启动零前置下载即可运行。
+- 当节点连通上线后，HS-PRX 自动通过内部代理通道检查更新，并在有新版本时原子写入 `<数据目录>/bin/hs-prx-core` 与 `<数据目录>/rules/*.srs` 后平滑重载。
 - 内核与规则集在 **设置** 页、命令行及配置文件中各自拥有独立的自动更新开关与更新间隔（小时），也支持配置 `GitHub 更新镜像前缀`。

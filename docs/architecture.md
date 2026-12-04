@@ -19,7 +19,7 @@ HS-PRX 采用单二进制、零第三方 Go 依赖设计，由同一套核心引
 └──────────────┬──────────────────────────┬──────────────────┘
                │ 编译配置 / 进程守护       │ Clash API 热切 + 内部探针通道
 ┌──────────────▼──────────────────────────▼──────────────────┐
-│                     sing-box 内核                          │
+│                内置代理内核（hs-prx-core）                  │
 │  入站监听：23333（混合端口）/ 自定义多端口 / 内部认证探针入站 │
 │  出口选择器：pool-<端口> → [node-1, node-2, node-3]         │
 │  上游出站：AnyTLS 节点池 + direct                           │
@@ -45,7 +45,7 @@ HS-PRX 采用单二进制、零第三方 Go 依赖设计，由同一套核心引
 
 HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠加）：
 
-1. **真实代理延迟（`latency_ms`）**：通过 `sing-box` 内部回环认证探针入站（仅监听 `127.0.0.1` 随机端口 + 运行时随机密码），使用 `auth_user = node-<id>` 将探针请求定向路由到对应 AnyTLS 节点，实际请求探测 URL（默认 `https://www.gstatic.com/generate_204`），测得完整 TLS + AnyTLS + 目标响应的端到端真实延迟。
+1. **真实代理延迟（`latency_ms`）**：通过内核内部回环认证探针入站（仅监听 `127.0.0.1` 随机端口 + 运行时随机密码），使用 `auth_user = node-<id>` 将探针请求定向路由到对应 AnyTLS 节点，实际请求探测 URL（默认 `https://www.gstatic.com/generate_204`），测得完整 TLS + AnyTLS + 目标响应的端到端真实延迟。
 2. **直连 TCP Ping（`tcp_ping_ms`）**：本机直接向节点的 `server:port` 发起 TCP 三次握手，测得纯网络往返延迟；即使代理核心暂未启动或节点密码错误，仍可独立反馈服务器端口是否可达。
 
 > 故障转移健康决策严格以**真实代理延迟**探测结果为准，防止“TCP 端口通但代理认证失败或出网异常”导致的假健康误判。
@@ -59,7 +59,7 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 ### 端口切换、本机断网防误报与自动恢复
 
 1. **本机网络与休眠唤醒防误报**：在记录全部节点失败或触发全节点故障强提醒前，监控器依次执行三层核验——① 本机网卡与内核默认路由快速零流量检测（以及 macOS 原生 `NWPathMonitor` 路径事件）；② `NSWorkspaceWillSleep/DidWake` 系统休眠/唤醒通知与挂钟/单调钟双时钟跳变检测（自动开启唤醒与开机启动宽限期）；③ 绕过任何代理（`Proxy: nil`）并发直连多源公网连通性核验（拒绝 Captive Portal 302 劫持）。若确认为本机未连 Wi-Fi、路由器断网或休眠恢复中，自动将 `host_network.online` 置为 `false`、暂停故障累计并抑制全部节点故障弹窗，恢复联网后自动重测恢复。
-2. **毫秒级故障转移**：当前活跃节点进入 `down` 后，按队列顺序查找下一个可用节点（优先 `healthy`），通过 `sing-box` Clash API `PUT /proxies/pool-<id>` 实时热切，不重启内核、不中断端口连接，并发送**系统通知**。
+2. **毫秒级故障转移**：当前活跃节点进入 `down` 后，按队列顺序查找下一个可用节点（优先 `healthy`），通过内核 Clash API `PUT /proxies/pool-<id>` 实时热切，不重启内核、不中断端口连接，并发送**系统通知**。
 3. **全节点故障强提醒**：仅在本机公网可达且端口绑定的全部节点均处于 `down` 时，标记端口为 `all_down`（同一次故障周期仅弹窗一次，不刷屏），弹出**系统置顶强提醒对话框**（macOS `NSAlert` / `osascript`，Linux `GtkMessageDialog` / `zenity`），并同步推送界面红色告警栏、SSE 事件流、日志与可选 Webhook。
 4. **高优先级自动恢复**：开启 `auto_recover`（默认开启）时，只要队列中更高优先级的节点恢复为 `healthy`，立即自动切回并发送恢复通知。
 
@@ -85,7 +85,7 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
   - **自动故障切换**：后台监控协程每 60 秒经当前活跃 AnyTLS 代理以 RFC 1035 报文探测当前生效远端 DNS；连续 2 次失败即并发探测全部备选厂商，自动平滑切换至最快可用备选并发送系统通知。
 - **代理出口解析效率优化**：
   - **纯 IP 加密端点**：默认 4 家厂商均直接使用 IP 形式 DoH，完全消除引导 DNS 查询往返开销。
-  - **RFC 8767 乐观缓存 + 8192 条大容量缓存**：在 `sing-box` 中默认启用 `optimistic: true` 与 `cache_capacity: 8192`，热域名 0ms 瞬时返回并后台异步续期，避免代理链路下反复产生高 RTT DNS 解析停顿。
+  - **RFC 8767 乐观缓存 + 8192 条大容量缓存**：在内核中默认启用 `optimistic: true` 与 `cache_capacity: 8192`，热域名 0ms 瞬时返回并后台异步续期，避免代理链路下反复产生高 RTT DNS 解析停顿。
   - **经代理并发测速与一键优选**：通过 `POST /api/dns/probe` 与 `POST /api/dns/select-fastest`，在当前代理节点出口视角下实测各家厂商真实 DNS 延迟并选中最优者，匹配不同地区出口节点的最快 Anycast DNS。
   - **按需远端直解**：提供 `resolve_for_ip_rules` 开关——默认开启以保障 `geoip-cn` 精准匹配；若用户追求极致访问速度且主要依赖域名规则，可关闭此项让域名直接交由远端节点出口就近解析，省去一次本地到远端的 DoH 往返。
 - **代理端口 DNS 劫持与兜底拒绝（Fail-Closed）**：默认启用 `hijack_dns`，界面复制 SOCKS5 默认输出 `socks5h://`，未绑定节点的端口与全局兜底路由均为 `reject`。
@@ -102,5 +102,45 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 
 ## 七、内置资源与代理通道独立自动更新
 
-- **首次安装零前置下载**：所有官方安装包均内置对应架构 `sing-box` 二进制与 3 套 `.srs` 规则集；启动时优先在内置版本与用户已更新版本之间自动选择更高有效版本。
-- **代理通道自动升级**：当任意 AnyTLS 节点探测上线后，更新器自动经内部认证代理通道检查更新（无代理且已内置资源时静默等待，不产生离线报错）；`sing-box` 内核经官方 SHA-256 校验及版本可执行验证后原子替换，`.srs` 规则集校验二进制魔数后整批原子更新，两者各自拥有独立的自动更新开关与周期。
+- **首次安装零前置下载**：所有官方安装包均内置对应架构的内核二进制（`hs-prx-core`）与 3 套 `.srs` 规则集；启动时优先在内置版本与用户已更新版本之间自动选择更高有效版本。
+- **代理通道自动升级**：当任意 AnyTLS 节点探测上线后，更新器自动经内部认证代理通道检查更新（无代理且已内置资源时静默等待，不产生离线报错）；内核经官方 SHA-256 校验及版本可执行验证后原子替换，`.srs` 规则集校验二进制魔数后整批原子更新，两者各自拥有独立的自动更新开关与周期。
+
+---
+
+## 八、目录布局、内核文件与运行时文件
+
+| 场景 | 配置目录 | 数据目录 | 内置内核 |
+|---|---|---|---|
+| macOS 桌面版 | `~/.config/hs-prx` | `~/Library/Application Support/hs-prx` | `HS-PRX.app/Contents/MacOS/hs-prx-core` |
+| Linux 桌面 / 普通用户 | `~/.config/hs-prx` | `~/.local/share/hs-prx` | `/usr/lib/hs-prx/hs-prx-core`（系统包）或随安装目录 |
+| Linux deb / rpm 系统服务（及 root 在终端运行） | `/etc/hs-prx` | `/var/lib/hs-prx` | `/usr/lib/hs-prx/hs-prx-core` |
+| Docker 容器 | 命名卷 `/data` | 命名卷 `/data` | 镜像内置 |
+
+- 可用环境变量 `HS_PRX_CONFIG_DIR` / `HS_PRX_DATA_DIR` 覆盖；systemd 系统单元显式设置这两个变量，因此**不再依赖 `HOME`**。Linux 上 root 在终端直接运行 `hs-prx ...` 会自动使用 `/etc/hs-prx` 与 `/var/lib/hs-prx`，与服务使用同一份配置。
+- **内核文件名为 `hs-prx-core`**：托管更新位于数据目录 `bin/hs-prx-core`，运行时生成 `runtime/core.json` 与 `core.pid`；内核进程的 `argv[0]` 固定为 `hs-prx-core`，进程列表里不再出现上游名称。旧文件名（`sing-box`）在升级后自动接管并改名。上游项目名称与 GPL 许可声明仍保留在 `THIRD_PARTY_NOTICES.txt`。
+- 配置文件权限 `0600`，原子写入。
+- 系统服务单元带加固：`NoNewPrivileges`、`ProtectSystem=strict`、`ProtectHome`、`PrivateTmp`、`ProtectKernel*`、`RestrictAddressFamilies` 等；可用 `hs-prx daemon unit --system` 查看，`--memory-max` 写入 `MemoryMax=`。1.10.x 的 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 由 postinst 或 `hs-prx daemon migrate` 迁移到系统目录。
+
+---
+
+## 九、认证与反向代理信任模型
+
+- **三类调用方**：本机桌面客户端（隔离 Cookie）、本机命令行（读取 `0600` 配置里的令牌，以 `Authorization: Bearer` 调用）、外部浏览器（账号密码登录后的 `sid` 会话 Cookie）。
+- **密码存储**：`api.web_password_hash`，PBKDF2-SHA256；老配置里的明文密码首次加载自动迁移；密码最短 8 位。1.11.0 之前的版本读不了哈希，降级前请备份配置。
+- **监听与 Host 校验**：默认监听 `127.0.0.1`。只放行本机与已声明的对外域名（`api.public_hosts`），并要求对外域名使用 `https://`，其他主机名一律拒绝（防 DNS 重绑定），被拒时浏览器看到说明页与修复命令。
+- **反向代理**：经反代到达的请求必须已设置账号密码并通过 HTTPS 登录；只有当对端是本机回环时才信任 `X-Forwarded-For` / `X-Forwarded-Proto`，登录限流据此按真实来源计；HTTPS 反代下会话 Cookie 带 `Secure`。界面依赖 SSE 长连接，反代需关闭缓冲（`proxy_buffering off`）、放宽超时（`proxy_read_timeout 3600s`）、使用 HTTP/1.1。站点层再加 Basic 认证兼容（`Authorization: Basic` 不影响会话登录）。
+- **登录限流**：连续失败 5 次按来源锁定，1 分钟起、逐次翻倍、封顶 15 分钟；只按来源不按账号。
+- **未登录最小暴露**：未登录访客只看到中性登录页，`/api/auth/info` 只返回 `{"auth_required":true,"authenticated":false}`；`GET /healthz` 免登录只返回 `ok`。
+- **令牌**：只在服务器本地通过 `hs-prx web token` 管理；`POST /api/web/token/rotate` 不接受外部浏览器会话。
+
+---
+
+## 十、安装方式与升级路径
+
+| 安装方式 | 单元 / 进程 | 应用升级 | 内核与规则更新 |
+|---|---|---|---|
+| macOS 应用 / tarball / 一键脚本 | LaunchDaemon / LaunchAgent / systemd（脚本沿用原单元） | Web「一键升级」或 `hs-prx update app`：SHA-256 校验、原地原子替换并自动重启（`app_update_mode=self`） | 数据目录，经代理通道自动更新 |
+| Linux deb / rpm | 加固的系统级单元 | `sudo hs-prx update app`：下载对应 deb/rpm，按 `SHA256SUMS.txt` 校验后由 dpkg/rpm 安装，保持包数据库一致（`app_update_mode=package`，Web 只给提示） | `/var/lib/hs-prx` |
+| Docker 容器 | 容器内运行 hs-prx，健康检查 `hs-prx healthcheck` | 更换镜像（`app_update_mode=container`，容器内自升级禁用） | 写入数据卷 `/data`；无 glibc 加载器时选用静态 musl 内核资产 |
+
+`GET /api/updates` 的 `app_update_mode` 与 `app_update_hint` 字段告知前端当前应显示哪种升级入口与提示文案。

@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# 构建 HS-PRX 容器镜像（scratch）。
+#
+#   ./scripts/build-image.sh                    # 本机 Docker 架构：构建并加载到本地 Docker
+#   ARCHS=amd64 ./scripts/build-image.sh        # 指定单个架构加载到本地
+#   SAVE=1 ./scripts/build-image.sh             # amd64 + arm64：各自另存为离线镜像包（可 docker load）
+#   PUSH=1 ./scripts/build-image.sh             # 推送 amd64 + arm64 多架构镜像到 GHCR（需先 docker login ghcr.io）
+#   PUSH=1 SAVE=1 ./scripts/build-image.sh      # 先推送，再从仓库逐架构拉回另存（镜像包与 GHCR 完全一致）
+#
+# 环境变量：
+#   VERSION          镜像版本（默认读取 Makefile 的 VERSION）
+#   ARCHS            架构列表，空格或逗号分隔（默认本机 Docker 架构；SAVE=1 / PUSH=1 时为 "amd64 arm64"）
+#   IMAGE            镜像名（默认 ghcr.io/6667084/hs-prx，必须全小写）
+#   LATEST=0         PUSH=1 时不更新 latest 标签（默认同时推送 <version> 与 latest）
+#   REBUILD=1        忽略已有的 dist/linux-headless-<arch>/，强制重新编译
+#   SINGBOX_VERSION  内置内核版本（默认取 dist/linux-headless-<arch>/THIRD_PARTY_NOTICES.txt 中记录的版本）
+#   CERTS_IMAGE      提供 CA 证书包的基础镜像（默认 alpine:3.22，拉不到 Docker Hub 时换成镜像站地址）
+#
+# 输入：scripts/build-linux.sh 产出的 dist/linux-headless-<arch>/（hs-prx、rules/、THIRD_PARTY_NOTICES.txt），
+# 不存在或版本不符时自动以 MODE=headless 构建。
+# 内核：官方默认 Linux 包是 glibc 动态链接，scratch 里无法执行；镜像改用同版本官方 musl 静态包
+# （sing-box-<ver>-linux-<arch>-musl.tar.gz，按 SHA-256 校验），以 hs-prx-core 之名放进镜像。
+# 输出：SAVE=1 时为 dist/hs-prx-image_<version>_linux_<arch>.tar.gz。
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DIST_DIR="$ROOT_DIR/dist" # 固定为仓库内 dist/：Dockerfile 与 .dockerignore 按此路径取文件
+CACHE_DIR="${CACHE_DIR:-$ROOT_DIR/.cache/bundled-assets}"
+VERSION="${VERSION:-$(sed -n 's/^VERSION[[:space:]]*?=[[:space:]]*//p' "$ROOT_DIR/Makefile" | head -n 1)}"
+IMAGE="${IMAGE:-ghcr.io/6667084/hs-prx}"
+SAVE="${SAVE:-0}"
+PUSH="${PUSH:-0}"
+LATEST="${LATEST:-1}"
+REBUILD="${REBUILD:-0}"
+CERTS_IMAGE="${CERTS_IMAGE:-alpine:3.22}"
+
+die() {
+  echo "错误：$*" >&2
+  exit 1
+}
+
+[ -n "$VERSION" ] || die "无法确定版本号，请设置 VERSION"
+case "$VERSION" in
+  *[!0-9A-Za-z.+-]*) die "版本号含非法字符：$VERSION" ;;
+esac
+case "$IMAGE" in
+  *[A-Z]*) die "镜像名必须全小写：$IMAGE" ;;
+esac
+docker buildx version >/dev/null 2>&1 || die "需要 Docker 与 buildx 插件"
+
+if [ -z "${ARCHS:-}" ]; then
+  if [ "$SAVE" = "1" ] || [ "$PUSH" = "1" ]; then
+    ARCHS="amd64 arm64"
+  else
+    ARCHS="$(docker version --format '{{.Server.Arch}}')"
+  fi
+fi
+read -r -a ARCH_LIST <<< "${ARCHS//,/ }"
+[ "${#ARCH_LIST[@]}" -gt 0 ] || die "ARCHS 为空"
+for arch in "${ARCH_LIST[@]}"; do
+  case "$arch" in
+    amd64|arm64) ;;
+    *) die "不支持的架构：${arch}（仅 amd64 / arm64）" ;;
+  esac
+done
+if [ "$SAVE" != "1" ] && [ "$PUSH" != "1" ] && [ "${#ARCH_LIST[@]}" -ne 1 ]; then
+  die "加载到本地 Docker 一次只能是一个架构；多架构请配合 SAVE=1 或 PUSH=1"
+fi
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# 官方 musl 静态包的 SHA-256（与 GitHub Release 资产的 digest 一致）。
+expected_musl_sha256() {
+  case "$1-$2" in
+    1.14.6-amd64) echo "002ddb6a750f9de0b4d3b6bfc57e4df1e94a14462754e9f3475ed3d2df95f0ab" ;;
+    1.14.6-arm64) echo "60c04cc75eabc33a5fa4ca48ec2a73b6276be7e2d295615cc16f516efaec0f8a" ;;
+    *) echo "" ;;
+  esac
+}
+
+# 未内置校验值的版本：从 GitHub Release API 读取官方 digest（需要 jq）。
+github_asset_sha256() {
+  local ver="$1" asset="$2"
+  command -v jq >/dev/null 2>&1 || return 1
+  local auth=()
+  if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
+    auth=(-H "Authorization: Bearer ${GITHUB_TOKEN:-$GH_TOKEN}")
+  fi
+  curl -fsSL "${auth[@]}" "https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${ver}" \
+    | jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .digest // empty' \
+    | sed -n 's/^sha256://p'
+}
+
+# 下载并校验官方 musl 静态内核，输出解包后的可执行文件路径。
+fetch_static_core() {
+  local ver="$1" arch="$2"
+  local asset="sing-box-${ver}-linux-${arch}-musl.tar.gz"
+  local archive="$CACHE_DIR/$asset"
+  local want
+  want="$(expected_musl_sha256 "$ver" "$arch")"
+  if [ -z "$want" ]; then
+    want="$(github_asset_sha256 "$ver" "$asset" || true)"
+  fi
+  [ -n "$want" ] || die "无法确定 $asset 的 SHA-256（脚本未内置该版本校验值，且无法通过 jq 读取官方 digest）"
+
+  mkdir -p "$CACHE_DIR"
+  if [ ! -f "$archive" ] || [ "$(sha256_of "$archive")" != "$want" ]; then
+    echo "下载官方静态内核 $asset ..." >&2
+    rm -f "$archive.tmp"
+    curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 300 \
+      "https://github.com/SagerNet/sing-box/releases/download/v${ver}/${asset}" -o "$archive.tmp"
+    local got
+    got="$(sha256_of "$archive.tmp")"
+    if [ "$got" != "$want" ]; then
+      rm -f "$archive.tmp"
+      die "${asset} SHA-256 校验失败（实得 ${got}，期望 ${want}）"
+    fi
+    mv "$archive.tmp" "$archive"
+  fi
+
+  local out="$CACHE_DIR/static-core-${ver}-${arch}"
+  rm -rf "$out"
+  mkdir -p "$out"
+  tar -xzf "$archive" -C "$out"
+  local bin
+  bin="$(find "$out" -type f -name sing-box | head -n 1)"
+  [ -n "$bin" ] || die "$asset 中没有 sing-box 可执行文件"
+  if command -v file >/dev/null 2>&1 && ! file -b "$bin" | grep -q 'statically linked'; then
+    die "$asset 中的内核不是静态链接，无法在 scratch 镜像中运行"
+  fi
+  echo "$bin"
+}
+
+# 读取 Go 二进制里 -X ...app.Version= 注入的版本（无法读取时输出空）。
+binary_version() {
+  command -v go >/dev/null 2>&1 || return 0
+  go version -m "$1" 2>/dev/null | sed -n 's/.*internal\/app\.Version=\([^ "]*\).*/\1/p' | head -n 1
+}
+
+# ---- 准备构建上下文 dist/image-context/ ----
+CONTEXT_DIR="$DIST_DIR/image-context"
+rm -rf "$CONTEXT_DIR"
+mkdir -p "$CONTEXT_DIR/data-root/data"
+chmod 0700 "$CONTEXT_DIR/data-root/data"
+
+for arch in "${ARCH_LIST[@]}"; do
+  src="$DIST_DIR/linux-headless-${arch}"
+  need_build=0
+  if [ "$REBUILD" = "1" ] || [ ! -x "$src/hs-prx" ] || [ ! -f "$src/THIRD_PARTY_NOTICES.txt" ]; then
+    need_build=1
+  else
+    have_ver="$(binary_version "$src/hs-prx")"
+    if [ -n "$have_ver" ] && [ "$have_ver" != "$VERSION" ]; then
+      echo "$src/hs-prx 的版本是 ${have_ver}，与 ${VERSION} 不符，重新构建..."
+      need_build=1
+    fi
+  fi
+  if [ "$need_build" = "1" ]; then
+    echo "构建 linux/${arch} 无头版（dist/linux-headless-${arch}/）..."
+    VERSION="$VERSION" MODE=headless GOARCH="$arch" DIST_DIR="$DIST_DIR" "$ROOT_DIR/scripts/build-linux.sh"
+  fi
+  if command -v file >/dev/null 2>&1 && ! file -b "$src/hs-prx" | grep -q 'statically linked'; then
+    die "$src/hs-prx 不是静态链接（需要 CGO_ENABLED=0 的无头版）"
+  fi
+  if ! ls "$src/rules/"*.srs >/dev/null 2>&1 || [ ! -f "$src/THIRD_PARTY_NOTICES.txt" ]; then
+    die "$src 缺少内置规则集或 THIRD_PARTY_NOTICES.txt，请不要用 BUNDLE_ASSETS=0 构建"
+  fi
+
+  sb_ver="${SINGBOX_VERSION:-$(sed -n 's/^[[:space:]]*1\. sing-box v\([0-9][0-9.]*\).*/\1/p' "$src/THIRD_PARTY_NOTICES.txt" | head -n 1)}"
+  [ -n "$sb_ver" ] || die "无法从 $src/THIRD_PARTY_NOTICES.txt 读出内核版本，请设置 SINGBOX_VERSION"
+  core="$(fetch_static_core "$sb_ver" "$arch")"
+
+  root="$CONTEXT_DIR/linux-${arch}"
+  mkdir -p "$root/usr/bin" "$root/usr/lib/hs-prx" "$root/usr/share/hs-prx/rules" "$root/usr/share/doc/hs-prx"
+  install -m 0755 "$src/hs-prx" "$root/usr/bin/hs-prx"
+  install -m 0755 "$core" "$root/usr/lib/hs-prx/hs-prx-core"
+  install -m 0644 "$src/rules/"*.srs "$root/usr/share/hs-prx/rules/"
+  install -m 0644 "$src/THIRD_PARTY_NOTICES.txt" "$root/usr/share/doc/hs-prx/THIRD_PARTY_NOTICES.txt"
+  core_license="$(dirname "$core")/LICENSE"
+  if [ -f "$core_license" ]; then
+    install -m 0644 "$core_license" "$root/usr/share/doc/hs-prx/LICENSE.hs-prx-core"
+  fi
+  echo "已准备 linux/${arch} 镜像内容（内核：sing-box v${sb_ver} 官方静态版）"
+done
+
+build() {
+  # 关闭 provenance / SBOM 附加清单：每个平台就是普通镜像，docker save / load 与旧版 Docker 都能直接用。
+  docker buildx build \
+    --file "$ROOT_DIR/Dockerfile" \
+    --build-arg "VERSION=$VERSION" \
+    --build-arg "CERTS_IMAGE=$CERTS_IMAGE" \
+    --provenance=false --sbom=false \
+    "$@" "$ROOT_DIR"
+}
+
+check_local_arch() {
+  local want="$1" got
+  got="$(docker image inspect --format '{{.Architecture}}' "${IMAGE}:${VERSION}")"
+  [ "$got" = "$want" ] || die "本地镜像 ${IMAGE}:${VERSION} 的架构为 ${got}，期望 ${want}"
+}
+
+save_archive() {
+  local arch="$1"
+  local out="$DIST_DIR/hs-prx-image_${VERSION}_linux_${arch}.tar.gz"
+  local platform_args=()
+  # containerd 镜像存储下同一标签可能关联多个平台，新版 docker save 支持只导出指定平台。
+  if docker save --help 2>/dev/null | grep -q -- '--platform'; then
+    platform_args=(--platform "linux/${arch}")
+  fi
+  docker save "${platform_args[@]}" "${IMAGE}:${VERSION}" | gzip -9 > "$out.tmp"
+  mv "$out.tmp" "$out"
+  echo "已导出：${out}（$(du -h "$out" | awk '{print $1}')）"
+}
+
+# 本机架构排在最后：多架构导出结束后，本地标签指向能直接运行的镜像。
+host_arch="$(docker version --format '{{.Server.Arch}}' 2>/dev/null || true)"
+ORDERED=()
+for arch in "${ARCH_LIST[@]}"; do
+  [ "$arch" = "$host_arch" ] || ORDERED+=("$arch")
+done
+for arch in "${ARCH_LIST[@]}"; do
+  [ "$arch" != "$host_arch" ] || ORDERED+=("$arch")
+done
+
+if [ "$PUSH" = "1" ]; then
+  platforms=""
+  for arch in "${ARCH_LIST[@]}"; do
+    platforms="${platforms:+$platforms,}linux/${arch}"
+  done
+  tags=(--tag "${IMAGE}:${VERSION}")
+  tag_note=""
+  if [ "$LATEST" = "1" ]; then
+    tags+=(--tag "${IMAGE}:latest")
+    tag_note=" 与 latest"
+  fi
+  echo "推送 ${IMAGE}:${VERSION}${tag_note}（${platforms}）..."
+  build --platform "$platforms" --push "${tags[@]}"
+fi
+
+if [ "$SAVE" = "1" ]; then
+  for arch in "${ORDERED[@]}"; do
+    if [ "$PUSH" = "1" ]; then
+      echo "从仓库拉取 linux/${arch} 镜像并导出..."
+      docker pull --platform "linux/${arch}" "${IMAGE}:${VERSION}"
+    else
+      echo "构建 linux/${arch} 镜像并导出..."
+      build --platform "linux/${arch}" --load --tag "${IMAGE}:${VERSION}"
+    fi
+    check_local_arch "$arch"
+    save_archive "$arch"
+  done
+fi
+
+if [ "$SAVE" != "1" ] && [ "$PUSH" != "1" ]; then
+  arch="${ARCH_LIST[0]}"
+  build --platform "linux/${arch}" --load --tag "${IMAGE}:${VERSION}"
+  check_local_arch "$arch"
+  echo "已加载到本地 Docker：${IMAGE}:${VERSION}（linux/${arch}）"
+fi

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/6667084/HS-PRX/internal/config"
 )
@@ -22,7 +23,22 @@ const (
 	MacOSUserLabel   = "io.hsprx.tray"
 	macosLabel       = MacOSSystemLabel
 	linuxUnit        = "hs-prx.service"
+
+	linuxSystemUnitDir = "/etc/systemd/system"
+	// PackagedBinaryPath is where the deb/rpm packages install the executable.
+	PackagedBinaryPath = "/usr/bin/hs-prx"
 )
+
+// packagedSystemUnitPaths lists where deb/rpm packages ship the system unit (vendor unit dirs).
+var packagedSystemUnitPaths = []string{
+	"/usr/lib/systemd/system/" + linuxUnit,
+	"/lib/systemd/system/" + linuxUnit,
+}
+
+// systemctlRun executes systemctl (test hook).
+var systemctlRun = func(args ...string) ([]byte, error) {
+	return exec.Command("systemctl", args...).CombinedOutput()
+}
 
 func macosLabelFor(system bool) string {
 	if system {
@@ -48,6 +64,8 @@ type InstallOptions struct {
 	Mode   string // "serve" (default) | "app" (desktop tray minimized on login)
 	System bool   // Install system-wide LaunchDaemon (/Library/LaunchDaemons) or systemd (/etc/systemd/system)
 	User   string // Target non-root user for system-wide daemon so config/data paths & permissions stay aligned
+	// MemoryMax is an optional systemd MemoryMax= value (e.g. "512M", "1G", "80%"); Linux only.
+	MemoryMax string
 }
 
 type Info struct {
@@ -112,7 +130,33 @@ func WebSystemManageable() bool {
 		return false
 	}
 	st, err := os.Stat("/run/systemd/system")
-	return err == nil && st.IsDir()
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	// Inside the hardened system unit (ProtectSystem=strict) /etc/systemd/system is read-only, so
+	// auto-start management must be done from a terminal instead of failing half-way.
+	return !SystemdUnitDirReadOnly()
+}
+
+// SystemdUnitDirReadOnly reports whether /etc/systemd/system exists but cannot be written by this
+// process — typically because the service runs inside the systemd sandbox of the hardened unit.
+func SystemdUnitDirReadOnly() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	if _, err := os.Stat(linuxSystemUnitDir); err != nil {
+		return false
+	}
+	return !dirWritable(linuxSystemUnitDir)
+}
+
+// SandboxedSystemdHint is shown whenever an auto-start change is attempted from inside the
+// hardened (read-only /etc) system service.
+const SandboxedSystemdHint = "HS-PRX 服务运行在 systemd 安全沙箱中（ProtectSystem=strict），服务内无法修改开机自启配置；" +
+	"请在服务器终端执行：sudo systemctl enable --now hs-prx（开启）或 sudo systemctl disable --now hs-prx（关闭）"
+
+func isReadOnlyFSErr(err error) bool {
+	return errors.Is(err, syscall.EROFS)
 }
 
 // InstallPrivileged installs user-level or system-level auto-start.
@@ -171,6 +215,9 @@ func InstallPrivileged(binPath string, paths config.Paths, opts InstallOptions) 
 	}
 	if targetUser != "" {
 		args = append(args, "--user", targetUser)
+	}
+	if mm := strings.TrimSpace(opts.MemoryMax); mm != "" {
+		args = append(args, "--memory-max", mm)
 	}
 
 	prompt := "HS-PRX 需要管理员权限，以配置系统级开机自动启动服务（系统重启后无需登录即可自动运行代理）。"
@@ -289,7 +336,24 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 	if opts.User != "" && !reSafeUsername.MatchString(opts.User) {
 		return Info{}, fmt.Errorf("无效的系统用户名 %q", opts.User)
 	}
-	if !opts.System || os.Geteuid() != 0 {
+	memoryMax, err := NormalizeMemoryMax(opts.MemoryMax)
+	if err != nil {
+		return Info{}, err
+	}
+	if memoryMax != "" && runtime.GOOS != "linux" {
+		return Info{}, errors.New("--memory-max 仅适用于 Linux systemd 服务")
+	}
+	systemDirs := runtime.GOOS == "linux" && opts.System && os.Geteuid() == 0 && config.IsSystemPaths(paths)
+	if systemDirs {
+		// Root service on the fixed system layout: move a legacy /root installation over first
+		// (stopping the running service for a consistent copy), then make sure the dirs exist.
+		if _, err := MigrateSystemDirs(MigrateOptions{IgnoreLegacyUnit: true, NoRestart: true}); err != nil {
+			return Info{}, err
+		}
+		if err := paths.Ensure(); err != nil {
+			return Info{}, err
+		}
+	} else if !opts.System || os.Geteuid() != 0 {
 		if err := paths.Ensure(); err != nil {
 			return Info{}, err
 		}
@@ -352,9 +416,36 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 				return Info{}, err
 			}
 		}
-		unit := buildLinuxSystemdUnit(absBin, paths, opts.System, targetUser)
-		if err := os.WriteFile(svcPath, []byte(unit), 0o644); err != nil {
-			return Info{}, fmt.Errorf("写入 systemd 服务文件失败：%w", err)
+		unit := buildLinuxSystemdUnit(absBin, paths, opts.System, targetUser, memoryMax)
+		writeUnit := true
+		if opts.System && packagedUnitMatches(unit) {
+			// deb/rpm already ship this exact unit: don't shadow it with a copy in /etc (which would
+			// keep future package updates of the unit from taking effect). An older copy generated
+			// by `daemon install` (e.g. still pointing at /root/.config/hs-prx) is retired: disable
+			// first so the enablement links are recreated for the vendor unit below.
+			existing, rerr := os.ReadFile(svcPath)
+			switch {
+			case rerr != nil:
+				writeUnit = false
+			case string(existing) == unit || looksGeneratedUnit(existing):
+				_, _ = systemctlRun("disable", linuxUnit)
+				if err := os.Remove(svcPath); err != nil {
+					if isReadOnlyFSErr(err) {
+						return Info{}, errors.New(SandboxedSystemdHint)
+					}
+					return Info{}, fmt.Errorf("移除旧的 systemd 服务文件失败：%w", err)
+				}
+				writeUnit = false
+			}
+			// Otherwise a hand-written /etc unit exists: replace it with the generated one (as before).
+		}
+		if writeUnit {
+			if err := os.WriteFile(svcPath, []byte(unit), 0o644); err != nil {
+				if isReadOnlyFSErr(err) {
+					return Info{}, errors.New(SandboxedSystemdHint)
+				}
+				return Info{}, fmt.Errorf("写入 systemd 服务文件失败：%w", err)
+			}
 		}
 		if opts.System {
 			if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
@@ -433,6 +524,9 @@ func Uninstall(system bool) (Info, error) {
 		}
 	case "linux":
 		if system {
+			if SystemdUnitDirReadOnly() {
+				return Info{}, errors.New(SandboxedSystemdHint)
+			}
 			_ = exec.Command("systemctl", "disable", "--now", linuxUnit).Run()
 			if err := os.Remove(svcPath); err != nil && !os.IsNotExist(err) {
 				return Info{}, fmt.Errorf("删除系统服务文件失败：%w", err)
@@ -536,6 +630,19 @@ func Status(system bool) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
+	vendorUnit := false
+	if system && runtime.GOOS == "linux" {
+		// deb/rpm installs ship the unit in the vendor directory instead of /etc/systemd/system.
+		if _, statErr := os.Stat(svcPath); statErr != nil {
+			for _, p := range packagedSystemUnitPaths {
+				if _, err := os.Stat(p); err == nil {
+					svcPath = p
+					vendorUnit = true
+					break
+				}
+			}
+		}
+	}
 	info := Info{
 		Platform:    runtime.GOOS,
 		ServiceFile: svcPath,
@@ -630,6 +737,14 @@ func Status(system bool) (Info, error) {
 		enabled := enErr == nil && strings.TrimSpace(string(enOut)) == "enabled"
 
 		if system {
+			if vendorUnit {
+				// The packaged unit file always exists; auto-start is "installed" once it is enabled.
+				info.Installed = enabled
+				info.SystemInstalled = enabled
+				if !enabled && !info.Running {
+					info.Detail = ""
+				}
+			}
 			info.SystemRunning = info.Running
 			info.RebootReady = info.Installed && enabled
 			if info.Installed && !enabled {
@@ -714,7 +829,21 @@ func buildMacOSPlist(absBin string, paths config.Paths, mode string, system bool
 		abandonBlock, xmlEscape(launchdLog), xmlEscape(launchdLog))
 }
 
-func buildLinuxSystemdUnit(absBin string, paths config.Paths, system bool, targetUser string) string {
+// LinuxSystemUnit renders the systemd unit that `daemon install` would write (used by
+// `hs-prx daemon unit`). The packaged hs-prx.service is exactly
+// LinuxSystemUnit("/usr/bin/hs-prx", config.SystemPaths(), true, "", "").
+func LinuxSystemUnit(absBin string, paths config.Paths, system bool, targetUser, memoryMax string) (string, error) {
+	mm, err := NormalizeMemoryMax(memoryMax)
+	if err != nil {
+		return "", err
+	}
+	if targetUser != "" && !reSafeUsername.MatchString(targetUser) {
+		return "", fmt.Errorf("无效的系统用户名 %q", targetUser)
+	}
+	return buildLinuxSystemdUnit(absBin, paths, system, targetUser, mm), nil
+}
+
+func buildLinuxSystemdUnit(absBin string, paths config.Paths, system bool, targetUser, memoryMax string) string {
 	afterLine := "After=network-online.target\nWants=network-online.target"
 	wantedBy := "multi-user.target"
 	userLine := ""
@@ -724,6 +853,13 @@ func buildLinuxSystemdUnit(absBin string, paths config.Paths, system bool, targe
 		wantedBy = "default.target"
 	} else if targetUser != "" && targetUser != "root" {
 		userLine = fmt.Sprintf("User=%s\n", targetUser)
+	}
+	var extra strings.Builder
+	if memoryMax != "" {
+		fmt.Fprintf(&extra, "MemoryMax=%s\n", memoryMax)
+	}
+	if system && userLine == "" && config.IsSystemPaths(paths) {
+		extra.WriteString(linuxSystemHardening(absBin, paths))
 	}
 	return fmt.Sprintf(`[Unit]
 Description=HS-PRX AnyTLS 代理网关
@@ -740,10 +876,120 @@ Environment="HS_PRX_DATA_DIR=%s"
 ExecStart="%s" serve --daemon
 Restart=always
 RestartSec=3
-
+%s
 [Install]
 WantedBy=%s
-`, afterLine, userLine, systemdEscape(paths.DataDir), systemdEscape(paths.ConfigDir), systemdEscape(paths.DataDir), systemdEscape(absBin), wantedBy)
+`, afterLine, userLine, systemdEscape(paths.DataDir), systemdEscape(paths.ConfigDir), systemdEscape(paths.DataDir), systemdEscape(absBin), extra.String(), wantedBy)
+}
+
+// linuxSystemHardening returns the sandboxing directives used by the root service on the fixed
+// system layout (/etc/hs-prx + /var/lib/hs-prx). Only directives that cannot affect proxying are
+// used: the core still listens on any port, dials out freely and updates itself inside the data
+// directory. Legacy migration and package installation run outside this sandbox (postinstall /
+// terminal), which is why the service itself never needs /root or /usr.
+func linuxSystemHardening(absBin string, paths config.Paths) string {
+	var b strings.Builder
+	b.WriteString("# 安全加固：服务只写配置目录与数据目录；旧目录迁移与系统包升级在沙箱外（安装脚本 / 终端）完成\n")
+	if paths.DataDir == "/var/lib/hs-prx" {
+		// systemd (re)creates /var/lib/hs-prx (0700) before setting up the sandbox and keeps it writable.
+		b.WriteString("StateDirectory=hs-prx\nStateDirectoryMode=0700\n")
+	}
+	b.WriteString("NoNewPrivileges=yes\n")
+	b.WriteString("ProtectSystem=strict\n")
+	// "-": a missing config dir (created by the package / daemon install) must not abort the
+	// namespace setup with an opaque 226/NAMESPACE; the service then reports the real error.
+	b.WriteString("ReadWritePaths=" + systemdPathWord("-"+paths.ConfigDir) + " " + systemdPathWord(paths.DataDir) + "\n")
+	if extra := selfUpdateWritablePaths(absBin); len(extra) > 0 {
+		// Script/tarball installs replace their own binary (and sibling core/rules) on in-app
+		// upgrade; "-" ignores directories that do not exist.
+		words := make([]string, 0, len(extra))
+		for _, p := range extra {
+			words = append(words, systemdPathWord("-"+p))
+		}
+		b.WriteString("ReadWritePaths=" + strings.Join(words, " ") + "\n")
+	}
+	if !config.HomeDirPath(absBin) {
+		b.WriteString("ProtectHome=yes\n")
+	}
+	b.WriteString("PrivateTmp=yes\n")
+	b.WriteString("ProtectKernelTunables=yes\n")
+	b.WriteString("ProtectKernelModules=yes\n")
+	b.WriteString("ProtectKernelLogs=yes\n")
+	b.WriteString("ProtectControlGroups=yes\n")
+	b.WriteString("RestrictSUIDSGID=yes\n")
+	b.WriteString("RestrictRealtime=yes\n")
+	b.WriteString("RestrictNamespaces=yes\n")
+	b.WriteString("LockPersonality=yes\n")
+	b.WriteString("SystemCallArchitectures=native\n")
+	b.WriteString("RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK\n")
+	return b.String()
+}
+
+// selfUpdateWritablePaths lists the install locations an in-app upgrade rewrites for binaries that
+// are not managed by deb/rpm (the packaged /usr/bin/hs-prx is upgraded by the package manager).
+func selfUpdateWritablePaths(absBin string) []string {
+	if absBin == "" || filepath.Clean(absBin) == PackagedBinaryPath {
+		return nil
+	}
+	binDir := filepath.Dir(filepath.Clean(absBin))
+	prefix := filepath.Dir(binDir)
+	return []string{
+		binDir,
+		filepath.Join(prefix, "lib", "hs-prx"),
+		filepath.Join(prefix, "share", "hs-prx"),
+	}
+}
+
+// systemdPathWord quotes a path for space-separated path lists (ReadWritePaths=).
+func systemdPathWord(p string) string {
+	esc := systemdEscape(p)
+	if strings.ContainsAny(p, " \t") {
+		return `"` + esc + `"`
+	}
+	return esc
+}
+
+var reMemoryMax = regexp.MustCompile(`^(?:[0-9]+(?:\.[0-9]+)?[KMGT]?|[0-9]{1,3}(?:\.[0-9]+)?%|infinity)$`)
+
+// NormalizeMemoryMax validates a systemd MemoryMax= value ("512M", "1G", "80%", "infinity").
+// Lower-case unit suffixes are accepted and upper-cased. Empty means "no limit configured".
+func NormalizeMemoryMax(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if strings.EqualFold(v, "infinity") {
+		return "infinity", nil
+	}
+	if n := len(v); n > 0 && strings.ContainsRune("kmgt", rune(v[n-1])) {
+		v = v[:n-1] + strings.ToUpper(v[n-1:])
+	}
+	if !reMemoryMax.MatchString(v) {
+		return "", fmt.Errorf("无效的内存上限 %q（示例：512M、1G、80%%）", raw)
+	}
+	return v, nil
+}
+
+// looksGeneratedUnit recognises a unit written by `hs-prx daemon install` (any version).
+func looksGeneratedUnit(data []byte) bool {
+	text := string(data)
+	return strings.Contains(text, "Description=HS-PRX") &&
+		strings.Contains(text, "serve --daemon") &&
+		strings.Contains(text, `Environment="HS_PRX_CONFIG_DIR=`)
+}
+
+// packagedUnitMatches reports whether a deb/rpm vendor unit with exactly this content exists.
+func packagedUnitMatches(unit string) bool {
+	for _, p := range packagedSystemUnitPaths {
+		if data, err := os.ReadFile(p); err == nil && string(data) == unit {
+			return true
+		}
+	}
+	return false
+}
+
+func dirWritable(dir string) bool {
+	return syscall.Access(dir, 2 /* W_OK */) == nil
 }
 
 func systemdEscape(s string) string {

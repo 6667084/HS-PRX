@@ -224,43 +224,6 @@ type Paths struct {
 	StateFile  string `json:"state_file"`
 }
 
-func ResolvePaths() (Paths, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return Paths{}, fmt.Errorf("resolve home dir: %w", err)
-	}
-
-	cfgDir := strings.TrimSpace(os.Getenv("HS_PRX_CONFIG_DIR"))
-	if cfgDir == "" {
-		cfgDir = filepath.Join(home, ".config", "hs-prx")
-	}
-
-	dataDir := strings.TrimSpace(os.Getenv("HS_PRX_DATA_DIR"))
-	if dataDir == "" {
-		if runtime.GOOS == "darwin" {
-			dataDir = filepath.Join(home, "Library", "Application Support", "hs-prx")
-		} else {
-			xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME"))
-			if xdg != "" {
-				dataDir = filepath.Join(xdg, "hs-prx")
-			} else {
-				dataDir = filepath.Join(home, ".local", "share", "hs-prx")
-			}
-		}
-	}
-
-	return Paths{
-		ConfigDir:  cfgDir,
-		ConfigFile: filepath.Join(cfgDir, "config.json"),
-		DataDir:    dataDir,
-		BinDir:     filepath.Join(dataDir, "bin"),
-		RulesDir:   filepath.Join(dataDir, "rules"),
-		RuntimeDir: filepath.Join(dataDir, "runtime"),
-		LogFile:    filepath.Join(dataDir, "hs-prx.log"),
-		StateFile:  filepath.Join(dataDir, "updater-state.json"),
-	}, nil
-}
-
 func (p Paths) Ensure() error {
 	for _, dir := range []string{p.ConfigDir, p.DataDir, p.BinDir, p.RulesDir, p.RuntimeDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {

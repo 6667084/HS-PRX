@@ -61,14 +61,14 @@ func TestMacOSPlistAndLinuxSystemdGeneration(t *testing.T) {
 		t.Fatalf("system LaunchDaemon plist should not set AbandonProcessGroup:\n%s", plistSystem)
 	}
 
-	unitUser := buildLinuxSystemdUnit("/opt/my 100%/hs-prx", paths, false, "alice")
+	unitUser := buildLinuxSystemdUnit("/opt/my 100%/hs-prx", paths, false, "alice", "")
 	if !strings.Contains(unitUser, `ExecStart="/opt/my 100%%/hs-prx" serve --daemon`) ||
 		!strings.Contains(unitUser, "Restart=always") ||
 		strings.Contains(unitUser, "User=alice") {
 		t.Fatalf("unexpected Linux user unit:\n%s", unitUser)
 	}
 
-	unitSys := buildLinuxSystemdUnit("/usr/local/bin/hs-prx", paths, true, "alice")
+	unitSys := buildLinuxSystemdUnit("/usr/local/bin/hs-prx", paths, true, "alice", "")
 	if !strings.Contains(unitSys, "Wants=network-online.target") ||
 		!strings.Contains(unitSys, "WantedBy=multi-user.target") ||
 		!strings.Contains(unitSys, "User=alice") {

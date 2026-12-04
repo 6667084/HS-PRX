@@ -22,8 +22,8 @@ fi
 
 copy_bundled_to_stage() {
   local stage="$1"
-  if [ -n "$BUNDLED_DIR" ] && [ -f "$BUNDLED_DIR/sing-box" ]; then
-    install -m 0755 "$BUNDLED_DIR/sing-box" "$stage/sing-box"
+  if [ -n "$BUNDLED_DIR" ] && [ -f "$BUNDLED_DIR/hs-prx-core" ]; then
+    install -m 0755 "$BUNDLED_DIR/hs-prx-core" "$stage/hs-prx-core"
     mkdir -p "$stage/rules"
     cp "$BUNDLED_DIR/rules/"*.srs "$stage/rules/"
     cp "$BUNDLED_DIR/THIRD_PARTY_NOTICES.txt" "$stage/THIRD_PARTY_NOTICES.txt"
@@ -42,8 +42,8 @@ build_headless() {
   )
   copy_bundled_to_stage "$out"
   local tar_items=(hs-prx)
-  if [ -f "$out/sing-box" ]; then
-    tar_items+=(sing-box rules THIRD_PARTY_NOTICES.txt)
+  if [ -f "$out/hs-prx-core" ]; then
+    tar_items+=(hs-prx-core rules THIRD_PARTY_NOTICES.txt)
   fi
   tar -C "$out" -czf "$DIST_DIR/hs-prx-${VERSION}-linux-${GOARCH}.tar.gz" "${tar_items[@]}"
   echo "Built: $DIST_DIR/hs-prx-${VERSION}-linux-${GOARCH}.tar.gz"
@@ -71,8 +71,8 @@ build_desktop() {
     cp "$ROOT_DIR/assets/icon.svg" "$out/hs-prx.svg"
     tar_items+=(hs-prx.svg)
   fi
-  if [ -f "$out/sing-box" ]; then
-    tar_items+=(sing-box rules THIRD_PARTY_NOTICES.txt)
+  if [ -f "$out/hs-prx-core" ]; then
+    tar_items+=(hs-prx-core rules THIRD_PARTY_NOTICES.txt)
   fi
   tar -C "$out" -czf "$DIST_DIR/hs-prx-${VERSION}-linux-${GOARCH}-desktop.tar.gz" "${tar_items[@]}"
   echo "Built: $DIST_DIR/hs-prx-${VERSION}-linux-${GOARCH}-desktop.tar.gz"

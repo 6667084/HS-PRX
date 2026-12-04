@@ -113,7 +113,9 @@ if [ -z "$SB_BIN" ] || [ ! -f "$SB_BIN" ]; then
   echo "Error: sing-box binary not found inside $ASSET" >&2
   exit 1
 fi
-install -m 0755 "$SB_BIN" "$OUT_DIR/sing-box"
+# Installed under a neutral file name so process lists show hs-prx-core; the binary itself is the
+# unmodified upstream release (see THIRD_PARTY_NOTICES.txt).
+install -m 0755 "$SB_BIN" "$OUT_DIR/hs-prx-core"
 
 # Fetch and verify default binary .srs rule-sets so bypass_cn routing works offline on first launch.
 RULE_ENTRIES=(
@@ -152,10 +154,12 @@ components alongside HS-PRX:
    - Source:  https://github.com/SagerNet/sing-box/releases/tag/v${SINGBOX_VERSION}
    - Notes:   Distributed as an unmodified standalone binary invoked by HS-PRX as an
               external subprocess over standard IPC (JSON config / local loopback HTTP API).
+              Installed under the file name "hs-prx-core" (renamed only; the executable is the
+              official upstream release build, byte-for-byte unmodified).
 
 2. SagerNet sing-geosite & sing-geoip binary rule-sets (.srs)
    - geosite-cn.srs / geosite-private.srs: https://github.com/SagerNet/sing-geosite
    - geoip-cn.srs:                         https://github.com/SagerNet/sing-geoip
 EOF
 
-echo "Bundled assets ready in $OUT_DIR (sing-box v${SINGBOX_VERSION}, 3 .srs rule-sets)"
+echo "Bundled assets ready in $OUT_DIR (hs-prx-core = sing-box v${SINGBOX_VERSION}, 3 .srs rule-sets)"

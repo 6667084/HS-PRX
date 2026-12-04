@@ -135,15 +135,15 @@ cp -R "$ARM_APP" "$UNI_APP"
 lipo -create -output "$UNI_APP/Contents/MacOS/hs-prx" \
   "$ARM_APP/Contents/MacOS/hs-prx" \
   "$AMD_APP/Contents/MacOS/hs-prx"
-if [ -f "$ARM_APP/Contents/MacOS/sing-box" ] && [ -f "$AMD_APP/Contents/MacOS/sing-box" ]; then
-  lipo -create -output "$UNI_APP/Contents/MacOS/sing-box" \
-    "$ARM_APP/Contents/MacOS/sing-box" \
-    "$AMD_APP/Contents/MacOS/sing-box"
-  chmod 0755 "$UNI_APP/Contents/MacOS/sing-box"
+if [ -f "$ARM_APP/Contents/MacOS/hs-prx-core" ] && [ -f "$AMD_APP/Contents/MacOS/hs-prx-core" ]; then
+  lipo -create -output "$UNI_APP/Contents/MacOS/hs-prx-core" \
+    "$ARM_APP/Contents/MacOS/hs-prx-core" \
+    "$AMD_APP/Contents/MacOS/hs-prx-core"
+  chmod 0755 "$UNI_APP/Contents/MacOS/hs-prx-core"
 fi
 if command -v codesign >/dev/null 2>&1; then
-  if [ -f "$UNI_APP/Contents/MacOS/sing-box" ]; then
-    codesign --force --sign - "$UNI_APP/Contents/MacOS/sing-box"
+  if [ -f "$UNI_APP/Contents/MacOS/hs-prx-core" ]; then
+    codesign --force --sign - "$UNI_APP/Contents/MacOS/hs-prx-core"
   fi
   codesign --force --deep --sign - "$UNI_APP"
   codesign --verify --deep --strict "$UNI_APP"

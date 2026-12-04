@@ -81,6 +81,16 @@ func TestIndependentCoreAndRulesUpdates(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// Isolate from any core installed on the host and start from a pre-1.11 managed core
+	// (BinDir/sing-box) that must be adopted, then replaced, under the new name.
+	t.Setenv("HS_PRX_BUNDLED_DIR", filepath.Join(dir, "no-bundled"))
+	if err := os.MkdirAll(paths.BinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.BinDir, "sing-box"), []byte("#!/bin/sh\necho \"sing-box version 1.0.0\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	cfg := config.DefaultConfig()
 	mgr := NewManager(paths, func() config.Config { return cfg })
 	mgr.SetEndpoints(srv.URL+"/release", []RuleSource{
@@ -110,8 +120,17 @@ func TestIndependentCoreAndRulesUpdates(t *testing.T) {
 	if err != nil || !c1.Updated || c1.Version != "1.14.99" || coreCalls != 1 {
 		t.Fatalf("core update failed: res=%+v err=%v coreCalls=%d", c1, err, coreCalls)
 	}
-	if _, err := os.Stat(filepath.Join(paths.BinDir, "sing-box")); err != nil {
-		t.Fatalf("sing-box binary missing after update: %v", err)
+	if c1.Path != filepath.Join(paths.BinDir, singbox.CoreBinaryName) {
+		t.Fatalf("core must be installed as BinDir/hs-prx-core, got %s", c1.Path)
+	}
+	if _, err := os.Stat(filepath.Join(paths.BinDir, singbox.CoreBinaryName)); err != nil {
+		t.Fatalf("hs-prx-core binary missing after update: %v", err)
+	}
+	entries, _ := os.ReadDir(paths.BinDir)
+	for _, e := range entries {
+		if e.Name() != singbox.CoreBinaryName {
+			t.Fatalf("unexpected file left in BinDir after core update: %s", e.Name())
+		}
 	}
 	// Idempotent second core update.
 	c2, err := mgr.UpdateCore(context.Background())
@@ -129,7 +148,7 @@ func TestBundledCoreAndProxyReadyAutoUpdate(t *testing.T) {
 	t.Setenv("HS_PRX_BUNDLED_DIR", bundledDir)
 
 	// Install bundled sing-box 1.14.6 and 3 valid .srs rules.
-	bundledBin := filepath.Join(bundledDir, "sing-box")
+	bundledBin := filepath.Join(bundledDir, singbox.CoreBinaryName)
 	if err := os.WriteFile(bundledBin, []byte("#!/bin/sh\necho \"sing-box version 1.14.6\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}

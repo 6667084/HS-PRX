@@ -62,7 +62,7 @@ func TestResolveBinaryPriorityAndVersionComparison(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Only bundled exists -> picks bundled.
-	bundledBin := filepath.Join(bundledDir, "sing-box")
+	bundledBin := filepath.Join(bundledDir, CoreBinaryName)
 	writeFakeSingbox(t, bundledBin, "1.14.6")
 	info, err := mgr.ResolveBinaryInfo(ctx, "")
 	if err != nil {
@@ -73,7 +73,7 @@ func TestResolveBinaryPriorityAndVersionComparison(t *testing.T) {
 	}
 
 	// 2. Managed updated binary is newer (1.15.0 > 1.14.6) -> picks managed.
-	managedBin := filepath.Join(binDir, "sing-box")
+	managedBin := filepath.Join(binDir, CoreBinaryName)
 	writeFakeSingbox(t, managedBin, "1.15.0")
 	info, err = mgr.ResolveBinaryInfo(ctx, "")
 	if err != nil {

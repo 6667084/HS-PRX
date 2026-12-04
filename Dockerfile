@@ -51,7 +51,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["/usr/bin/hs-prx", "healthcheck"]
 
 # serve --daemon：前台运行守护服务（日志输出到 docker logs）。
-# 不自动生成登录密码：json-file 等日志驱动会长期保存日志，密码不应出现在日志里。
-# 首次使用请执行 docker exec -it hs-prx hs-prx web passwd，新密码只在执行者的终端里显示一次。
+# 不自动生成登录凭据：json-file 日志会长期保存，密码不能写进启动日志。首次使用时执行
+#   docker exec -it hs-prx hs-prx web passwd
+# 生成账号密码（只在执行者的终端显示一次）。
 ENTRYPOINT ["/usr/bin/hs-prx"]
 CMD ["serve", "--daemon"]

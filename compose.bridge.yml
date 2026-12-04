@@ -1,0 +1,71 @@
+# HS-PRX · Docker Compose（bridge 网络：macOS 的 Docker Desktop / OrbStack，或需要网络隔离的 Linux）
+#
+# 与 compose.yml（host 网络）的区别：
+#   + 容器有独立的网络命名空间，访问不到宿主机的回环端口。
+#   + 端口只发布到宿主机的 127.0.0.1，局域网与公网都访问不到。
+#   - 容器内的 Web 管理与代理端口必须监听 0.0.0.0，宿主机发来的请求才进得来（见下方首次部署），
+#     因此 Web 管理始终需要账号密码登录。
+#   - 每新增一个代理端口，都要在下面的 ports 里加一行映射（容器内监听 0.0.0.0）。
+#   - 宿主机 23330 / 23333 已被占用（例如本机同时运行 HS-PRX 桌面版）时，用环境变量改宿主机端口：
+#       HS_PRX_WEB_PORT=24330 HS_PRX_PROXY_PORT=24333 docker compose -f compose.bridge.yml up -d
+#
+# 首次部署（三步，只需做一次；第 1、2 步须在服务未运行时执行）：
+#   1) 让 Web 管理监听容器内 0.0.0.0:23330，并生成登录账号与密码（只显示这一次，请立即保存）：
+#        docker compose -f compose.bridge.yml run --rm hs-prx web enable --listen 0.0.0.0 --port 23330
+#      想自己指定账号密码时，从文件读入密码（不会出现在命令行与 shell 历史里）：
+#        docker compose -f compose.bridge.yml run --rm -T hs-prx web enable --listen 0.0.0.0 --port 23330 \
+#          --user 账号 --pass-stdin < 密码文件
+#   2) 让默认代理端口 ep-default 监听容器内 0.0.0.0:23333：
+#        docker compose -f compose.bridge.yml run --rm hs-prx port set ep-default --listen 0.0.0.0
+#   3) 启动：
+#        docker compose -f compose.bridge.yml up -d
+#   然后在宿主机浏览器打开 http://127.0.0.1:23330 登录，代理地址为 127.0.0.1:23333。
+#
+#   已经先 up 过、服务正在运行时，第 1、2 步改用 exec，然后重启一次让 Web 监听地址生效
+#   （web enable 会生成登录账号与密码并只在终端显示这一次；已有凭据时沿用）：
+#        docker exec -it hs-prx hs-prx web enable --listen 0.0.0.0 --port 23330
+#        docker exec hs-prx hs-prx port set ep-default --listen 0.0.0.0
+#        docker compose -f compose.bridge.yml restart
+#
+# 日常：docker exec hs-prx hs-prx status ｜ docker compose -f compose.bridge.yml logs hs-prx
+#       忘记密码：docker exec hs-prx hs-prx web passwd（新密码只显示这一次）
+# 备份：配置与数据都在命名卷 hs-prx-bridge_data（容器内 /data）里，备份这一个卷即可。
+#       该卷与 compose.yml 的 hs-prx_data 相互独立：bridge 配置里的 0.0.0.0 监听不会被带进 host 网络。
+
+name: hs-prx-bridge
+
+services:
+  hs-prx:
+    # 版本号：可在同目录的 .env 文件里写 HS_PRX_VERSION=x.y.z 覆盖
+    image: ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.11.0}
+    container_name: hs-prx
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HS_PRX_WEB_PORT:-23330}:23330" # Web 管理与 API
+      - "127.0.0.1:${HS_PRX_PROXY_PORT:-23333}:23333" # 默认代理端口 ep-default（mixed：HTTP + SOCKS5）
+    # 镜像默认命令为 serve --daemon：前台运行守护服务；登录凭据不会自动生成到日志里，
+    # 由上面第 1 步的 web enable 生成并只在终端显示一次。
+    init: true # 由 docker-init 作 1 号进程，负责转发信号、回收僵尸进程
+    user: "65532:65532" # 非 root（与镜像 USER 一致）
+    read_only: true # 根文件系统只读；程序只写 /data（配置、规则、运行时文件、内核更新）
+    cap_drop: [ALL] # 容器内端口 >1024，不需要任何 Linux capability
+    security_opt:
+      - no-new-privileges:true
+    # 内存上限：常驻约 20–60 MiB，连接多、规则集大时会上升；512m 留足余量。
+    mem_limit: 512m
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "/usr/bin/hs-prx", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:

@@ -417,17 +417,35 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 			}
 		}
 		unit := buildLinuxSystemdUnit(absBin, paths, opts.System, targetUser, memoryMax)
+		writeUnit := true
 		if opts.System && packagedUnitMatches(unit) {
 			// deb/rpm already ship this exact unit: don't shadow it with a copy in /etc (which would
-			// keep future package updates of the unit from taking effect). Drop an identical old copy.
-			if existing, rerr := os.ReadFile(svcPath); rerr == nil && string(existing) == unit {
-				_ = os.Remove(svcPath)
+			// keep future package updates of the unit from taking effect). An older copy generated
+			// by `daemon install` (e.g. still pointing at /root/.config/hs-prx) is retired: disable
+			// first so the enablement links are recreated for the vendor unit below.
+			existing, rerr := os.ReadFile(svcPath)
+			switch {
+			case rerr != nil:
+				writeUnit = false
+			case string(existing) == unit || looksGeneratedUnit(existing):
+				_, _ = systemctlRun("disable", linuxUnit)
+				if err := os.Remove(svcPath); err != nil {
+					if isReadOnlyFSErr(err) {
+						return Info{}, errors.New(SandboxedSystemdHint)
+					}
+					return Info{}, fmt.Errorf("移除旧的 systemd 服务文件失败：%w", err)
+				}
+				writeUnit = false
 			}
-		} else if err := os.WriteFile(svcPath, []byte(unit), 0o644); err != nil {
-			if isReadOnlyFSErr(err) {
-				return Info{}, errors.New(SandboxedSystemdHint)
+			// Otherwise a hand-written /etc unit exists: replace it with the generated one (as before).
+		}
+		if writeUnit {
+			if err := os.WriteFile(svcPath, []byte(unit), 0o644); err != nil {
+				if isReadOnlyFSErr(err) {
+					return Info{}, errors.New(SandboxedSystemdHint)
+				}
+				return Info{}, fmt.Errorf("写入 systemd 服务文件失败：%w", err)
 			}
-			return Info{}, fmt.Errorf("写入 systemd 服务文件失败：%w", err)
 		}
 		if opts.System {
 			if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
@@ -890,7 +908,7 @@ func linuxSystemHardening(absBin string, paths config.Paths) string {
 		}
 		b.WriteString("ReadWritePaths=" + strings.Join(words, " ") + "\n")
 	}
-	if !underHomeDir(absBin) {
+	if !config.HomeDirPath(absBin) {
 		b.WriteString("ProtectHome=yes\n")
 	}
 	b.WriteString("PrivateTmp=yes\n")
@@ -922,16 +940,6 @@ func selfUpdateWritablePaths(absBin string) []string {
 	}
 }
 
-func underHomeDir(p string) bool {
-	clean := filepath.Clean(p)
-	for _, root := range []string{"/home", "/root", "/run/user"} {
-		if clean == root || strings.HasPrefix(clean, root+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // systemdPathWord quotes a path for space-separated path lists (ReadWritePaths=).
 func systemdPathWord(p string) string {
 	esc := systemdEscape(p)
@@ -960,6 +968,14 @@ func NormalizeMemoryMax(raw string) (string, error) {
 		return "", fmt.Errorf("无效的内存上限 %q（示例：512M、1G、80%%）", raw)
 	}
 	return v, nil
+}
+
+// looksGeneratedUnit recognises a unit written by `hs-prx daemon install` (any version).
+func looksGeneratedUnit(data []byte) bool {
+	text := string(data)
+	return strings.Contains(text, "Description=HS-PRX") &&
+		strings.Contains(text, "serve --daemon") &&
+		strings.Contains(text, `Environment="HS_PRX_CONFIG_DIR=`)
 }
 
 // packagedUnitMatches reports whether a deb/rpm vendor unit with exactly this content exists.

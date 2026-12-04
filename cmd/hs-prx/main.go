@@ -1951,7 +1951,8 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 		case kind == updater.InstallContainer:
 			upgradeHint = "请更换为新版本镜像后重建容器"
 		}
-		if !*checkOnly {
+		if !*checkOnly && !apiFlagGiven(os.Args[1:]) {
+			// An explicit --api targets another instance: let that instance decide (below).
 			switch {
 			case kind == updater.InstallContainer:
 				return fail(errors.New(kind.UpdateHint()))
@@ -2129,6 +2130,19 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 	return printResult(ctx, res, fmt.Sprintf("rules updated=%v files=%d", res.Updated, len(res.Files)))
 }
 
+// apiFlagGiven reports whether the global --api flag was passed explicitly.
+func apiFlagGiven(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--api" || strings.HasPrefix(a, "--api=") {
+			return true
+		}
+	}
+	return false
+}
+
 // cmdUpdateAppViaPackage upgrades a deb/rpm installation in this (root) process: download the
 // matching package of the latest release, verify SHA-256 and install it with dpkg / rpm. The
 // package's postinstall restarts a running service.
@@ -2146,6 +2160,11 @@ func cmdUpdateAppViaPackage(ctx *cliContext) int {
 		buildMode = "desktop"
 	}
 	upd.SetAppInfo(app.Version, buildMode)
+	// Like the service, try the gateway's own nodes first (via a local proxy port) when GitHub is
+	// not directly reachable; mirror and direct download remain the fallbacks.
+	if proxyURL, ok := updater.LocalEndpointProxy(cfg); ok {
+		upd.SetProxyProvider(func() (*url.URL, bool) { return proxyURL, true })
+	}
 	if !ctx.jsonOut {
 		fmt.Println("正在下载并校验新版本安装包，随后交给系统包管理器安装…")
 	}

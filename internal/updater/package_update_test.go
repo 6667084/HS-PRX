@@ -30,12 +30,16 @@ func withInstallKindHooks(t *testing.T) {
 func TestDetectInstallKind(t *testing.T) {
 	withInstallKindHooks(t)
 	var queried []string
+	deployEnv := ""
 	set := func(goos, container, exe string, dpkgOwns, rpmOwns, haveDpkg, haveRPM bool) {
 		queried = nil
 		installKindGOOS = goos
 		installKindGetenv = func(k string) string {
-			if k == "HS_PRX_CONTAINER" {
+			switch k {
+			case "HS_PRX_CONTAINER":
 				return container
+			case "HS_PRX_DEPLOY_ENV":
+				return deployEnv
 			}
 			return ""
 		}
@@ -69,8 +73,13 @@ func TestDetectInstallKind(t *testing.T) {
 		{"rpm", "linux", "", "/usr/bin/hs-prx", false, true, false, true, InstallRPM},
 		{"unowned /usr/bin", "linux", "", "/usr/bin/hs-prx", false, false, true, true, InstallSelf},
 		{"container off", "linux", "0", "/usr/bin/hs-prx", true, false, true, false, InstallDeb},
+		{"deploy env docker", "linux", "", "/usr/bin/hs-prx", true, false, true, false, InstallContainer},
 	}
 	for _, tc := range cases {
+		deployEnv = ""
+		if strings.HasPrefix(tc.name, "deploy env") {
+			deployEnv = "docker"
+		}
 		set(tc.goos, tc.container, tc.exe, tc.dpkgOwns, tc.rpmOwns, tc.haveDpkg, tc.haveRPM)
 		if got := detectInstallKind(); got != tc.want {
 			t.Errorf("%s: detectInstallKind() = %q, want %q (queries %v)", tc.name, got, tc.want, queried)
@@ -78,6 +87,7 @@ func TestDetectInstallKind(t *testing.T) {
 	}
 
 	// Only the packaged path is ever queried, and with the exact ownership commands.
+	deployEnv = ""
 	set("linux", "", "/usr/bin/hs-prx", false, true, true, true)
 	_ = detectInstallKind()
 	want := []string{"dpkg-query -S /usr/bin/hs-prx", "rpm -qf /usr/bin/hs-prx"}
@@ -253,7 +263,14 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 
 	var calls []string
 	var installedPayload []byte
+	serviceActive, postinstStopsService := true, false
 	withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" {
+			if serviceActive {
+				return nil, nil
+			}
+			return nil, errors.New("inactive")
+		}
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		switch name {
 		case "dpkg-query":
@@ -263,6 +280,10 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 				return nil, fmt.Errorf("unexpected dpkg args %v", args)
 			}
 			installedPayload, _ = os.ReadFile(args[1])
+			if postinstStopsService {
+				serviceActive = false
+				return []byte("Setting up hs-prx (1.5.0) ...\nHS-PRX：迁移失败：磁盘已满\n"), nil
+			}
 			return []byte("Setting up hs-prx (1.5.0) ..."), nil
 		case PackagedExecutable:
 			return []byte("hs-prx 1.5.0 (linux/amd64, headless)\n"), nil
@@ -280,7 +301,7 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateAppViaPackage: %v", err)
 	}
-	if !res.Updated || res.Version != "1.5.0" || res.TargetKind != "deb" || !strings.Contains(res.Message, "dpkg") {
+	if !res.Updated || res.Version != "1.5.0" || res.TargetKind != "deb" || !strings.Contains(res.Message, "dpkg") || !strings.Contains(res.Message, "已由安装脚本重启") {
 		t.Fatalf("unexpected result %+v", res)
 	}
 	if string(installedPayload) != string(rel.payload) {
@@ -300,13 +321,24 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 	}
 
 	// A binary replaced in place by an old in-app upgrade (binary 1.5.0, dpkg still 1.4.0) is
-	// repaired by installing the package anyway.
+	// repaired by installing the package anyway; CheckAppUpdate agrees and names the package.
 	calls = nil
 	mgr.SetAppInfo("1.5.0", "headless")
+	chk, err := mgr.CheckAppUpdate(context.Background())
+	if err != nil || !chk.HasUpdate || chk.AssetName != "hs-prx_1.5.0_amd64.deb" {
+		t.Fatalf("check must reflect the package decision, got %+v err=%v", chk, err)
+	}
 	res, err = mgr.UpdateAppViaPackage(context.Background())
 	if err != nil || !res.Updated || rel.dlHits.Load() != 2 {
 		t.Fatalf("expected package reinstall when dpkg lags behind the binary, got res=%+v err=%v calls=%v", res, err, calls)
 	}
+
+	// The package installed but postinstall left a previously running service stopped: report it.
+	postinstStopsService = true
+	if _, err := mgr.UpdateAppViaPackage(context.Background()); err == nil || !strings.Contains(err.Error(), "未运行") || !strings.Contains(err.Error(), "磁盘已满") {
+		t.Fatalf("expected service-down error with postinstall output, got %v", err)
+	}
+	postinstStopsService, serviceActive = false, true
 
 	// Package and binary both current: nothing is downloaded or installed.
 	calls = nil
@@ -317,8 +349,12 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unexpected command %s", name)
 	}
+	if chk, err := mgr.CheckAppUpdate(context.Background()); err != nil || chk.HasUpdate {
+		t.Fatalf("binary and package current: check must report no update, got %+v err=%v", chk, err)
+	}
+	calls = nil
 	res, err = mgr.UpdateAppViaPackage(context.Background())
-	if err != nil || res.Updated || len(calls) != 1 || rel.dlHits.Load() != 2 {
+	if err != nil || res.Updated || len(calls) != 1 || rel.dlHits.Load() != 3 {
 		t.Fatalf("expected no-op when current, got res=%+v err=%v calls=%v dl=%d", res, err, calls, rel.dlHits.Load())
 	}
 }
@@ -383,6 +419,9 @@ func TestUpdateAppViaPackageRPMDesktopAndPrivileges(t *testing.T) {
 		if name == "rpm" && len(args) > 0 && args[0] == "-q" {
 			return []byte("1.4.0"), nil
 		}
+		if name == "systemctl" {
+			return nil, errors.New("inactive")
+		}
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		if name == PackagedExecutable {
 			return []byte("hs-prx 1.5.0 (linux/amd64, desktop)"), nil
@@ -405,7 +444,7 @@ func TestUpdateAppViaPackageRPMDesktopAndPrivileges(t *testing.T) {
 
 	packageGeteuid = func() int { return 0 }
 	res, err := mgr.UpdateAppViaPackage(context.Background())
-	if err != nil || !res.Updated || res.TargetKind != "rpm" {
+	if err != nil || !res.Updated || res.TargetKind != "rpm" || !strings.Contains(res.Message, "enable --now") {
 		t.Fatalf("rpm upgrade failed: %+v err=%v", res, err)
 	}
 	if len(calls) == 0 || !strings.HasPrefix(calls[0], "rpm -Uvh ") || !strings.HasSuffix(calls[0], "hs-prx-desktop-1.5.0-1.x86_64.rpm") {
@@ -450,5 +489,26 @@ func TestRefreshSiblingAssetsUsesNewCoreName(t *testing.T) {
 	refreshSiblingAssets(stage, prefix)
 	if _, err := os.Stat(filepath.Join(prefix, "lib")); !os.IsNotExist(err) {
 		t.Fatalf("refresh must not create install directories (err=%v)", err)
+	}
+}
+
+func TestLocalEndpointProxy(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "off", Protocol: "mixed", Listen: "0.0.0.0", Port: 20001, Enabled: false},
+		{ID: "a", Protocol: "mixed", Listen: "0.0.0.0", Port: 20002, Enabled: true,
+			Auth: config.AuthConfig{Enabled: true, Username: "user-x", Password: "pass-y"}},
+	}
+	u, ok := LocalEndpointProxy(cfg)
+	if !ok || u.String() != "http://user-x:pass-y@127.0.0.1:20002" {
+		t.Fatalf("unexpected proxy %v ok=%v", u, ok)
+	}
+	cfg.Endpoints = []config.Endpoint{{ID: "s", Protocol: "socks5", Listen: "::", Port: 20003, Enabled: true}}
+	if u, ok = LocalEndpointProxy(cfg); !ok || u.String() != "socks5://[::1]:20003" {
+		t.Fatalf("unexpected socks proxy %v ok=%v", u, ok)
+	}
+	cfg.Endpoints = nil
+	if _, ok = LocalEndpointProxy(cfg); ok {
+		t.Fatalf("no enabled endpoint must yield no proxy")
 	}
 }

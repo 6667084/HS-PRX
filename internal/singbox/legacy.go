@@ -44,10 +44,15 @@ func (m *Manager) adoptLegacyCores(ctx context.Context) {
 
 // adoptLegacyManaged renames BinDir/sing-box to BinDir/hs-prx-core. If both exist the more
 // recently written file wins (a downgrade to <1.11 followed by an upgrade writes sing-box again).
+// A symlink (allowed by older versions, which followed links) is renamed as a link, so relative
+// targets inside BinDir keep resolving.
 func adoptLegacyManaged(binDir string) {
 	legacy := filepath.Join(binDir, LegacyCoreBinaryName)
-	li, err := os.Lstat(legacy)
-	if err != nil || !li.Mode().IsRegular() {
+	if !isExecutableFile(legacy) { // follows symlinks, like the pre-1.11 lookup
+		return
+	}
+	li, err := os.Stat(legacy)
+	if err != nil {
 		return
 	}
 	target := filepath.Join(binDir, CoreBinaryName)

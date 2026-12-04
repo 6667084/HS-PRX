@@ -75,6 +75,26 @@ func TestLegacyManagedCoreIsRenamed(t *testing.T) {
 	assertMissing(t, legacy)
 }
 
+func TestLegacyManagedSymlinkIsKept(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HS_PRX_BUNDLED_DIR", filepath.Join(root, "no-bundled"))
+	paths := testPaths(root)
+	writeFakeSingbox(t, filepath.Join(paths.BinDir, "versions", "sing-box-1.13.2"), "1.13.2")
+	if err := os.Symlink(filepath.Join("versions", "sing-box-1.13.2"), filepath.Join(paths.BinDir, LegacyCoreBinaryName)); err != nil {
+		t.Fatal(err)
+	}
+	info, err := NewManager(paths).ResolveBinaryInfo(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Path != filepath.Join(paths.BinDir, CoreBinaryName) || info.Version != "1.13.2" {
+		t.Fatalf("relative legacy symlink must be adopted as a link: %+v", info)
+	}
+	if fi, err := os.Lstat(info.Path); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected hs-prx-core to remain a symlink (err=%v)", err)
+	}
+}
+
 func TestLegacyBundledCoreRenamedInDedicatedDir(t *testing.T) {
 	root := t.TempDir()
 	bundledDir := filepath.Join(root, "lib", "hs-prx")

@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/6667084/HS-PRX/internal/config"
 	"github.com/6667084/HS-PRX/internal/singbox"
 )
 
@@ -67,6 +71,18 @@ func packageName(buildMode string) string {
 		return "hs-prx-desktop"
 	}
 	return "hs-prx"
+}
+
+// effectivePackageVersion is the version an upgrade decision is based on for deb/rpm installs:
+// the lower of the running binary's version and the version recorded by the package manager.
+func effectivePackageVersion(ctx context.Context, kind InstallKind, buildMode, binaryVer string) string {
+	v := binaryVer
+	if pkgVer := installedPackageVersion(ctx, kind, packageName(buildMode)); pkgVer != "" {
+		if v == "" || singbox.CompareVersions(pkgVer, v) < 0 {
+			v = pkgVer
+		}
+	}
+	return v
 }
 
 // installedPackageVersion asks dpkg / rpm for the installed upstream version of pkg ("" if unknown).
@@ -161,12 +177,7 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 	// The package database is the source of truth: an installation whose binary was replaced in
 	// place by an older in-app upgrade still reports the old package version and gets repaired
 	// (unit file, directories, file list) by installing the current package.
-	installedVer := curVer
-	if pkgVer := installedPackageVersion(ctx, kind, packageName(buildMode)); pkgVer != "" {
-		if installedVer == "" || singbox.CompareVersions(pkgVer, installedVer) < 0 {
-			installedVer = pkgVer
-		}
-	}
+	installedVer := effectivePackageVersion(ctx, kind, buildMode, curVer)
 	if installedVer != "" && singbox.CompareVersions(installedVer, latest) >= 0 {
 		m.mu.Lock()
 		m.state.AppHasUpdate = false
@@ -205,6 +216,7 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 
 	installCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	wasActive := systemServiceActive(installCtx)
 	var tool string
 	var args []string
 	if kind == InstallDeb {
@@ -212,13 +224,25 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 	} else {
 		tool, args = "rpm", []string{"-Uvh", pkgPath}
 	}
-	if out, err := packageRun(installCtx, tool, args...); err != nil {
-		return fail(fmt.Errorf("%s 安装 %s 失败：%v（%s）", tool, assetName, err, tailText(string(out), 1200)))
+	installOut, err := packageRun(installCtx, tool, args...)
+	if err != nil {
+		return fail(fmt.Errorf("%s 安装 %s 失败：%v（%s）", tool, assetName, err, tailText(string(installOut), 1200)))
 	}
+	scriptNotes := postinstallNotes(string(installOut))
 
 	// The package replaced /usr/bin/hs-prx: confirm the installed binary reports the new version.
 	if out, err := packageRun(installCtx, PackagedExecutable, "version"); err != nil || !strings.Contains(string(out), latest) {
 		return fail(fmt.Errorf("%s 已执行，但 %s version 未报告 v%s（输出：%s）", tool, PackagedExecutable, latest, strings.TrimSpace(string(out))))
+	}
+	// postinstall migrates old data and restarts a running service; it never fails the package
+	// transaction, so verify the outcome here instead of claiming success blindly.
+	if wasActive && !systemServiceActive(installCtx) {
+		msg := fmt.Sprintf("v%s 安装包已安装，但 hs-prx 服务升级前在运行、现在未运行（可能是旧配置迁移或服务重启失败）；"+
+			"请执行 systemctl status hs-prx 与 journalctl -u hs-prx 查看原因", latest)
+		if scriptNotes != "" {
+			msg += "。安装脚本输出：" + scriptNotes
+		}
+		return fail(errors.New(msg))
 	}
 
 	m.mu.Lock()
@@ -230,15 +254,40 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 	m.mu.Unlock()
 	succeeded = true
 
+	msg := fmt.Sprintf("HS-PRX 已通过 %s 升级至 v%s（%s，SHA-256 校验通过）", tool, latest, assetName)
+	if wasActive {
+		msg += "；hs-prx 服务已由安装脚本重启"
+	} else {
+		msg += "；hs-prx 服务当前未运行，可执行 systemctl enable --now hs-prx 启动"
+	}
+	if scriptNotes != "" {
+		msg += "。安装脚本输出：" + scriptNotes
+	}
 	return AppResult{
 		Updated:        true,
 		CurrentVersion: curVer,
 		Version:        latest,
 		TargetKind:     string(kind),
 		TargetPath:     PackagedExecutable,
-		Message: fmt.Sprintf("HS-PRX 已通过 %s 升级至 v%s（%s，SHA-256 校验通过）；hs-prx 服务若在运行，安装脚本已自动重启",
-			tool, latest, assetName),
+		Message:        msg,
 	}, nil
+}
+
+// systemServiceActive reports whether hs-prx.service is active (false without systemd).
+func systemServiceActive(ctx context.Context) bool {
+	_, err := packageRun(ctx, "systemctl", "is-active", "--quiet", "hs-prx.service")
+	return err == nil
+}
+
+// postinstallNotes extracts the lines our package scripts print ("HS-PRX：…").
+func postinstallNotes(out string) string {
+	var notes []string
+	for _, line := range strings.Split(out, "\n") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "HS-PRX：") {
+			notes = append(notes, strings.TrimPrefix(line, "HS-PRX："))
+		}
+	}
+	return tailText(strings.Join(notes, "；"), 800)
 }
 
 func tailText(s string, max int) string {
@@ -247,4 +296,37 @@ func tailText(s string, max int) string {
 		return s
 	}
 	return "…" + s[len(s)-max:]
+}
+
+// LocalEndpointProxy returns a proxy URL for the first enabled local proxy port of cfg (reached via
+// loopback, with its port credentials). The root command line uses it so `sudo hs-prx update app`
+// can download through the running gateway's nodes on hosts that cannot reach GitHub directly —
+// like the service does through its internal proxy. Failures fall back to the mirror / direct path.
+func LocalEndpointProxy(cfg config.Config) (*url.URL, bool) {
+	for _, ep := range cfg.Endpoints {
+		if !ep.Enabled || ep.Port <= 0 || ep.Port > 65535 {
+			continue
+		}
+		scheme := "http"
+		switch strings.ToLower(strings.TrimSpace(ep.Protocol)) {
+		case "socks5", "socks":
+			scheme = "socks5"
+		case "", "mixed", "http":
+		default:
+			continue
+		}
+		host := strings.TrimSpace(ep.Listen)
+		switch host {
+		case "", "0.0.0.0":
+			host = "127.0.0.1"
+		case "::", "[::]":
+			host = "::1"
+		}
+		u := &url.URL{Scheme: scheme, Host: net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(ep.Port))}
+		if ep.Auth.Enabled && ep.Auth.Username != "" {
+			u.User = url.UserPassword(ep.Auth.Username, ep.Auth.Password)
+		}
+		return u, true
+	}
+	return nil, false
 }

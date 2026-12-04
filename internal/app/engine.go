@@ -933,8 +933,9 @@ func (e *Engine) Status() StatusSnapshot {
 		WebDaemonSystem:     daemon.WebSystemManageable(),
 		NativeNotifications: perm.Supported,
 		CriticalPopupDialog: BuildMode == "desktop" || (runtime.GOOS == "linux" && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "")),
-		InAppUpgrade:        deploy.InAppUpgrade,
-		WebUpdateHint:       deploy.WebUpdateHint,
+		// deb/rpm and container installs are upgraded outside the app (see UpdateState.AppUpdateHint).
+		InAppUpgrade:  deploy.InAppUpgrade && e.updater.InstallKind().UpdateMode() == updater.AppUpdateModeSelf,
+		WebUpdateHint: deploy.WebUpdateHint,
 	}
 
 	return StatusSnapshot{

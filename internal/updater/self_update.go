@@ -125,7 +125,15 @@ func (m *Manager) CheckAppUpdate(ctx context.Context) (AppCheckResult, error) {
 
 	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
 	hasUpdate := curVer != "" && singbox.CompareVersions(latest, curVer) > 0
-	assetName, _ := selectAppAssetName(latest, runtime.GOOS, runtime.GOARCH, buildMode)
+	var assetName string
+	if kind := m.InstallKind(); kind.IsPackage() {
+		// Same decision as UpdateAppViaPackage: the package database version counts.
+		installed := effectivePackageVersion(ctx, kind, buildMode, curVer)
+		hasUpdate = installed != "" && singbox.CompareVersions(latest, installed) > 0
+		assetName, _ = selectPackageAssetName(latest, packageGOARCH, buildMode, kind)
+	} else {
+		assetName, _ = selectAppAssetName(latest, runtime.GOOS, runtime.GOARCH, buildMode)
+	}
 	releaseURL := strings.TrimSpace(rel.HTMLURL)
 	if releaseURL == "" {
 		releaseURL = "https://github.com/6667084/HS-PRX/releases/tag/" + rel.TagName

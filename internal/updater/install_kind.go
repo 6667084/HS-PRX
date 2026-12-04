@@ -95,6 +95,13 @@ func detectInstallKind() InstallKind {
 	case "1", "true", "yes", "on":
 		return InstallContainer
 	}
+	// The explicit deployment override understood by the Web UI (internal/app/deploy_env.go) also
+	// marks a container. Marker files (/.dockerenv …) are deliberately not used: a deb/rpm installed
+	// inside a long-lived container is still upgraded by its package manager.
+	switch strings.ToLower(strings.TrimSpace(installKindGetenv("HS_PRX_DEPLOY_ENV"))) {
+	case "docker", "container", "podman", "k8s", "kubernetes":
+		return InstallContainer
+	}
 	if installKindGOOS != "linux" {
 		return InstallSelf
 	}

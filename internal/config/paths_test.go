@@ -438,3 +438,57 @@ func assertNoStages(t *testing.T, p Paths) {
 		}
 	}
 }
+
+func TestMigrateConcurrentRunsAreSerialised(t *testing.T) {
+	root := withPathHooks(t, "linux", 0, "")
+	legacyFixture(t, root)
+
+	type outcome struct {
+		res MigrationResult
+		err error
+	}
+	results := make(chan outcome, 4)
+	for i := 0; i < 4; i++ {
+		go func() {
+			res, err := MigrateRootToSystemDirs(false, false)
+			results <- outcome{res, err}
+		}()
+	}
+	migrated := 0
+	for i := 0; i < 4; i++ {
+		o := <-results
+		if o.err != nil {
+			t.Fatalf("concurrent migration failed: %v", o.err)
+		}
+		if o.res.Migrated {
+			migrated++
+		} else if o.res.Reason != MigrateReasonAlreadyDone {
+			t.Fatalf("unexpected concurrent result %+v", o.res)
+		}
+	}
+	if migrated != 1 {
+		t.Fatalf("exactly one run may migrate, got %d", migrated)
+	}
+	assertNoStages(t, SystemPaths())
+	if _, err := os.Stat(filepath.Join(SystemPaths().BinDir, "hs-prx-core")); err != nil {
+		t.Fatalf("data incomplete after concurrent runs: %v", err)
+	}
+}
+
+func TestMigrateWarnsAboutCoreBinaryInHomeDir(t *testing.T) {
+	root := withPathHooks(t, "linux", 0, "")
+	legacy := legacyFixture(t, root)
+	mustWrite(t, legacy.ConfigFile, `{"version":1,"updates":{"core_binary_path":"/root/bin/my-core"}}`, 0o600)
+	res, err := MigrateRootToSystemDirs(false, false)
+	if err != nil || !res.Migrated {
+		t.Fatalf("migrate: %+v err=%v", res, err)
+	}
+	if !strings.Contains(res.Message, "/root/bin/my-core") || !strings.Contains(res.Message, "ProtectHome") {
+		t.Fatalf("expected a ProtectHome warning for core_binary_path, got %q", res.Message)
+	}
+	for p, want := range map[string]bool{"/root": true, "/root/x": true, "/home/a/b": true, "/run/user/0/x": true, "/rootfs/x": false, "/usr/local/lib/hs-prx/c": false, "/homework": false} {
+		if got := HomeDirPath(p); got != want {
+			t.Errorf("HomeDirPath(%q) = %v, want %v", p, got, want)
+		}
+	}
+}

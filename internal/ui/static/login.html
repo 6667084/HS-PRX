@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>Sign in</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--fg:#1c1e21;--muted:#6b7280;--line:#d9dce1;--accent:#2563eb;--accent-fg:#fff;--err:#c62828}
+@media (prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1d2026;--fg:#e8eaed;--muted:#9aa1ab;--line:#343942;--accent:#5b8def;--accent-fg:#0b1020;--err:#ff8a80}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+main{width:100%;max-width:360px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:28px 24px}
+h1{margin:0 0 20px;font-size:20px;font-weight:600}
+label{display:block;margin-bottom:14px;font-size:13px;color:var(--muted)}
+input{display:block;width:100%;margin-top:6px;padding:10px 12px;font:inherit;font-size:16px;color:var(--fg);background:transparent;border:1px solid var(--line);border-radius:8px;outline:none}
+input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 25%,transparent)}
+button{width:100%;margin-top:6px;padding:11px;font:inherit;font-weight:600;color:var(--accent-fg);background:var(--accent);border:0;border-radius:8px;cursor:pointer}
+button:disabled{opacity:.6;cursor:default}
+#msg{min-height:20px;margin:0 0 8px;font-size:13px;color:var(--err)}
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">Sign in</h1>
+<form id="f" novalidate>
+<label><span id="lu">Username</span><input id="u" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus required></label>
+<label><span id="lp">Password</span><input id="p" name="password" type="password" autocomplete="current-password" required></label>
+<p id="msg" role="alert"></p>
+<button id="b" type="submit">Sign in</button>
+</form>
+</main>
+<script>
+(function () {
+  var zh = /^zh/i.test(navigator.language || '');
+  var L = zh
+    ? { title: '登录', user: '用户名', pass: '密码', btn: '登录', busy: '登录中…', empty: '请输入用户名和密码', fail: '登录失败，请重试', net: '网络错误，请重试' }
+    : { title: 'Sign in', user: 'Username', pass: 'Password', btn: 'Sign in', busy: 'Signing in…', empty: 'Enter username and password', fail: 'Sign-in failed, please try again', net: 'Network error, please try again' };
+  var $ = function (id) { return document.getElementById(id); };
+  document.documentElement.lang = zh ? 'zh-CN' : 'en';
+  document.title = L.title;
+  $('title').textContent = L.title;
+  $('lu').textContent = L.user;
+  $('lp').textContent = L.pass;
+  $('b').textContent = L.btn;
+  var busy = false;
+  $('f').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (busy) return;
+    var u = $('u').value.trim(), p = $('p').value;
+    if (!u || !p) { $('msg').textContent = L.empty; return; }
+    busy = true; $('b').disabled = true; $('b').textContent = L.busy; $('msg').textContent = '';
+    fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: u, password: p })
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        var d = {};
+        try { d = t ? JSON.parse(t) : {}; } catch (x) {}
+        return { ok: r.ok, d: d };
+      });
+    }).then(function (res) {
+      if (res.ok && res.d.authenticated === true) { location.replace('/'); return; }
+      throw new Error((res.d && res.d.error) || L.fail);
+    }).catch(function (err) {
+      $('msg').textContent = (err && err.message) || L.net;
+      busy = false; $('b').disabled = false; $('b').textContent = L.btn;
+      $('p').select();
+    });
+  });
+})();
+</script>
+</body>
+</html>

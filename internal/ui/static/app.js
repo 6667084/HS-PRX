@@ -105,6 +105,8 @@ let lastFlowSig = '';
 let lastPopFlowSig = '';
 let sseSource = null;
 let authGateOpen = false;
+let apiWasAuthed = false;
+let appUpdateInfo = { mode: 'self', hint: '', fetched: false };
 let countryCatalogCache = null;
 let isDraggingUI = false;
 let suppressNextClickUntil = 0;
@@ -461,11 +463,17 @@ async function api(method, path, body) {
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (resp.status === 401) {
-    showAuthGate('');
+    if (apiWasAuthed && !authGateOpen && !isDesktopClient()) {
+      // Session expired: reload so the server serves the neutral sign-in page.
+      window.location.reload();
+    } else {
+      showAuthGate('');
+    }
     const err = new Error('需要登录身份验证');
     err.status = 401;
     throw err;
   }
+  if (resp.ok) apiWasAuthed = true;
   if (!resp.ok) {
     const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`);
     err.status = resp.status;
@@ -2041,8 +2049,8 @@ function renderWebAccessRow() {
     webCopyBtn.classList.toggle('hidden', !webEnabled);
   }
   if (webAuthEditBtn) {
-    webAuthEditBtn.textContent = status.web_auth_enabled ? '修改账号密码' : '设置账号密码';
-    webAuthEditBtn.classList.toggle('hidden', !webEnabled);
+    webAuthEditBtn.textContent = status.web_auth_enabled ? '修改账号 / 密码' : '设置账号 / 密码';
+    webAuthEditBtn.classList.remove('hidden');
   }
   if (webLogoutBtn) {
     webLogoutBtn.classList.toggle('hidden', !(webEnabled && hasAnyAuth && !deskClient));
@@ -4112,8 +4120,53 @@ function renderSystem() {
   }
 }
 
+async function fetchAppUpdateInfo() {
+  appUpdateInfo.fetched = true;
+  try {
+    const res = await api('GET', '/api/updates');
+    const src = (res && res.update_state) || res || {};
+    appUpdateInfo.mode = src.app_update_mode || 'self';
+    appUpdateInfo.hint = src.app_update_hint || '';
+    renderAppUpdateCard();
+  } catch {}
+}
+
+function appUpdateMode() {
+  const us = (status && status.update_state) || {};
+  return (status && status.app_update_mode) || us.app_update_mode || appUpdateInfo.mode || 'self';
+}
+
+function appUpdateHint() {
+  const us = (status && status.update_state) || {};
+  return (status && status.app_update_hint) || us.app_update_hint || appUpdateInfo.hint || '';
+}
+
+// Render a hint sentence, showing any trailing shell command in monospace.
+function hintToHTML(hint) {
+  const m = String(hint || '').match(/^(.*?)((?:sudo |hs-prx |docker |systemctl )\S.*)$/);
+  if (!m) return esc(hint);
+  return `${esc(m[1])}<code class="mono" data-copy-cmd="${esc(m[2])}" style="user-select:all;cursor:copy;">${esc(m[2])}</code>`;
+}
+
+function showAppUpdateHintModal(hint) {
+  const text = hint || '当前安装方式不支持在界面内就地升级，请参考服务器上的升级说明。';
+  openModal('升级方式说明', `
+    <div class="stack">
+      <div class="small" style="line-height:1.7;">${hintToHTML(text)}</div>
+      <div class="form-footer">
+        <button type="button" class="btn" id="appHintCopyBtn">复制命令</button>
+        <button type="button" class="btn primary" onclick="closeModal()">知道了</button>
+      </div>
+    </div>`);
+  document.getElementById('appHintCopyBtn').addEventListener('click', () => {
+    const el = document.querySelector('#modalBackdrop [data-copy-cmd]');
+    copyText(el ? el.getAttribute('data-copy-cmd') : text);
+  });
+}
+
 function renderAppUpdateCard() {
   if (!status) return;
+  if (!appUpdateInfo.fetched && !IS_POPOVER) fetchAppUpdateInfo();
   const us = status.update_state || {};
   const badge = document.getElementById('appUpdateBadge');
   const meta = document.getElementById('appUpdateMetaLine');
@@ -4131,7 +4184,10 @@ function renderAppUpdateCard() {
   const inAppUpgrade = status.capabilities ? status.capabilities.in_app_upgrade !== false : deployEnv !== 'docker';
   const showGuideBtn = !isDesktopClient() && isWebGuideDeployEnv();
 
-  upgradeBtn.classList.toggle('hidden', !inAppUpgrade);
+  const updMode = appUpdateMode();
+  const updHint = appUpdateHint();
+  const externalUpgrade = updMode !== 'self';
+  upgradeBtn.classList.toggle('hidden', !inAppUpgrade && !externalUpgrade);
   if (guideBtn) {
     guideBtn.classList.toggle('hidden', !showGuideBtn);
     if (!inAppUpgrade) {
@@ -4158,6 +4214,11 @@ function renderAppUpdateCard() {
 
   if (us.app_error) {
     meta.textContent = `检查/升级异常：${us.app_error}`;
+  } else if (externalUpgrade && updHint) {
+    const head = us.app_has_update && us.app_latest
+      ? `当前 v${curVer} → 最新 v${us.app_latest}；`
+      : `当前 v${curVer}；`;
+    meta.innerHTML = esc(head) + hintToHTML(updHint);
   } else if (!inAppUpgrade) {
     if (us.app_has_update && us.app_latest) {
       meta.textContent = `当前 v${curVer}（${envNote}）→ 最新 v${us.app_latest}；容器部署请通过拉取最新镜像并重建容器升级，点击「查看容器升级指引」获取步骤`;
@@ -5508,11 +5569,11 @@ document.getElementById('routeQuickSeg').addEventListener('click', e => {
 function showWebAuthModal() {
   const hasExisting = !!(status && status.web_auth_enabled);
   const curUser = (status && status.web_username) || 'admin';
-  openModal(hasExisting ? '修改 Web 管理账号与密码' : '设置 Web 管理账号与密码', `
+  openModal(hasExisting ? '修改管理账号与密码' : '设置管理账号与密码', `
     <form id="webAuthForm" class="stack-sm">
       <div class="small muted">开启账号密码验证后，通过浏览器访问 Web 管理界面需登录验证；修改密码后其他已登录浏览器将自动失效。</div>
       <label class="field">
-        <span>管理账号</span>
+        <span>管理账号（可直接修改）</span>
         <input type="text" name="username" value="${esc(curUser)}" autocomplete="username" required />
       </label>
       ${hasExisting ? `
@@ -5521,8 +5582,8 @@ function showWebAuthModal() {
         <input type="password" name="current_password" autocomplete="current-password" placeholder="验证当前密码" required />
       </label>` : ''}
       <label class="field">
-        <span>${hasExisting ? '新密码（留空则仅修改账号）' : '设置登录密码（至少 4 位）'}</span>
-        <input type="password" name="new_password" autocomplete="new-password" placeholder="至少 4 位字符" ${hasExisting ? '' : 'required'} />
+        <span>${hasExisting ? '新密码（至少 8 位；留空则仅修改账号）' : '设置登录密码（至少 8 位）'}</span>
+        <input type="password" name="new_password" autocomplete="new-password" placeholder="至少 8 位字符" ${hasExisting ? '' : 'required'} />
       </label>
       <label class="field">
         <span>确认密码</span>
@@ -5549,8 +5610,8 @@ function showWebAuthModal() {
       toast('两次输入的新密码不一致');
       return;
     }
-    if (newPassword && newPassword.length < 4) {
-      toast('登录密码长度至少为 4 位');
+    if (newPassword && newPassword.length < 8) {
+      toast('登录密码长度至少为 8 位');
       return;
     }
     try {
@@ -5560,7 +5621,7 @@ function showWebAuthModal() {
         new_password: newPassword
       });
       closeModal();
-      toast('Web 管理账号密码已更新并立即生效');
+      toast(newPassword ? '管理账号与密码已更新并立即生效' : '管理账号已更新并立即生效');
       await refresh();
     } catch (err) {
       toast(err.message);
@@ -5742,8 +5803,7 @@ if (webLogoutBtn) {
       sseSource.close();
       sseSource = null;
     }
-    await showAuthGate('');
-    toast('已退出当前登录会话');
+    window.location.replace('/');
   });
 }
 
@@ -7067,11 +7127,12 @@ document.getElementById('checkAppUpdateBtn').addEventListener('click', async e =
   btn.textContent = '检查中…';
   try {
     const res = await api('POST', '/api/updates/app/check', {});
-    const canInApp = status && status.capabilities ? status.capabilities.in_app_upgrade !== false : currentDeployEnv() !== 'docker';
+    const canInApp = appUpdateMode() === 'self' && (status && status.capabilities ? status.capabilities.in_app_upgrade !== false : currentDeployEnv() !== 'docker');
+    appUpdateInfo.fetched = false;
     toast(res.has_update
       ? (canInApp
           ? `发现新版本 HS-PRX v${res.latest_version}（当前 v${res.current_version}），点击「一键升级」即可原地升级`
-          : `发现新版本 HS-PRX v${res.latest_version}（当前 v${res.current_version}），请点击「查看容器升级指引」按镜像方式升级`)
+          : `发现新版本 HS-PRX v${res.latest_version}（当前 v${res.current_version}），${appUpdateMode() === 'self' ? '请点击「查看容器升级指引」按镜像方式升级' : '请点击「一键升级」查看升级方式'}`)
       : `当前已是最新版 HS-PRX v${res.current_version}`);
     await refresh();
   } catch (err) {
@@ -7084,6 +7145,10 @@ document.getElementById('checkAppUpdateBtn').addEventListener('click', async e =
 
 document.getElementById('upgradeAppBtn').addEventListener('click', async e => {
   const btn = e.target;
+  if (appUpdateMode() !== 'self') {
+    showAppUpdateHintModal(appUpdateHint());
+    return;
+  }
   btn.disabled = true;
   const orig = btn.textContent;
   btn.textContent = '下载校验中…';

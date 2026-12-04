@@ -43,10 +43,7 @@ var (
 // (headless) or hs-prx-desktop.
 func selectPackageAssetName(ver, goarch, buildMode string, kind InstallKind) (string, error) {
 	ver = strings.TrimPrefix(strings.TrimSpace(ver), "v")
-	pkg := "hs-prx"
-	if buildMode == "desktop" {
-		pkg = "hs-prx-desktop"
-	}
+	pkg := packageName(buildMode)
 	switch kind {
 	case InstallDeb:
 		if goarch != "amd64" && goarch != "arm64" {
@@ -62,6 +59,46 @@ func selectPackageAssetName(ver, goarch, buildMode string, kind InstallKind) (st
 	default:
 		return "", fmt.Errorf("安装方式 %q 不是系统包", kind)
 	}
+}
+
+// packageName is the deb/rpm package of a build variant.
+func packageName(buildMode string) string {
+	if buildMode == "desktop" {
+		return "hs-prx-desktop"
+	}
+	return "hs-prx"
+}
+
+// installedPackageVersion asks dpkg / rpm for the installed upstream version of pkg ("" if unknown).
+func installedPackageVersion(ctx context.Context, kind InstallKind, pkg string) string {
+	qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var out []byte
+	var err error
+	switch kind {
+	case InstallDeb:
+		out, err = packageRun(qctx, "dpkg-query", "-W", "-f=${Version}", pkg)
+	case InstallRPM:
+		out, err = packageRun(qctx, "rpm", "-q", "--qf", "%{VERSION}", pkg)
+	default:
+		return ""
+	}
+	if err != nil {
+		return ""
+	}
+	v := strings.TrimSpace(string(out))
+	if i := strings.IndexByte(v, ':'); i >= 0 { // deb epoch
+		v = v[i+1:]
+	}
+	if kind == InstallDeb {
+		if i := strings.LastIndexByte(v, '-'); i > 0 { // deb revision (nfpm release "1")
+			v = v[:i]
+		}
+	}
+	if v == "" || strings.ContainsAny(v, " \n") {
+		return ""
+	}
+	return v
 }
 
 // UpdateAppViaPackage upgrades a deb/rpm installation through the package manager. It runs in the
@@ -121,7 +158,16 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 	}
 	m.mu.Unlock()
 
-	if curVer != "" && singbox.CompareVersions(curVer, latest) >= 0 {
+	// The package database is the source of truth: an installation whose binary was replaced in
+	// place by an older in-app upgrade still reports the old package version and gets repaired
+	// (unit file, directories, file list) by installing the current package.
+	installedVer := curVer
+	if pkgVer := installedPackageVersion(ctx, kind, packageName(buildMode)); pkgVer != "" {
+		if installedVer == "" || singbox.CompareVersions(pkgVer, installedVer) < 0 {
+			installedVer = pkgVer
+		}
+	}
+	if installedVer != "" && singbox.CompareVersions(installedVer, latest) >= 0 {
 		m.mu.Lock()
 		m.state.AppHasUpdate = false
 		m.mu.Unlock()
@@ -190,7 +236,7 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 		Version:        latest,
 		TargetKind:     string(kind),
 		TargetPath:     PackagedExecutable,
-		Message: fmt.Sprintf("HS-PRX 已通过 %s 升级至 v%s（%s，SHA-256 校验通过）；运行中的 hs-prx 服务已由安装脚本重启",
+		Message: fmt.Sprintf("HS-PRX 已通过 %s 升级至 v%s（%s，SHA-256 校验通过）；hs-prx 服务若在运行，安装脚本已自动重启",
 			tool, latest, assetName),
 	}, nil
 }

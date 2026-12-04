@@ -256,6 +256,8 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 	withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		switch name {
+		case "dpkg-query":
+			return []byte("1.4.0-1"), nil
 		case "dpkg":
 			if len(args) != 2 || args[0] != "-i" || !strings.HasPrefix(args[1], paths.DataDir+string(os.PathSeparator)) {
 				return nil, fmt.Errorf("unexpected dpkg args %v", args)
@@ -284,7 +286,7 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 	if string(installedPayload) != string(rel.payload) {
 		t.Fatalf("dpkg received %q, want the verified package", installedPayload)
 	}
-	if len(calls) != 2 || !strings.HasPrefix(calls[0], "dpkg -i ") || calls[1] != PackagedExecutable+" version" {
+	if len(calls) != 3 || calls[0] != "dpkg-query -W -f=${Version} hs-prx" || !strings.HasPrefix(calls[1], "dpkg -i ") || calls[2] != PackagedExecutable+" version" {
 		t.Fatalf("unexpected commands %v", calls)
 	}
 	entries, _ := os.ReadDir(paths.DataDir)
@@ -297,12 +299,50 @@ func TestUpdateAppViaPackageDeb(t *testing.T) {
 		t.Fatalf("unexpected state after package upgrade: %+v", st)
 	}
 
-	// Already up to date: nothing is downloaded or installed.
+	// A binary replaced in place by an old in-app upgrade (binary 1.5.0, dpkg still 1.4.0) is
+	// repaired by installing the package anyway.
 	calls = nil
 	mgr.SetAppInfo("1.5.0", "headless")
 	res, err = mgr.UpdateAppViaPackage(context.Background())
-	if err != nil || res.Updated || len(calls) != 0 || rel.dlHits.Load() != 1 {
+	if err != nil || !res.Updated || rel.dlHits.Load() != 2 {
+		t.Fatalf("expected package reinstall when dpkg lags behind the binary, got res=%+v err=%v calls=%v", res, err, calls)
+	}
+
+	// Package and binary both current: nothing is downloaded or installed.
+	calls = nil
+	packageRun = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if name == "dpkg-query" {
+			return []byte("1.5.0-1"), nil
+		}
+		return nil, fmt.Errorf("unexpected command %s", name)
+	}
+	res, err = mgr.UpdateAppViaPackage(context.Background())
+	if err != nil || res.Updated || len(calls) != 1 || rel.dlHits.Load() != 2 {
 		t.Fatalf("expected no-op when current, got res=%+v err=%v calls=%v dl=%d", res, err, calls, rel.dlHits.Load())
+	}
+}
+
+func TestInstalledPackageVersionParsing(t *testing.T) {
+	cases := []struct {
+		kind InstallKind
+		out  string
+		err  error
+		want string
+	}{
+		{InstallDeb, "1.10.2-1", nil, "1.10.2"},
+		{InstallDeb, "2:1.11.0-1", nil, "1.11.0"},
+		{InstallRPM, "1.10.2", nil, "1.10.2"},
+		{InstallDeb, "", errors.New("no packages found matching hs-prx"), ""},
+		{InstallSelf, "1.0.0", nil, ""},
+	}
+	for _, tc := range cases {
+		withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return []byte(tc.out), tc.err
+		})
+		if got := installedPackageVersion(context.Background(), tc.kind, "hs-prx"); got != tc.want {
+			t.Errorf("installedPackageVersion(%s, %q) = %q, want %q", tc.kind, tc.out, got, tc.want)
+		}
 	}
 }
 
@@ -311,6 +351,9 @@ func TestUpdateAppViaPackageRejectsBadOrMissingChecksum(t *testing.T) {
 	root := t.TempDir()
 	installed := false
 	withPackageHooks(t, 0, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "dpkg-query" {
+			return []byte("1.4.0-1"), nil
+		}
 		installed = true
 		return nil, nil
 	})
@@ -337,6 +380,9 @@ func TestUpdateAppViaPackageRPMDesktopAndPrivileges(t *testing.T) {
 	root := t.TempDir()
 	var calls []string
 	run := func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if name == "rpm" && len(args) > 0 && args[0] == "-q" {
+			return []byte("1.4.0"), nil
+		}
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		if name == PackagedExecutable {
 			return []byte("hs-prx 1.5.0 (linux/amd64, desktop)"), nil

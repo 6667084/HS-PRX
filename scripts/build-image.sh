@@ -13,6 +13,7 @@
 #   IMAGE            镜像名（默认 ghcr.io/6667084/hs-prx，必须全小写）
 #   LATEST=0         PUSH=1 时不更新 latest 标签（默认同时推送 <version> 与 latest）
 #   REBUILD=1        忽略已有的 dist/linux-headless-<arch>/，强制重新编译
+#   SMOKE_TEST=1     仅本地加载模式：加载后以加固参数启动容器做冒烟测试（CI 使用）
 #   SINGBOX_VERSION  内置内核版本（默认取 dist/linux-headless-<arch>/THIRD_PARTY_NOTICES.txt 中记录的版本）
 #   CERTS_IMAGE      提供 CA 证书包的基础镜像（默认 alpine:3.22，拉不到 Docker Hub 时换成镜像站地址）
 #
@@ -32,6 +33,9 @@ SAVE="${SAVE:-0}"
 PUSH="${PUSH:-0}"
 LATEST="${LATEST:-1}"
 REBUILD="${REBUILD:-0}"
+SMOKE_TEST="${SMOKE_TEST:-0}"
+SMOKE_STRICT="${SMOKE_STRICT:-1}"
+SMOKE_FAILED=0
 CERTS_IMAGE="${CERTS_IMAGE:-alpine:3.22}"
 
 die() {
@@ -213,9 +217,66 @@ save_archive() {
   if docker save --help 2>/dev/null | grep -q -- '--platform'; then
     platform_args=(--platform "linux/${arch}")
   fi
-  docker save "${platform_args[@]}" "${IMAGE}:${VERSION}" | gzip -9 > "$out.tmp"
+  if ! docker save "${platform_args[@]}" "${IMAGE}:${VERSION}" | gzip -9 > "$out.tmp"; then
+    # 旧版存储驱动可能不支持 --platform；此时本地标签本来就只对应一个平台，整体导出即可。
+    [ "${#platform_args[@]}" -gt 0 ] || die "docker save 失败"
+    echo "docker save --platform 不可用，改为整体导出" >&2
+    docker save "${IMAGE}:${VERSION}" | gzip -9 > "$out.tmp"
+  fi
   mv "$out.tmp" "$out"
   echo "已导出：${out}（$(du -h "$out" | awk '{print $1}')）"
+}
+
+# 冒烟测试：以 compose 同等的加固参数（非 root、只读根文件系统、cap_drop ALL）在无网络容器里启动服务，
+# 确认二进制与内核都能在 scratch 中执行、服务能写数据卷并就绪。
+smoke_test() {
+  local ref="$1" name="hs-prx-smoke-$$" status="" i=0
+  echo "冒烟测试 ${ref} ..."
+  docker run --rm --network none "$ref" version
+  docker run --rm --network none --entrypoint /usr/lib/hs-prx/hs-prx-core "$ref" version >/dev/null \
+    || die "镜像内的内核 /usr/lib/hs-prx/hs-prx-core 无法执行（是否为静态链接？）"
+
+  smoke_cleanup() {
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    docker volume rm "$name" >/dev/null 2>&1 || true
+  }
+  trap smoke_cleanup EXIT
+  docker volume create "$name" >/dev/null
+  docker run -d --name "$name" --network none --init --user 65532:65532 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true -v "$name:/data" "$ref" >/dev/null
+
+  # 等服务就绪且内核进程跑起来（最多 30 秒）。
+  while [ "$i" -lt 30 ]; do
+    if status="$(docker exec "$name" hs-prx status --json 2>/dev/null)" \
+      && printf '%s\n' "$status" | sed -n '/"core"/,/}/p' | grep -q '"running": true'; then
+      break
+    fi
+    status=""
+    sleep 1
+    i=$((i + 1))
+  done
+  if [ -z "$status" ]; then
+    docker logs "$name" >&2 || true
+    docker exec "$name" hs-prx status >&2 || true
+    smoke_fail "30 秒内服务未就绪或内核未运行"
+  fi
+  if ! docker exec "$name" hs-prx healthcheck >/dev/null; then
+    smoke_fail "hs-prx healthcheck 未通过（镜像 HEALTHCHECK 依赖它）"
+  fi
+  if [ "$SMOKE_FAILED" = "0" ]; then
+    echo "冒烟测试通过：服务已就绪、内核在运行、healthcheck 正常"
+  fi
+  smoke_cleanup
+  trap - EXIT
+}
+
+# SMOKE_STRICT=0 时只告警不退出（仅用于在旧代码上调试本脚本）。
+smoke_fail() {
+  if [ "$SMOKE_STRICT" = "1" ]; then
+    die "冒烟测试失败：$*"
+  fi
+  echo "警告：冒烟测试项未通过：$*" >&2
+  SMOKE_FAILED=1
 }
 
 # 本机架构排在最后：多架构导出结束后，本地标签指向能直接运行的镜像。
@@ -262,4 +323,7 @@ if [ "$SAVE" != "1" ] && [ "$PUSH" != "1" ]; then
   build --platform "linux/${arch}" --load --tag "${IMAGE}:${VERSION}"
   check_local_arch "$arch"
   echo "已加载到本地 Docker：${IMAGE}:${VERSION}（linux/${arch}）"
+  if [ "$SMOKE_TEST" = "1" ]; then
+    smoke_test "${IMAGE}:${VERSION}"
+  fi
 fi

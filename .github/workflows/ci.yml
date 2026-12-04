@@ -34,6 +34,31 @@ jobs:
           MODE=both PACKAGE=1 GOARCH=amd64 ./scripts/build-linux.sh
           MODE=headless PACKAGE=1 GOARCH=arm64 ./scripts/build-linux.sh
 
+  container:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Lint compose files, Dockerfile and shell scripts
+        run: |
+          docker compose -f compose.yml config -q
+          docker compose -f compose.bridge.yml config -q
+          VER="$(sed -n 's/^VERSION[[:space:]]*?=[[:space:]]*//p' Makefile | head -n 1)"
+          for f in compose.yml compose.bridge.yml; do
+            if ! grep -q "HS_PRX_VERSION:-${VER}}" "$f"; then
+              echo "::warning file=$f::默认镜像版本与 Makefile VERSION（${VER}）不一致（发布时 Release 附件会自动改成发布版本）"
+            fi
+          done
+          docker buildx build --check .
+          shellcheck scripts/install.sh scripts/build-image.sh
+      - name: Build amd64 image and smoke-test it (no push)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ARCHS=amd64 SMOKE_TEST=1 ./scripts/build-image.sh
+
   test-macos:
     runs-on: macos-latest
     steps:

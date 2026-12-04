@@ -474,21 +474,3 @@ func TestMigrateConcurrentRunsAreSerialised(t *testing.T) {
 		t.Fatalf("data incomplete after concurrent runs: %v", err)
 	}
 }
-
-func TestMigrateWarnsAboutCoreBinaryInHomeDir(t *testing.T) {
-	root := withPathHooks(t, "linux", 0, "")
-	legacy := legacyFixture(t, root)
-	mustWrite(t, legacy.ConfigFile, `{"version":1,"updates":{"core_binary_path":"/root/bin/my-core"}}`, 0o600)
-	res, err := MigrateRootToSystemDirs(false, false)
-	if err != nil || !res.Migrated {
-		t.Fatalf("migrate: %+v err=%v", res, err)
-	}
-	if !strings.Contains(res.Message, "/root/bin/my-core") || !strings.Contains(res.Message, "ProtectHome") {
-		t.Fatalf("expected a ProtectHome warning for core_binary_path, got %q", res.Message)
-	}
-	for p, want := range map[string]bool{"/root": true, "/root/x": true, "/home/a/b": true, "/run/user/0/x": true, "/rootfs/x": false, "/usr/local/lib/hs-prx/c": false, "/homework": false} {
-		if got := HomeDirPath(p); got != want {
-			t.Errorf("HomeDirPath(%q) = %v, want %v", p, got, want)
-		}
-	}
-}

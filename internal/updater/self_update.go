@@ -127,10 +127,13 @@ func (m *Manager) CheckAppUpdate(ctx context.Context) (AppCheckResult, error) {
 	hasUpdate := curVer != "" && singbox.CompareVersions(latest, curVer) > 0
 	var assetName string
 	if kind := m.InstallKind(); kind.IsPackage() {
-		// Same decision as UpdateAppViaPackage: the package database version counts.
-		installed := effectivePackageVersion(ctx, kind, buildMode, curVer)
-		hasUpdate = installed != "" && singbox.CompareVersions(latest, installed) > 0
-		assetName, _ = selectPackageAssetName(latest, packageGOARCH, buildMode, kind)
+		// Same decision as UpdateAppViaPackage: the owning package and its recorded version count.
+		// If the owner cannot be determined, report on the binary version and name no asset.
+		if pkg, perr := ownerPackage(ctx, kind); perr == nil {
+			installed := effectivePackageVersion(ctx, kind, pkg, curVer)
+			hasUpdate = installed != "" && singbox.CompareVersions(latest, installed) > 0
+			assetName, _ = selectPackageAssetName(latest, packageGOARCH, pkg, kind)
+		}
 	} else {
 		assetName, _ = selectAppAssetName(latest, runtime.GOOS, runtime.GOARCH, buildMode)
 	}

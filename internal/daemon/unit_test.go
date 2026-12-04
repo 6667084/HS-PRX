@@ -15,7 +15,7 @@ var hardeningDirectives = []string{
 	"NoNewPrivileges=yes",
 	"ProtectSystem=strict",
 	"ReadWritePaths=-/etc/hs-prx /var/lib/hs-prx",
-	"ProtectHome=yes",
+	"ProtectHome=read-only",
 	"PrivateTmp=yes",
 	"ProtectKernelTunables=yes",
 	"ProtectKernelModules=yes",
@@ -96,9 +96,12 @@ func TestSystemUnitHardeningScopeAndMemoryMax(t *testing.T) {
 	if !strings.Contains(selfUnit, "ReadWritePaths=-/usr/local/bin -/usr/local/lib/hs-prx -/usr/local/share/hs-prx\n") {
 		t.Fatalf("self-installed unit must allow in-place upgrade of its own files:\n%s", selfUnit)
 	}
+	// Below a home directory: home stays readable (custom core paths keep working) and the
+	// deeper ReadWritePaths= entries still let the binary upgrade itself.
 	homeBin := buildLinuxSystemdUnit("/root/bin/hs-prx", sys, true, "", "")
-	if strings.Contains(homeBin, "ProtectHome=") {
-		t.Fatalf("ProtectHome would hide a binary installed below /root:\n%s", homeBin)
+	if !strings.Contains(homeBin, "\nProtectHome=read-only\n") || strings.Contains(homeBin, "ProtectHome=yes") ||
+		!strings.Contains(homeBin, "ReadWritePaths=-/root/bin -/root/lib/hs-prx -/root/share/hs-prx\n") {
+		t.Fatalf("home-installed binary must get read-only home plus its own writable dirs:\n%s", homeBin)
 	}
 
 	// Legacy home layout, non-root users and user units keep the previous, unhardened unit.

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -279,44 +278,7 @@ func MigrateDirs(legacy, target Paths) (MigrationResult, error) {
 	res.Files = files
 	res.Message = fmt.Sprintf("已迁移 %d 个文件：%s → %s，%s → %s（旧目录已保留，可用于回滚）",
 		files, legacy.ConfigDir, target.ConfigDir, legacy.DataDir, target.DataDir)
-	if p := homeCoreBinaryPath(target.ConfigFile); p != "" {
-		res.Message += fmt.Sprintf("。注意：配置中的自定义内核路径 core_binary_path=%s 位于用户主目录，"+
-			"系统服务（ProtectHome=yes）无法访问，请将内核移到 /usr/local/lib/hs-prx 等位置后修改该项，或清空该项使用内置内核", p)
-	}
 	return res, nil
-}
-
-// HomeDirPath reports whether p lies below /root, /home or /run/user, which the hardened system
-// service cannot see (ProtectHome=yes).
-func HomeDirPath(p string) bool {
-	clean := filepath.Clean(strings.TrimSpace(p))
-	for _, root := range []string{"/root", "/home", "/run/user"} {
-		if clean == root || strings.HasPrefix(clean, root+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-// homeCoreBinaryPath returns updates.core_binary_path from a config file when it points below a
-// home directory ("" otherwise).
-func homeCoreBinaryPath(configFile string) string {
-	data, err := os.ReadFile(configFile)
-	if err != nil {
-		return ""
-	}
-	var partial struct {
-		Updates struct {
-			CoreBinaryPath string `json:"core_binary_path"`
-		} `json:"updates"`
-	}
-	if json.Unmarshal(data, &partial) != nil {
-		return ""
-	}
-	if p := strings.TrimSpace(partial.Updates.CoreBinaryPath); p != "" && HomeDirPath(p) {
-		return p
-	}
-	return ""
 }
 
 // lockDirExclusive takes an exclusive flock on a directory (retrying until timeout).

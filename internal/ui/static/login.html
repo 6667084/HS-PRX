@@ -27,7 +27,7 @@ button:disabled{opacity:.6;cursor:default}
 <body>
 <main>
 <h1 id="title">Sign in</h1>
-<form id="f" novalidate>
+<form id="f" method="post" action="/api/auth/login" novalidate>
 <div id="gu">
 <label><span id="lu">Username</span><input id="u" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus required></label>
 <label><span id="lp">Password</span><input id="p" name="password" type="password" autocomplete="current-password" required></label>

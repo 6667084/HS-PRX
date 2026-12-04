@@ -123,29 +123,28 @@ type proxySnippets struct {
 // HTTPS in front of the loopback management listener. The UI keeps an SSE stream open, so
 // buffering must be off and read timeouts generous; Host and X-Forwarded-* are passed so the
 // server can validate the declared domain, mark cookies Secure and throttle by real client IP.
-func buildReverseProxySnippets(domains []string, upstreamPort int) proxySnippets {
+//
+// upstream is the host:port the proxy should connect to (see proxyUpstream).
+func buildReverseProxySnippets(domains []string, upstream string) proxySnippets {
 	if len(domains) == 0 {
 		domains = []string{placeholderDomain}
 	}
-	if upstreamPort <= 0 {
-		upstreamPort = defaultWebListenPort
+	if strings.TrimSpace(upstream) == "" {
+		upstream = proxyUpstream("")
 	}
 	names := strings.Join(domains, " ")
 	first := domains[0]
-	upstream := "127.0.0.1:" + strconv.Itoa(upstreamPort)
 
 	var ng strings.Builder
 	fmt.Fprintf(&ng, `# Nginx：%s → http://%s（证书路径请按实际填写）
 server {
     listen 80;
-    listen [::]:80;
     server_name %s;
     return 301 https://$host$request_uri;
 }
 
 server {
     listen 443 ssl;
-    listen [::]:443 ssl;
     server_name %s;
 
     ssl_certificate     /etc/letsencrypt/live/%s/fullchain.pem;
@@ -201,13 +200,29 @@ server {
 	return proxySnippets{Nginx: ng.String(), Caddy: cd.String(), OnePanel: op.String()}
 }
 
+// proxyUpstream turns the API listen address into the address a reverse proxy on this host
+// should connect to: wildcard binds and localhost map to 127.0.0.1; a specific address
+// (127.0.0.1, ::1, a LAN address, ...) is used as is, since only that address accepts.
+func proxyUpstream(listen string) string {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(listen))
+	port, _ := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		host, port = "", defaultWebListenPort
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" || host == "localhost" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
 func sshTunnelCommand(port int) string {
 	p := strconv.Itoa(port)
 	return "ssh -N -L " + p + ":127.0.0.1:" + p + " <用户>@<服务器地址>"
 }
 
-func printProxySnippets(domains []string, port int) {
-	sn := buildReverseProxySnippets(domains, port)
+func printProxySnippets(domains []string, upstream string) {
+	sn := buildReverseProxySnippets(domains, upstream)
 	fmt.Println()
 	fmt.Println("—— Nginx 反向代理配置（可直接粘贴）——")
 	fmt.Print(sn.Nginx)
@@ -217,11 +232,11 @@ func printProxySnippets(domains []string, port int) {
 	fmt.Println()
 	fmt.Print(sn.OnePanel)
 	fmt.Println()
-	fmt.Println("要点：反向代理到 http://127.0.0.1:" + strconv.Itoa(port) + "，务必启用 HTTPS；经反代访问时必须已设置登录凭据，否则请求会被拒绝。")
+	fmt.Println("要点：反向代理到 http://" + upstream + "，务必启用 HTTPS 并传递 X-Forwarded-Proto；经反代访问时必须已设置登录凭据，否则请求会被拒绝。")
 }
 
-func addSnippetFields(out map[string]any, domains []string, port int) {
-	sn := buildReverseProxySnippets(domains, port)
+func addSnippetFields(out map[string]any, domains []string, upstream string) {
+	sn := buildReverseProxySnippets(domains, upstream)
 	out["nginx_snippet"] = sn.Nginx
 	out["caddy_snippet"] = sn.Caddy
 	out["onepanel_guide"] = sn.OnePanel
@@ -270,6 +285,11 @@ func ensureRandomWebConfig(ctx *cliContext) (*webBootstrap, error) {
 		return nil, err
 	}
 	if cfg.API.HasWebCredentials() {
+		return nil, nil
+	}
+	if readRuntimeAPIListen(ctx.paths) != "" {
+		// Another instance owns the config right now; writing behind its back could be
+		// overwritten by it. serve will wait for / refuse that instance anyway.
 		return nil, nil
 	}
 	user, err := pickWebUsername(cfg.API.WebUsername, "", true)
@@ -495,7 +515,7 @@ func chooseWebListen(ctx *cliContext, cfg config.Config, listenFlag string, publ
 			host = "127.0.0.1"
 		}
 	}
-	if host != "localhost" {
+	if host != "localhost" && host != "" { // "" (e.g. a stored ":18080") means all interfaces
 		if _, err := netip.ParseAddr(host); err != nil {
 			return "", fmt.Errorf("无效的监听地址 %q（应为 IP，例如 127.0.0.1 或 0.0.0.0）", host)
 		}
@@ -648,7 +668,7 @@ func cmdWebEnable(ctx *cliContext, args []string) int {
 		out["ssh_tunnel"] = sshTunnelCommand(chosenPort)
 	}
 	if len(addDomains) > 0 {
-		addSnippetFields(out, addDomains, chosenPort)
+		addSnippetFields(out, addDomains, proxyUpstream(listen))
 	}
 	if ctx.jsonOut {
 		return printJSON(out)
@@ -693,7 +713,7 @@ func cmdWebEnable(ctx *cliContext, args []string) int {
 		}
 	}
 	if len(addDomains) > 0 {
-		printProxySnippets(addDomains, chosenPort)
+		printProxySnippets(addDomains, proxyUpstream(listen))
 	}
 	return 0
 }
@@ -856,13 +876,12 @@ func savePublicHosts(ctx *cliContext, hosts []string, live bool) ([]string, erro
 	return saved, err
 }
 
-func webAPIPort(ctx *cliContext, cfg config.Config) int {
-	if rt := readRuntimeAPIListen(ctx.paths); rt != "" {
-		if p := listenPort(rt); p > 0 {
-			return p
-		}
+// webAPIUpstream is the reverse proxy upstream for the live listener (or the configured one).
+func webAPIUpstream(ctx *cliContext, cfg config.Config) string {
+	if rt := readRuntimeAPIListen(ctx.paths); rt != "" && listenPort(rt) > 0 {
+		return proxyUpstream(rt)
 	}
-	return listenPort(cfg.API.Listen)
+	return proxyUpstream(cfg.API.Listen)
 }
 
 func cmdWebDomain(ctx *cliContext, args []string) int {
@@ -930,11 +949,11 @@ func cmdWebDomain(ctx *cliContext, args []string) int {
 		if changed == nil {
 			changed = []string{}
 		}
-		port := webAPIPort(ctx, cfg)
+		upstream := webAPIUpstream(ctx, cfg)
 		out := map[string]any{"public_hosts": saved, "live_synced": live}
 		if action == "add" {
 			out["added"] = changed
-			addSnippetFields(out, targets, port)
+			addSnippetFields(out, targets, upstream)
 		} else {
 			out["removed"] = changed
 		}
@@ -953,7 +972,7 @@ func cmdWebDomain(ctx *cliContext, args []string) int {
 			} else if !cfg.API.IsWebUIEnabled() {
 				fmt.Println("  注意：Web 管理界面当前处于关闭状态，执行 hs-prx web on 后才能通过域名访问")
 			}
-			printProxySnippets(targets, port)
+			printProxySnippets(targets, upstream)
 		case "clear":
 			fmt.Printf("已清空全部对外域名%s\n", suffix)
 		default:
@@ -990,10 +1009,10 @@ func cmdWebProxyConfig(ctx *cliContext, args []string) int {
 		list = append([]string{}, cfg.API.PublicHosts...)
 	}
 	placeholder := len(list) == 0
-	port := webAPIPort(ctx, cfg)
+	upstream := webAPIUpstream(ctx, cfg)
 	if ctx.jsonOut {
-		out := map[string]any{"domains": list, "port": port, "placeholder": placeholder}
-		addSnippetFields(out, list, port)
+		out := map[string]any{"domains": list, "upstream": upstream, "placeholder": placeholder}
+		addSnippetFields(out, list, upstream)
 		return printJSON(out)
 	}
 	if placeholder {
@@ -1013,7 +1032,7 @@ func cmdWebProxyConfig(ctx *cliContext, args []string) int {
 			fmt.Printf("提示：%s 尚未声明，请执行 hs-prx web domain add %s，否则请求会因主机名未被允许而被拒绝\n", strings.Join(missing, "、"), strings.Join(missing, " "))
 		}
 	}
-	printProxySnippets(list, port)
+	printProxySnippets(list, upstream)
 	return 0
 }
 

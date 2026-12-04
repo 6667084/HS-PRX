@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -27,7 +28,10 @@ func CleanPublicHost(raw string) (string, error) {
 	if strings.ContainsAny(h, "/?#") {
 		return "", fmt.Errorf("对外域名 %q 无效：只填主机名，不支持路径（请为管理界面使用独立的域名或子域名）", raw)
 	}
-	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
+	if hostOnly, port, err := net.SplitHostPort(h); err == nil {
+		if n, convErr := strconv.Atoi(port); convErr != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return "", fmt.Errorf("对外域名 %q 无效：端口不正确（只填主机名即可）", raw)
+		}
 		h = hostOnly
 	}
 	h = normalizePublicHost(h)

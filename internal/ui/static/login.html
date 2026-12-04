@@ -18,7 +18,7 @@ button:disabled{opacity:.6;cursor:default}
 </style>
 </head>
 <body>
-<form id="f" autocomplete="on">
+<form id="f" method="post" action="/api/auth/login" autocomplete="on">
   <h1>登录</h1>
   <label>账号<input id="u" name="username" autocomplete="username" required></label>
   <label>密码<input id="p" name="password" type="password" autocomplete="current-password" required></label>

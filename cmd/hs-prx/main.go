@@ -483,10 +483,13 @@ func cmdServe(ctx *cliContext, args []string) int {
 			for _, u := range urls {
 				fmt.Printf("  Web 管理入口：%s\n", u)
 			}
-			if bootstrap != nil {
+			if bootstrap != nil && liveCfg.API.WebUsername == bootstrap.Username &&
+				config.VerifyPassword(liveCfg.API.WebPasswordHash, bootstrap.Password) {
 				fmt.Println("  已自动生成 Web 登录凭据（密码只显示这一次，请立即妥善保存；之后可用 hs-prx web passwd 重置）：")
 				fmt.Printf("    登录账号：%s\n", bootstrap.Username)
 				fmt.Printf("    登录密码：%s\n", bootstrap.Password)
+			} else if bootstrap != nil {
+				fmt.Println("  Web 登录凭据在启动期间已被其他操作修改，请执行 hs-prx web passwd 重新设置密码")
 			} else if liveCfg.API.HasAuth() {
 				fmt.Println("  已启用身份验证保护：查看登录账号执行 hs-prx web info，忘记密码执行 hs-prx web passwd 重置")
 			}

@@ -43,6 +43,15 @@ func TestHashAndVerifyPassword(t *testing.T) {
 	if _, err := HashPassword(""); err == nil {
 		t.Fatal("empty password must not be hashed")
 	}
+	// Older versions had no length limit: long legacy passwords must still migrate and verify.
+	long := strings.Repeat("placeholder-", 200)
+	lh, err := HashPassword(long)
+	if err != nil || !VerifyPassword(lh, long) {
+		t.Fatalf("long legacy password must survive hashing: %v", err)
+	}
+	if err := CheckNewPassword(long); err == nil {
+		t.Fatal("new passwords keep the 1024 byte limit")
+	}
 }
 
 func TestVerifyPasswordRejectsMalformedOrAbusiveHashes(t *testing.T) {
@@ -228,11 +237,9 @@ func TestStoreLoadMigrationFailureKeepsOriginal(t *testing.T) {
 	paths := testPaths(t)
 	writeLegacyConfig(t, paths, testLegacyPass)
 	store := NewStore(paths)
-	// Create the lock file up front, then make the directory read-only so the atomic rewrite
-	// (temp file + rename) cannot happen.
-	if f, err := os.OpenFile(filepath.Join(paths.ConfigDir, ".config.lock"), os.O_CREATE|os.O_RDWR, 0o600); err == nil {
-		f.Close()
-	}
+	// Read-only directory without a lock file (e.g. a read-only mount of an old install): the
+	// lock file cannot be created and the atomic rewrite (temp file + rename) cannot happen.
+	_ = os.Remove(filepath.Join(paths.ConfigDir, ".config.lock"))
 	before, _ := os.ReadFile(paths.ConfigFile)
 	if err := os.Chmod(paths.ConfigDir, 0o500); err != nil {
 		t.Fatal(err)
@@ -286,6 +293,7 @@ func TestPublicHostsCleanValidateAndNormalize(t *testing.T) {
 		"", "   ", "*.example.test", "user@panel.example.test", "panel example.test",
 		"panel.example.test/path", "panel_example.test", "-panel.example.test", "panel..example.test",
 		"https://panel.example.test/x", "panel.example.test/?q=1", "ftp://panel.example.test",
+		"panel.example.test:abc", "panel.example.test:0", "panel.example.test:70000",
 		"localhost", "app.localhost", "127.0.0.1", "0.0.0.0", "[::1]", "2001:db8::1", "中文.example.test",
 	}
 	for _, in := range bad {

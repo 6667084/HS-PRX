@@ -19,9 +19,12 @@ var forwardHeaderNames = []string{
 	"Forwarded",
 }
 
+// hasForwardHeaders reports whether any forwarding header is present at all. Presence (not a
+// non-empty value) is what counts, so an empty "X-Forwarded-For:" still marks the request as
+// relayed for the conservative checks that rely on this.
 func hasForwardHeaders(r *http.Request) bool {
 	for _, name := range forwardHeaderNames {
-		if strings.TrimSpace(r.Header.Get(name)) != "" {
+		if _, ok := r.Header[http.CanonicalHeaderKey(name)]; ok {
 			return true
 		}
 	}

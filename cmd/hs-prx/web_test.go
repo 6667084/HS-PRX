@@ -486,11 +486,27 @@ func TestResolveSecretFlag(t *testing.T) {
 }
 
 func TestBuildReverseProxySnippetsDefaults(t *testing.T) {
-	sn := buildReverseProxySnippets(nil, 0)
+	sn := buildReverseProxySnippets(nil, "")
 	if !strings.Contains(sn.Nginx, "server_name "+placeholderDomain+";") || !strings.Contains(sn.Nginx, "127.0.0.1:"+strconv.Itoa(defaultWebListenPort)) {
 		t.Fatalf("defaults not applied:\n%s", sn.Nginx)
 	}
-	sn = buildReverseProxySnippets([]string{"panel.example.test"}, 24567)
+	for listen, want := range map[string]string{
+		"127.0.0.1:24567":   "127.0.0.1:24567",
+		"0.0.0.0:24567":     "127.0.0.1:24567",
+		":24567":            "127.0.0.1:24567",
+		"[::]:24567":        "127.0.0.1:24567",
+		"[::1]:24567":       "[::1]:24567",
+		"192.0.2.10:24567":  "192.0.2.10:24567",
+		"127.0.0.1:0":       "127.0.0.1:" + strconv.Itoa(defaultWebListenPort),
+		"localhost:24567":   "127.0.0.1:24567",
+		"127.0.0.2:24567":   "127.0.0.2:24567",
+		"not-a-listen-addr": "127.0.0.1:" + strconv.Itoa(defaultWebListenPort),
+	} {
+		if got := proxyUpstream(listen); got != want {
+			t.Errorf("proxyUpstream(%q) = %q, want %q", listen, got, want)
+		}
+	}
+	sn = buildReverseProxySnippets([]string{"panel.example.test"}, "127.0.0.1:24567")
 	for _, s := range []string{sn.Nginx, sn.Caddy, sn.OnePanel} {
 		if !strings.Contains(s, "127.0.0.1:24567") || !strings.Contains(s, "panel.example.test") {
 			t.Fatalf("snippet missing upstream or domain:\n%s", s)
@@ -498,5 +514,31 @@ func TestBuildReverseProxySnippetsDefaults(t *testing.T) {
 	}
 	if !strings.Contains(sn.Nginx, "return 301 https://$host$request_uri;") || !strings.Contains(sn.Nginx, "/etc/letsencrypt/live/panel.example.test/fullchain.pem") {
 		t.Fatalf("nginx snippet must redirect to HTTPS and reference the certificate:\n%s", sn.Nginx)
+	}
+}
+
+func TestWebEnableKeepsWildcardListenWithoutHost(t *testing.T) {
+	env, paths := isolatedCLIEnv(t)
+	nonInteractive(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	listen := ":" + strconv.Itoa(port)
+	seedConfig(t, paths, func(c *config.Config) {
+		c.API.Listen = listen
+		c.API.Token = "placeholder-token-wildcard"
+	})
+	code, out, errOut := captureRun(t, env, "web", "enable", "--json")
+	if code != 0 {
+		t.Fatalf("web enable with a stored %q listen failed: %s", listen, errOut)
+	}
+	if res := decodeJSONOut(t, out); res["listen"] != listen || res["remote_enabled"] != true {
+		t.Fatalf("a wildcard listen must be preserved: %v", res)
+	}
+	if loadCfg(t, paths).API.Listen != listen {
+		t.Fatal("persisted listen changed")
 	}
 }

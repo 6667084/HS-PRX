@@ -28,6 +28,10 @@ const (
 	// passwords keep working after they are migrated to a hash.
 	MinWebPasswordLength = 8
 	maxWebPasswordBytes  = 1024
+	// maxHashablePasswordBytes bounds what HashPassword/VerifyPassword accept. It is far above
+	// maxWebPasswordBytes so long passwords from older versions (which had no limit) survive
+	// migration; HMAC pre-hashes long keys, so the cost does not grow with the length.
+	maxHashablePasswordBytes = 64 << 10
 )
 
 // PasswordHashIterations is the PBKDF2-HMAC-SHA256 work factor used for newly created hashes.
@@ -41,8 +45,8 @@ func HashPassword(pw string) (string, error) {
 	if pw == "" {
 		return "", errors.New("密码不能为空")
 	}
-	if len(pw) > maxWebPasswordBytes {
-		return "", fmt.Errorf("密码过长（最多 %d 字节）", maxWebPasswordBytes)
+	if len(pw) > maxHashablePasswordBytes {
+		return "", fmt.Errorf("密码过长（最多 %d 字节）", maxHashablePasswordBytes)
 	}
 	iter := PasswordHashIterations
 	if iter < minPasswordHashIterations {
@@ -103,7 +107,7 @@ func IsValidPasswordHash(encoded string) bool {
 // comparison. Malformed hashes and out-of-range iteration counts never match.
 func VerifyPassword(encoded, pw string) bool {
 	iter, salt, want, ok := parsePasswordHash(encoded)
-	if !ok || pw == "" || len(pw) > maxWebPasswordBytes {
+	if !ok || pw == "" || len(pw) > maxHashablePasswordBytes {
 		return false
 	}
 	got, err := pbkdf2.Key(sha256.New, pw, salt, iter, len(want))

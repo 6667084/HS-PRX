@@ -915,6 +915,13 @@ func (s *Store) withFileLock(exclusive bool, fn func() error) error {
 	}
 	lockPath := filepath.Join(s.paths.ConfigDir, ".config.lock")
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil && !exclusive {
+		// Read-only config directory or mount: readers still lock an existing lock file
+		// read-only, or proceed unlocked when even that is impossible (nobody can write).
+		if f, err = os.Open(lockPath); err != nil {
+			return fn()
+		}
+	}
 	if err != nil {
 		return err
 	}

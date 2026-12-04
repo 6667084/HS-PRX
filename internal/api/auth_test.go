@@ -222,6 +222,7 @@ func TestReverseProxyWithoutCredentialsIsRefused(t *testing.T) {
 		{"forwarded headers", e.host, []reqOpt{header("X-Forwarded-For", "198.51.100.7")}},
 		{"x-real-ip", e.host, []reqOpt{header("X-Real-IP", "198.51.100.7")}},
 		{"proto only", e.host, []reqOpt{header("X-Forwarded-Proto", "https")}},
+		{"empty forwarded header", e.host, []reqOpt{header("Forwarded", "")}},
 		{"declared host", tPublic, nil},
 	}
 	for _, tc := range cases {
@@ -294,6 +295,9 @@ func TestForwardedHeaderTrust(t *testing.T) {
 	if e.srv.isDesktopRequest(deskReq(tExtPeer, e.host, spoof)) {
 		t.Fatal("remote peer must never be treated as desktop")
 	}
+	if e.srv.isDesktopRequest(deskReq(tLoopPeer, e.host, map[string]string{"X-Forwarded-For": ""})) {
+		t.Fatal("an empty forwarding header still marks the request as proxied")
+	}
 	legacy := mk(tLoopPeer, nil)
 	legacy.Host = e.host
 	legacy.AddCookie(&http.Cookie{Name: legacyDesktopCookieName, Value: dk})
@@ -318,15 +322,20 @@ func TestForwardedHeaderTrust(t *testing.T) {
 	if sc := sessionCookieFrom(rec); rec.Code != http.StatusOK || sc == nil || sc.Secure {
 		t.Fatalf("plain loopback login must not set Secure: %d %+v", rec.Code, sc)
 	}
-	// A remote peer spoofing X-Forwarded-Proto does not get Secure either.
+	// A remote peer spoofing X-Forwarded-Proto is not HTTPS: sign-in via the public name is refused.
 	rec = e.do(http.MethodPost, tPublic, "/api/auth/login", loginBody(tUser, tPass), peer(tExtPeer), header("X-Forwarded-Proto", "https"))
-	if sc := sessionCookieFrom(rec); rec.Code != http.StatusOK || sc == nil || sc.Secure {
-		t.Fatalf("spoofed proto must not set Secure: %d %+v", rec.Code, sc)
+	if rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil || !strings.Contains(rec.Body.String(), "HTTPS") {
+		t.Fatalf("spoofed proto must not count as HTTPS: %d %s", rec.Code, rec.Body.String())
+	}
+	// Same for a local proxy that forgot X-Forwarded-Proto (or terminates plain HTTP).
+	rec = e.do(http.MethodPost, tPublic, "/api/auth/login", loginBody(tUser, tPass), header("X-Forwarded-For", "198.51.100.23"))
+	if rec.Code != http.StatusForbidden || sessionCookieFrom(rec) != nil {
+		t.Fatalf("plain-HTTP sign-in via the public name must be refused: %d", rec.Code)
 	}
 
 	// Lockout follows the real client behind the proxy, not the proxy's loopback address.
-	clientA := []reqOpt{header("X-Forwarded-For", "198.51.100.61")}
-	clientB := []reqOpt{header("X-Forwarded-For", "198.51.100.62")}
+	clientA := []reqOpt{header("X-Forwarded-For", "198.51.100.61"), header("X-Forwarded-Proto", "https")}
+	clientB := []reqOpt{header("X-Forwarded-For", "198.51.100.62"), header("X-Forwarded-Proto", "https")}
 	for i := 0; i < loginMaxFailures; i++ {
 		if rec := e.do(http.MethodPost, tPublic, "/api/auth/login", loginBody(tUser, "wrong-placeholder"), clientA...); rec.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: expected 401, got %d", i+1, rec.Code)
@@ -411,6 +420,81 @@ func TestLoginGuardLockoutPolicy(t *testing.T) {
 	}
 	if ok, _ := g2.begin("locked"); ok {
 		t.Fatal("a locked source must survive eviction pressure")
+	}
+
+	// Table full of active lockouts: they are never evicted; newcomers share one bucket.
+	g3 := newLoginGuard(func() time.Time { return now })
+	g3.maxEntries = 2
+	for _, k := range []string{"x", "y"} {
+		for i := 0; i < loginMaxFailures; i++ {
+			g3.begin(k)
+		}
+	}
+	for i := 0; i < loginMaxFailures; i++ {
+		if ok, _ := g3.begin(fmt.Sprintf("new-%d", i)); !ok {
+			t.Fatalf("overflow attempt %d must be allowed", i+1)
+		}
+	}
+	if ok, _ := g3.begin("new-late"); ok {
+		t.Fatal("the shared overflow bucket must lock after the failure limit")
+	}
+	for _, k := range []string{"x", "y"} {
+		if ok, _ := g3.begin(k); ok {
+			t.Fatalf("active lockout %s must not be evicted", k)
+		}
+	}
+}
+
+func TestSessionsAreBoundToCredentialAndTokenGenerations(t *testing.T) {
+	e := newAuthEnv(t, func(c *config.Config) { withCreds(c); withToken(c) })
+
+	// A session is never issued across a concurrent credential change.
+	cred, tok := e.srv.authGenerations()
+	e.srv.revokeWebSessions()
+	if e.srv.issueSessionCookie(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil), tUser, false, cred, tok) {
+		t.Fatal("issuing with a stale credential generation must fail")
+	}
+	cred, tok = e.srv.authGenerations()
+	e.srv.revokeTokenSessions()
+	if e.srv.issueSessionCookie(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil), tUser, true, cred, tok) {
+		t.Fatal("token sign-in with a stale token generation must fail")
+	}
+
+	pwSess := sessionCookieFrom(e.do(http.MethodPost, e.host, "/api/auth/login", loginBody(tUser, tPass)))
+	tokSess := sessionCookieFrom(e.do(http.MethodPost, e.host, "/api/auth/login", `{"token":"`+tToken+`"}`))
+	if pwSess == nil || tokSess == nil {
+		t.Fatal("logins failed")
+	}
+
+	// Browser sessions cannot obtain or replace the master token.
+	if rec := e.do(http.MethodPost, e.host, "/api/web/token/rotate", "", cookie(pwSess)); rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "token\"") {
+		t.Fatalf("browser session must not rotate the token: %d %s", rec.Code, rec.Body.String())
+	}
+	var cfg map[string]any
+	_ = json.Unmarshal(e.do(http.MethodGet, e.host, "/api/config", "", cookie(pwSess)).Body.Bytes(), &cfg)
+	cfg["api"].(map[string]any)["token"] = "placeholder-token-chosen-by-session"
+	body, _ := json.Marshal(cfg)
+	if rec := e.do(http.MethodPut, e.host, "/api/config", string(body), cookie(pwSess)); rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/config from session: %d %s", rec.Code, rec.Body.String())
+	}
+	if e.eng.Config().API.Token != tToken {
+		t.Fatal("a browser session must not be able to replace api.token")
+	}
+	// Bearer holders must still prove a supplied current password.
+	if rec := e.do(http.MethodPut, e.host, "/api/auth/credentials", `{"username":"`+tUser+`","current_password":"wrong-placeholder","new_password":"placeholder-new-pass-9"}`,
+		header("Authorization", "Bearer "+tToken)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("explicit wrong current password must be refused even with the token: %d", rec.Code)
+	}
+
+	// Rotating the token kills token-derived sessions but keeps password sessions.
+	if rec := e.do(http.MethodPost, e.host, "/api/web/token/rotate", "", header(desktopHeaderName, e.srv.DesktopKey())); rec.Code != http.StatusOK {
+		t.Fatalf("local rotation failed: %d", rec.Code)
+	}
+	if rec := e.do(http.MethodGet, e.host, "/api/status", "", cookie(tokSess)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session obtained with the old token must die with it: %d", rec.Code)
+	}
+	if rec := e.do(http.MethodGet, e.host, "/api/status", "", cookie(pwSess)); rec.Code != http.StatusOK {
+		t.Fatalf("password session must survive token rotation: %d", rec.Code)
 	}
 }
 

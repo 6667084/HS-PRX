@@ -43,6 +43,10 @@ type sessionEntry struct {
 	username  string
 	expiresAt time.Time
 	credGen   uint64
+	// viaToken marks sessions obtained by exchanging the API token at sign-in; they die
+	// together with that token (tokenGen) when it is rotated or replaced.
+	viaToken bool
+	tokenGen uint64
 }
 
 type Server struct {
@@ -57,6 +61,7 @@ type Server struct {
 
 	authMu        sync.Mutex
 	credGen       uint64
+	tokenGen      uint64
 	sessions      map[string]sessionEntry
 	loginGuard    *loginGuard
 	lastTestAlert time.Time
@@ -359,7 +364,7 @@ func (s *Server) isSessionCookieValid(r *http.Request) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if ent.credGen != s.credGen || now.After(ent.expiresAt) {
+	if ent.credGen != s.credGen || now.After(ent.expiresAt) || (ent.viaToken && ent.tokenGen != s.tokenGen) {
 		delete(s.sessions, cookie.Value)
 		return "", false
 	}
@@ -425,6 +430,21 @@ func (s *Server) isExternalWebRequest(r *http.Request) bool {
 	return !s.isDesktopRequest(r) && !s.isBearerTokenValid(r, s.engine.Config().API)
 }
 
+// authGenerations returns the current credential and token generations. Sign-in captures
+// them before verifying anything so a session is never issued across a concurrent change.
+func (s *Server) authGenerations() (cred, tok uint64) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	return s.credGen, s.tokenGen
+}
+
+// revokeTokenSessions invalidates every session that was obtained with the API token.
+func (s *Server) revokeTokenSessions() {
+	s.authMu.Lock()
+	s.tokenGen++
+	s.authMu.Unlock()
+}
+
 func (s *Server) revokeWebSessions() {
 	s.authMu.Lock()
 	s.credGen++
@@ -448,14 +468,21 @@ func (s *Server) isRequestAuthenticated(r *http.Request, apiCfg config.APIConfig
 	return false
 }
 
-func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, username string) {
+// issueSessionCookie creates a browser session. It refuses (returns false) when the credential
+// or token generation moved since the caller captured cred/tok, i.e. when the credentials that
+// were just verified have been changed or revoked concurrently.
+func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, username string, viaToken bool, cred, tok uint64) bool {
 	sid := config.RandomSecret(32)
 	s.authMu.Lock()
+	if s.credGen != cred || (viaToken && s.tokenGen != tok) {
+		s.authMu.Unlock()
+		return false
+	}
 	// Opportunistically prune expired sessions to keep memory bounded.
 	now := time.Now()
 	if len(s.sessions) > 64 {
 		for k, v := range s.sessions {
-			if now.After(v.expiresAt) || v.credGen != s.credGen {
+			if now.After(v.expiresAt) || v.credGen != s.credGen || (v.viaToken && v.tokenGen != s.tokenGen) {
 				delete(s.sessions, k)
 			}
 		}
@@ -464,6 +491,8 @@ func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, user
 		username:  username,
 		expiresAt: now.Add(sessionTTL),
 		credGen:   s.credGen,
+		viaToken:  viaToken,
+		tokenGen:  s.tokenGen,
 	}
 	s.authMu.Unlock()
 
@@ -476,6 +505,7 @@ func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, user
 		Secure:   requestIsHTTPS(r),
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
+	return true
 }
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
@@ -741,6 +771,9 @@ func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	// Capture the credential generations before reading the credentials, so a password or
+	// token change racing with this request can never yield a session for the old secret.
+	credGen, tokGen := s.authGenerations()
 	apiCfg := s.engine.Config().API
 	if !apiCfg.IsWebUIEnabled() && !s.isDesktopRequest(r) {
 		writeError(w, http.StatusForbidden, "Web 管理界面已关闭，无法通过浏览器登录")
@@ -748,6 +781,13 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !apiCfg.HasAuth() {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
+		return
+	}
+	// Sign-in through a declared public hostname must arrive over HTTPS (directly or via a
+	// local proxy that sets X-Forwarded-Proto), otherwise the session cookie could not be
+	// marked Secure and the password would cross the network in clear text.
+	if s.engine.Config().API.IsPublicHost(requestHostname(r.Host)) && !requestIsHTTPS(r) {
+		writeError(w, http.StatusForbidden, "经对外域名登录必须使用 HTTPS：请为反向代理启用 HTTPS，并传递 X-Forwarded-Proto 头")
 		return
 	}
 
@@ -770,7 +810,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	matched := false
+	matched, viaToken := false, false
 	loggedUser := apiCfg.WebUsername
 	if apiCfg.HasWebCredentials() && req.Password != "" {
 		uOK := secureEqual(strings.TrimSpace(req.Username), strings.TrimSpace(apiCfg.WebUsername))
@@ -784,7 +824,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !matched && strings.TrimSpace(apiCfg.Token) != "" && strings.TrimSpace(req.Token) != "" {
 		if secureEqual(strings.TrimSpace(req.Token), strings.TrimSpace(apiCfg.Token)) {
-			matched = true
+			matched, viaToken = true, true
 			if loggedUser == "" {
 				loggedUser = "token"
 			}
@@ -797,7 +837,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.loginGuard.succeed(remoteKey)
-	s.issueSessionCookie(w, r, loggedUser)
+	if !s.issueSessionCookie(w, r, loggedUser, viaToken, credGen, tokGen) {
+		writeError(w, http.StatusConflict, "登录凭据刚刚发生变更，请重新登录")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"username":      loggedUser,
@@ -828,9 +871,9 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 	curCfg := s.engine.Config().API
 	usedMasterToken := s.isBearerTokenValid(r, curCfg)
 	// The local CLI (API token or the 0600 desktop key, both readable only by the owner of the
-	// config) may reset a forgotten password without knowing it by omitting current_password.
-	// Whenever current_password is supplied it is always verified.
-	trustedLocal := usedMasterToken || (s.isDesktopRequest(r) && req.CurrentPassword == "")
+	// config) may reset a forgotten password by omitting current_password. Whenever
+	// current_password is supplied it is verified, whoever sends it.
+	trustedLocal := req.CurrentPassword == "" && (usedMasterToken || s.isDesktopRequest(r))
 	if curCfg.HasWebCredentials() && !trustedLocal {
 		// Guessing the current password through this endpoint is throttled like sign-in.
 		remoteKey := clientRemoteKey(r)
@@ -864,20 +907,30 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 	}
 
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		// The current password was verified against curCfg outside this transaction; refuse
+		// if another request changed the credentials meanwhile instead of overwriting them.
+		if c.API.WebUsername != curCfg.WebUsername || c.API.WebPasswordHash != curCfg.WebPasswordHash {
+			return errConcurrentCredentialChange
+		}
 		c.API.WebUsername = nextUser
 		c.API.WebPassword = ""
 		c.API.WebPasswordHash = nextHash
 		return nil
 	}, false)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, errConcurrentCredentialChange) {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 
 	// Revoke all previously issued browser sessions and seamlessly re-issue one for the current client.
 	s.revokeWebSessions()
 	if !usedMasterToken && !s.isDesktopRequest(r) && saved.API.IsWebUIEnabled() {
-		s.issueSessionCookie(w, r, saved.API.WebUsername)
+		credGen, tokGen := s.authGenerations()
+		s.issueSessionCookie(w, r, saved.API.WebUsername, false, credGen, tokGen)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -886,6 +939,8 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 		"web_ui_enabled":   saved.API.IsWebUIEnabled(),
 	})
 }
+
+var errConcurrentCredentialChange = errors.New("登录凭据已被其他操作修改，请刷新后重试")
 
 func (s *Server) handlePutWeb(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -967,6 +1022,12 @@ func (s *Server) handlePutWebDomains(w http.ResponseWriter, r *http.Request) {
 // handleRotateAPIToken replaces api.token with a fresh random value and returns it once.
 // Web sessions are unaffected; scripts using the old token must switch to the new one.
 func (s *Server) handleRotateAPIToken(w http.ResponseWriter, r *http.Request) {
+	// A browser session must not be able to mint itself the master token: the token bypasses
+	// the current-password check and the restrictions on external Web clients.
+	if s.isExternalWebRequest(r) {
+		writeError(w, http.StatusForbidden, "API 令牌只能在服务器上通过命令行轮换：hs-prx web token --rotate")
+		return
+	}
 	tok := config.RandomSecret(16)
 	if _, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		c.API.Token = tok
@@ -975,6 +1036,7 @@ func (s *Server) handleRotateAPIToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.revokeTokenSessions()
 	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "token_protected": true})
 }
 
@@ -1028,13 +1090,16 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		next.API.PublicHosts = cleaned
 	}
-	credsChanged := false
+	credsChanged, tokenChanged := false, false
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		prevWebUI = c.API.IsWebUIEnabled()
 		// Preserve redacted secrets and immutable binary path override when omitted.
-		if next.API.Token == "" {
+		if next.API.Token == "" || isExtWeb {
+			// Browser sessions can never set the master token (it would let them skip the
+			// current-password check and the external-client restrictions).
 			next.API.Token = c.API.Token
 		}
+		tokenChanged = strings.TrimSpace(next.API.Token) != strings.TrimSpace(c.API.Token)
 		next.API.WebPasswordHash = c.API.WebPasswordHash
 		if newWebHash != "" {
 			next.API.WebPasswordHash = newWebHash
@@ -1107,6 +1172,9 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if credsChanged || (prevWebUI && !saved.API.IsWebUIEnabled()) {
 		s.revokeWebSessions()
+	}
+	if tokenChanged {
+		s.revokeTokenSessions()
 	}
 	writeJSON(w, http.StatusOK, saved.Redacted())
 }

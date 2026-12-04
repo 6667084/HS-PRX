@@ -53,28 +53,32 @@ func readStdinLine() (string, error) {
 // setTerminalEcho toggles echo of the terminal attached to stdin via stty(1), which exists on
 // every supported macOS / Linux system. Failures are ignored: the worst case is that the typed
 // secret is visible on screen, exactly as with a plain read.
-func setTerminalEcho(on bool) {
+func setTerminalEcho(on bool) error {
 	arg := "-echo"
 	if on {
 		arg = "echo"
 	}
 	cmd := exec.Command("stty", arg)
 	cmd.Stdin = os.Stdin
-	_ = cmd.Run()
+	return cmd.Run()
 }
 
 // readHiddenLine prompts on stderr and reads one line from an interactive terminal with echo
-// disabled. Echo is restored even if the user presses Ctrl-C.
+// disabled. Echo is restored even if the user presses Ctrl-C. If echo cannot be disabled the
+// prompt says so instead of pretending the input is hidden.
 func readHiddenLine(prompt string) (string, error) {
-	fmt.Fprint(os.Stderr, prompt)
-	setTerminalEcho(false)
+	if err := setTerminalEcho(false); err != nil {
+		fmt.Fprint(os.Stderr, prompt+"（注意：无法关闭回显，输入内容会显示在屏幕上）：")
+		return readStdinLine()
+	}
+	fmt.Fprint(os.Stderr, prompt+"（输入内容不会显示）：")
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	done := make(chan struct{})
 	go func() {
 		select {
 		case <-sigCh:
-			setTerminalEcho(true)
+			_ = setTerminalEcho(true)
 			fmt.Fprintln(os.Stderr)
 			os.Exit(130)
 		case <-done:
@@ -83,7 +87,7 @@ func readHiddenLine(prompt string) (string, error) {
 	line, err := readStdinLine()
 	signal.Stop(sigCh)
 	close(done)
-	setTerminalEcho(true)
+	_ = setTerminalEcho(true)
 	fmt.Fprintln(os.Stderr)
 	return line, err
 }
@@ -127,7 +131,7 @@ func resolveSecretFlag(inline string, fromStdin bool, filePath string) (secret s
 	case fromStdin:
 		var line string
 		if stdinIsTerminal() {
-			line, err = readHiddenLine("请输入密码（输入内容不会显示）：")
+			line, err = readHiddenLine("请输入密码")
 		} else {
 			line, err = readStdinLine()
 		}
@@ -144,15 +148,13 @@ func resolveSecretFlag(inline string, fromStdin bool, filePath string) (secret s
 			return "", false, fmt.Errorf("读取密码文件失败：%w", err)
 		}
 		defer f.Close()
-		data, err := io.ReadAll(io.LimitReader(f, maxSecretInputBytes))
-		if err != nil {
+		// Stop at the first newline: never wait for EOF (a FIFO may stay open) and never read
+		// more than the first line of whatever the path points to.
+		line, err := bufio.NewReader(io.LimitReader(f, maxSecretInputBytes)).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
 			return "", false, fmt.Errorf("读取密码文件失败：%w", err)
 		}
-		line := string(data)
-		if i := strings.IndexByte(line, '\n'); i >= 0 {
-			line = line[:i]
-		}
-		line = strings.TrimRight(line, "\r")
+		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			return "", false, fmt.Errorf("密码文件 %s 的第一行为空", filePath)
 		}

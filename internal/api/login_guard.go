@@ -15,7 +15,10 @@ const (
 	loginBaseLock     = time.Minute      // first lockout
 	loginMaxLock      = 15 * time.Minute // lockouts double up to this cap
 	loginEntryIdleTTL = 30 * time.Minute // quiet period after which a source is forgotten
-	loginMaxEntries   = 4096             // hard cap on tracked sources
+	loginMaxEntries   = 4096             // cap on individually tracked sources
+	// loginOverflowKey is the shared bucket used only while the table is full of active
+	// lockouts. It cannot collide with a real source key (those are IPs or IPv6 prefixes).
+	loginOverflowKey = "overflow"
 )
 
 type loginAttempt struct {
@@ -74,16 +77,22 @@ func (g *loginGuard) begin(key string) (bool, int) {
 		e = nil
 	}
 	if e != nil && now.Before(e.lockedUntil) {
-		rem := int((e.lockedUntil.Sub(now) + time.Second - 1) / time.Second)
-		if rem < 1 {
-			rem = 1
-		}
-		return false, rem
+		return false, remainingSeconds(e.lockedUntil.Sub(now))
 	}
 	if e == nil {
-		g.makeRoomLocked(now)
-		e = &loginAttempt{}
-		g.entries[key] = e
+		if !g.makeRoomLocked(now) {
+			// Every tracked source is currently locked out (a large distributed attack):
+			// never drop an active lockout; new sources share one overflow bucket instead.
+			key = loginOverflowKey
+			e = g.entries[key]
+			if e != nil && now.Before(e.lockedUntil) {
+				return false, remainingSeconds(e.lockedUntil.Sub(now))
+			}
+		}
+		if e == nil {
+			e = &loginAttempt{}
+			g.entries[key] = e
+		}
 	}
 	e.lastSeen = now
 	e.failures++
@@ -102,11 +111,20 @@ func (g *loginGuard) succeed(key string) {
 	g.mu.Unlock()
 }
 
-// makeRoomLocked keeps the table bounded: expired entries go first, then the least recently
-// seen source that is not currently locked out, and only as a last resort the oldest one.
-func (g *loginGuard) makeRoomLocked(now time.Time) {
+func remainingSeconds(d time.Duration) int {
+	rem := int((d + time.Second - 1) / time.Second)
+	if rem < 1 {
+		rem = 1
+	}
+	return rem
+}
+
+// makeRoomLocked keeps the table bounded. Expired entries go first, then the least recently
+// seen source that is not currently locked out. Active lockouts are never evicted: when only
+// locked sources remain it returns false and the caller falls back to the overflow bucket.
+func (g *loginGuard) makeRoomLocked(now time.Time) bool {
 	if len(g.entries) < g.maxEntries {
-		return
+		return true
 	}
 	for k, e := range g.entries {
 		if e.expired(now) {
@@ -114,16 +132,22 @@ func (g *loginGuard) makeRoomLocked(now time.Time) {
 		}
 	}
 	for len(g.entries) >= g.maxEntries {
-		victim, victimLocked := "", true
+		victim := ""
 		var victimSeen time.Time
 		for k, e := range g.entries {
-			locked := now.Before(e.lockedUntil)
-			if victim == "" || (victimLocked && !locked) || (victimLocked == locked && e.lastSeen.Before(victimSeen)) {
-				victim, victimLocked, victimSeen = k, locked, e.lastSeen
+			if k == loginOverflowKey || now.Before(e.lockedUntil) {
+				continue
 			}
+			if victim == "" || e.lastSeen.Before(victimSeen) {
+				victim, victimSeen = k, e.lastSeen
+			}
+		}
+		if victim == "" {
+			return false
 		}
 		delete(g.entries, victim)
 	}
+	return true
 }
 
 func (g *loginGuard) size() int {

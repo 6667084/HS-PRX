@@ -101,7 +101,7 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `GET /api/alerts` / `PUT /api/alerts` / `POST /api/alerts/test` | 读写告警配置或触发测试通知/弹窗 |
 | `GET /api/alerts/permission` / `POST /api/alerts/request-permission` | 查询原生系统通知权限状态，或弹出 macOS 授权请求 / 直达系统通知设置 |
 | `GET /api/updates` / `PUT /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期。新增字段 `app_update_mode`（`self` 就地升级 / `package` deb·rpm 请在终端执行 `sudo hs-prx update app` / `container` 更换镜像）与 `app_update_hint`（非 `self` 时给出的升级提示文案） |
-| `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用（升级方式以 `app_update_mode` / `app_update_hint` 为准：系统包请在终端执行 `sudo hs-prx update app`，容器请更换镜像） |
+| `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用（系统包或容器安装下返回 HTTP 409，`error` 字段即 `app_update_hint` 那句提示，含升级命令：系统包请在终端执行 `sudo hs-prx update app`，容器请更换镜像） |
 | `POST /api/updates/core` / `POST /api/updates/rules` | 立即检查并更新内核或规则集 |
 | `GET /api/daemon/status` | 查询系统级与用户级开机自启综合状态 |
 | `POST /api/daemon/install` / `POST /api/daemon/uninstall` | 安装或卸载开机自启（系统级操作自动弹出原生管理员授权窗口） |

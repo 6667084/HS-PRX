@@ -114,7 +114,7 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 | macOS 桌面版 | `~/.config/hs-prx` | `~/Library/Application Support/hs-prx` | `HS-PRX.app/Contents/MacOS/hs-prx-core` |
 | Linux 桌面 / 普通用户 | `~/.config/hs-prx` | `~/.local/share/hs-prx` | `/usr/lib/hs-prx/hs-prx-core`（系统包）或随安装目录 |
 | Linux deb / rpm 系统服务（及 root 在终端运行） | `/etc/hs-prx` | `/var/lib/hs-prx` | `/usr/lib/hs-prx/hs-prx-core` |
-| Docker 容器 | 命名卷 `/data` | 命名卷 `/data` | 镜像内置 |
+| Docker 容器 | `/data/config`（命名卷 `/data`） | `/data/state`（同一命名卷） | 镜像内置 `/usr/lib/hs-prx/hs-prx-core`（官方 musl 静态版） |
 
 - 可用环境变量 `HS_PRX_CONFIG_DIR` / `HS_PRX_DATA_DIR` 覆盖；systemd 系统单元显式设置这两个变量，因此**不再依赖 `HOME`**。Linux 上 root 在终端直接运行 `hs-prx ...` 会自动使用 `/etc/hs-prx` 与 `/var/lib/hs-prx`，与服务使用同一份配置。
 - **内核文件名为 `hs-prx-core`**：托管更新位于数据目录 `bin/hs-prx-core`，运行时生成 `runtime/core.json` 与 `core.pid`；内核进程的 `argv[0]` 固定为 `hs-prx-core`，进程列表里不再出现上游名称。旧文件名（`sing-box`）在升级后自动接管并改名。上游项目名称与 GPL 许可声明仍保留在 `THIRD_PARTY_NOTICES.txt`。
@@ -141,6 +141,6 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 |---|---|---|---|
 | macOS 应用 / tarball / 一键脚本 | LaunchDaemon / LaunchAgent / systemd（脚本沿用原单元） | Web「一键升级」或 `hs-prx update app`：SHA-256 校验、原地原子替换并自动重启（`app_update_mode=self`） | 数据目录，经代理通道自动更新 |
 | Linux deb / rpm | 加固的系统级单元 | `sudo hs-prx update app`：下载对应 deb/rpm，按 `SHA256SUMS.txt` 校验后由 dpkg/rpm 安装，保持包数据库一致（`app_update_mode=package`，Web 只给提示） | `/var/lib/hs-prx` |
-| Docker 容器 | 容器内运行 hs-prx，健康检查 `hs-prx healthcheck` | 更换镜像（`app_update_mode=container`，容器内自升级禁用） | 写入数据卷 `/data`；无 glibc 加载器时选用静态 musl 内核资产 |
+| Docker 容器 | 容器内运行 `hs-prx serve --daemon`，健康检查 `hs-prx healthcheck` | 更换镜像（`app_update_mode=container`，容器内自升级禁用） | 写入数据卷 `/data`；无 glibc 加载器时选用静态 musl 内核资产 |
 
 `GET /api/updates` 的 `app_update_mode` 与 `app_update_hint` 字段告知前端当前应显示哪种升级入口与提示文案。

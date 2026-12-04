@@ -119,7 +119,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 3. **防火墙不再静默修改**：交互安装时先询问是否放行；非交互默认不改，只打印所需的放行命令；检测到 1Panel 时提示在面板防火墙里放行；云服务器用户请同时在云控制台安全组放行对应端口。
 4. **自动注册 systemd 后台自启服务**，结束时自动运行 `hs-prx doctor` 自检。常用参数：`--headless`、`--with-web`、`--no-web`、`--web-user`、`--web-port`、`--no-firewall`、`--no-service`、`--mirror https://gh-proxy.com/`。
 
-TODO（待补充）：1.11.0 新增的安装脚本参数（`--web-domain`、`--web-listen`、`--web-pass-file`、环境变量 `HS_PRX_WEB_PASS`、`--open-firewall`）的最终说明，请以 `scripts/install.sh --help` 为准核对后补全；`--web-pass` 仍兼容但会留在进程列表中，不推荐。
+1.11.0 新增参数：`--web-listen <地址>`、`--web-domain <域名>`（结尾输出 Nginx / Caddy 片段）、`--web-pass-file <路径>`（或环境变量 `HS_PRX_WEB_PASS`）、`--open-firewall`（仅对外监听时放行端口；检测到 1Panel 时只提示）、`--non-interactive`；`--web-pass` 仍兼容但会留在进程列表中，不推荐。完整说明见 [服务器部署指南](server.md#方式-b一键脚本) 或 `sh install.sh --help`。
 
 ### Debian / Ubuntu / Linux Mint / Pop!_OS（`.deb`）
 

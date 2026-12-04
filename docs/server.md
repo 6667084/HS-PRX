@@ -12,11 +12,11 @@
 |---|---|---|---|
 | 适用场景 | Debian / Ubuntu / RHEL 系长期运行的服务器，希望由 `apt` / `dnf` 统一管理 | 发行版不便装包、Alpine / Arch 等、想要最快上手、macOS 命令行安装 | 已用 Docker 管理服务、希望隔离与最小权限、需要快速迁移 / 回滚 |
 | 安装包 | `hs-prx_<版本>_<amd64\|arm64>.deb`、`hs-prx-<版本>-1.<x86_64\|aarch64>.rpm` | 脚本自动下载对应架构压缩包并校验 `SHA256SUMS.txt` | `ghcr.io/6667084/hs-prx:<版本>`（scratch 镜像，非 root 用户 65532，只读根文件系统） |
-| 配置目录 | `/etc/hs-prx`（权限 0700，`config.json` 为 0600） | Linux 以 root 运行时同系统包使用 `/etc/hs-prx`；普通用户为 `~/.config/hs-prx`（以 `hs-prx daemon status` 显示为准） | 命名卷 `/data` |
-| 数据目录 | `/var/lib/hs-prx` | root 为 `/var/lib/hs-prx`；普通用户为 `~/.local/share/hs-prx`；macOS 为 `~/Library/Application Support/hs-prx` | 同一命名卷 `/data` |
+| 配置目录 | `/etc/hs-prx`（权限 0700，`config.json` 为 0600） | root 安装（默认）使用 `/etc/hs-prx`（先自动迁移旧的 `/root` 目录）；以 `--user <非 root 用户>` 安装则为该用户的 `~/.config/hs-prx`；macOS 为 `~/.config/hs-prx` | 命名卷 `/data`（配置在 `/data/config`） |
+| 数据目录 | `/var/lib/hs-prx` | root 安装为 `/var/lib/hs-prx`；`--user` 非 root 为 `~/.local/share/hs-prx`；macOS 为 `~/Library/Application Support/hs-prx` | 同一命名卷（`/data/state`） |
 | 开机自启 | `sudo systemctl enable --now hs-prx`（装包后即可用，单元带安全加固） | 脚本自动注册 systemd 服务 | `restart: unless-stopped` |
 | 升级方式 | 终端执行 `sudo hs-prx update app`（下载 deb/rpm、校验 SHA-256、由 dpkg/rpm 安装） | Web「一键升级」或 `hs-prx update app`（就地替换并重启） | 换镜像：`docker compose pull && docker compose up -d`（容器内应用自升级已禁用；内核与规则集更新写入数据卷） |
-| 回滚 | 安装旧版本包（见第八节关于配置兼容的说明） | 重新运行脚本安装旧版本 | 指回旧镜像标签 |
+| 回滚 | 安装旧版本包（见第九节关于降级与配置兼容的说明） | 重新运行脚本安装旧版本 | 指回旧镜像标签 |
 
 选择建议：
 
@@ -78,47 +78,89 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 
 脚本自动识别发行版并补齐依赖、下载并校验安装包、注册 systemd 服务，结束时自动运行 `hs-prx doctor`。脚本安装的单元与升级方式（就地自升级）保持原样。
 
-TODO（待补充）：安装脚本 1.11.0 新参数（`--web-domain`、`--web-listen`、`--web-pass-file`、环境变量 `HS_PRX_WEB_PASS`、`--open-firewall`）的最终说明与示例，以及「不再静默改防火墙、检测到 1Panel 时提示在面板防火墙放行」的实际输出文案。请以 `scripts/install.sh --help` 为准。
+安装脚本 1.11.0 的 Web 与防火墙相关参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--with-web` / `--no-web` | 开启 / 不开启 Web 管理界面（仅命令行时用 `--no-web`） |
+| `--web-listen <地址>` | Web 管理监听地址，默认仅本机 `127.0.0.1`；对外监听（如 `0.0.0.0`）是明文 HTTP，会给出风险提示 |
+| `--web-port <端口>` | 仅本机监听时默认 23330，对外监听时随机分配；`0` 表示随机 |
+| `--web-domain <域名>` | 声明经 HTTPS 反向代理访问的域名，安装结束时输出 Nginx / Caddy 片段；检测到 1Panel 时附面板操作说明 |
+| `--web-user <账号>` | 登录账号；交互时可输入（回车随机），非交互时随机生成 |
+| `--web-pass-file <路径>` | 从文件第一行读取密码（推荐）；也可用环境变量 `HS_PRX_WEB_PASS`（脚本读取后立即 unset，但仍会短暂存在于安装进程的初始环境里） |
+| `--web-pass <密码>` | 兼容旧用法，**不推荐**：密码会留在 shell 历史与进程列表中 |
+| `--open-firewall` | Web 对外监听时才自动在 ufw / firewalld 放行端口；检测到 1Panel 时即使指定也只提示，请在面板防火墙放行 |
+| `--no-firewall` | 不改防火墙，只打印放行命令（非交互安装的默认行为） |
+| `--non-interactive` | 不询问任何问题（也可设 `HS_PRX_NONINTERACTIVE=1`） |
+| `--no-service`、`--mirror <URL>`、`--headless` | 只装文件不注册服务 / 指定 GitHub 镜像前缀 / 强制按无头模式安装 |
+
+交互模式下，密码输入不回显且需确认，防火墙操作会先询问；非交互模式下随机账号、密码只在结尾汇总显示一次。脚本**不再静默修改防火墙**，结束时自动运行 `hs-prx doctor`（失败不影响安装）。安装脚本需与 1.11.0 一起使用；完整参数以 `sh install.sh --help` 为准。
 
 ### 方式 C：Docker 容器
 
-官方镜像为 `ghcr.io/6667084/hs-prx:<版本>`：scratch 基础镜像、非 root 用户（65532）、只读根文件系统，所有可写内容都在命名卷 `/data`。
+官方镜像 `ghcr.io/6667084/hs-prx:1.11.0`（公开可拉）：
 
-**Linux 服务器（默认推荐，host 网络）**——使用仓库中的 `compose.yml`：
+- scratch 基础镜像，约 35 MB（压缩），常驻内存约 20 MB；内含 `/usr/bin/hs-prx`、`/usr/lib/hs-prx/hs-prx-core`（官方 musl 静态版内核）、规则集、CA 证书，以及 `/usr/share/doc/hs-prx/` 下的 LICENSE 与第三方声明。
+- 非 root 用户 `65532:65532`，只读根文件系统，所有可写内容都在卷 `/data`；环境变量 `HS_PRX_CONFIG_DIR=/data/config`、`HS_PRX_DATA_DIR=/data/state`、`HS_PRX_CONTAINER=1`。
+- 默认命令 `serve --daemon`（**不会自动生成密码到日志**）；`HEALTHCHECK` 为 `hs-prx healthcheck`。
+- 不含 tzdata，日志时间为 UTC；需要本地时区时只读挂载 `/usr/share/zoneinfo` 并设置 `TZ`。
+
+#### C1. Linux 服务器（默认推荐：`compose.yml`，host 网络）
 
 ```bash
-docker compose -f compose.yml up -d
+docker compose up -d
 docker exec hs-prx hs-prx status
-# 首次使用：设置 Web 管理密码（只在终端显示一次）
+# 首次使用：生成登录账号与密码（只在终端显示一次）
 docker exec -it hs-prx hs-prx web passwd
-# 或同时声明对外域名（见第三节反向代理）
+# 或同时声明对外域名并输出反代片段（见第三节）
 docker exec -it hs-prx hs-prx web enable --domain prx.example.com
+docker exec hs-prx hs-prx node import "anytls://<节点链接>" --bind ep-default
 ```
 
-`compose.yml` 的要点：host 网络、Web 与代理端口只监听 `127.0.0.1`、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`mem_limit`、json-file 日志大小限制、命名卷挂载 `/data`、健康检查 `hs-prx healthcheck`（退出码 0 健康 / 1 异常）。
+`compose.yml` 要点：host 网络、Web（`127.0.0.1:23330`）与代理端口（`127.0.0.1:23333`）只监听回环；`init: true`、`user: 65532:65532`、`read_only: true`、`cap_drop: [ALL]`、`no-new-privileges`、`mem_limit: 512m`（小内存 VPS 可调到 256m）、json-file 日志 10m x 3、健康检查、`restart: unless-stopped`；命名卷 `hs-prx_data`（compose 项目名 `hs-prx`）。镜像版本可在同目录 `.env` 写 `HS_PRX_VERSION=x.y.z` 覆盖。
 
-**macOS Docker Desktop / OrbStack，或需要网络隔离**——使用 `compose.bridge.yml`（bridge 网络，只把需要的端口发布到宿主机回环地址）：
+取舍：简单，新增代理端口无需改 compose，宿主机上的反代与命令行用法不变；但**没有网络隔离**，容器能访问宿主机所有回环端口，不适合 macOS。远程管理请用 SSH 隧道，或让宿主机上的 Nginx / Caddy 反代到 `127.0.0.1:23330`（务必 HTTPS）。
+
+#### C2. macOS（Docker Desktop / OrbStack）或需要隔离的 Linux（`compose.bridge.yml`）
+
+bridge 网络，端口只发布到宿主机的 `127.0.0.1`（宿主机端口可用环境变量 `HS_PRX_WEB_PORT` / `HS_PRX_PROXY_PORT` 修改，避免与桌面版冲突）；卷名 `hs-prx-bridge_data`，与 host 版相互独立。容器内 Web 与代理端口必须监听 `0.0.0.0`，因此 Web 始终需要账号密码登录。首次部署三步（第 1、2 步须在服务未运行时执行）：
 
 ```bash
+# 1) 让 Web 监听容器内 0.0.0.0:23330，并生成账号密码（只显示这一次，请立即保存）
+docker compose -f compose.bridge.yml run --rm hs-prx web enable --listen 0.0.0.0 --port 23330
+#    自定义密码：从文件读入，不进入命令行与历史
+docker compose -f compose.bridge.yml run --rm -T hs-prx web enable --listen 0.0.0.0 --port 23330 \
+  --user <用户> --pass-stdin < <密码文件>
+# 2) 让默认代理端口监听容器内 0.0.0.0:23333
+docker compose -f compose.bridge.yml run --rm hs-prx port set ep-default --listen 0.0.0.0
+# 3) 启动
 docker compose -f compose.bridge.yml up -d
 ```
 
-**无法拉取 GHCR 的服务器**：Release 附件包含用 `docker save` 导出的镜像包 `hs-prx-image_<版本>_linux_<amd64|arm64>.tar.gz`（已计入 `SHA256SUMS.txt`）：
+然后在宿主机浏览器打开 `http://127.0.0.1:23330` 登录，代理地址为 `127.0.0.1:23333`。已经先 `up` 过的：
 
 ```bash
-# 在能访问 GitHub 的机器上下载、校验
-sha256sum -c --ignore-missing SHA256SUMS.txt
-# 上传到服务器后加载
-scp hs-prx-image_1.11.0_linux_amd64.tar.gz <用户>@<服务器地址>:~
-ssh <用户>@<服务器地址> 'docker load -i hs-prx-image_1.11.0_linux_amd64.tar.gz'
+docker exec -it hs-prx hs-prx web enable --listen 0.0.0.0 --port 23330
+docker exec hs-prx hs-prx port set ep-default --listen 0.0.0.0
+docker compose -f compose.bridge.yml restart
 ```
 
-容器行为说明：
+注意：bridge 下登录限流的「来源」都是网关 IP，所有访问者共用一份失败计数；每新增一个代理端口，都要在 compose 的 `ports` 里加一行映射（容器内监听 `0.0.0.0`）。
 
-- 容器内应用自升级被禁用（Web 里会提示更换镜像）；内核与规则集的更新写入数据卷，不丢失。
+#### C3. 升级、离线导入与本地构建
+
+- **升级**：修改 `.env` 里的 `HS_PRX_VERSION`，或 `pull` / `load` 新镜像后执行 `docker compose up -d`。容器内应用自升级被禁用；内核与规则集的自动更新写入数据卷（容器里自动选用 musl 版内核）。
+- **无法拉取 GHCR 的服务器（如中国大陆）**：在开发机从 Release 下载 `hs-prx-image_1.11.0_linux_<amd64|arm64>.tar.gz`、`SHA256SUMS.txt` 与 `compose.yml`（或 `compose.bridge.yml`）：
+
+  ```bash
+  sha256sum -c SHA256SUMS.txt --ignore-missing
+  scp hs-prx-image_1.11.0_linux_amd64.tar.gz compose.yml <用户>@<服务器地址>:~
+  ssh <用户>@<服务器地址> 'docker load -i hs-prx-image_1.11.0_linux_amd64.tar.gz && docker compose up -d'
+  ```
+
+  `docker load` 能直接读 gzip；导入后的标签就是 `ghcr.io/6667084/hs-prx:1.11.0`。
+- **本地构建镜像（开发者）**：`make image` 或 `./scripts/build-image.sh`，设置 `SAVE=1` 可导出镜像包。
 - 在容器里执行命令：`docker exec hs-prx hs-prx <子命令>`；需要输入密码的命令加 `-it`。
-
-TODO（待补充）：`compose.yml` / `compose.bridge.yml` 的最终文件名、完整内容、端口映射、卷名、环境变量以及镜像标签（由容器相关代理实现后核对）。
 
 ---
 
@@ -323,19 +365,19 @@ sudo systemctl start hs-prx
 
 ### 7.3 备份容器命名卷
 
-镜像是 scratch，里面没有 `tar`，请用其他镜像（例如 `busybox`）读取卷：
+镜像是 scratch，里面没有 `tar`，请用其他镜像（例如 `alpine` 或 `busybox`）读取卷：
 
 ```bash
 docker compose stop
-docker run --rm -v <卷名>:/data -v "$PWD":/backup busybox tar czf /backup/hs-prx-data.tar.gz -C /data .
+docker run --rm -v hs-prx_data:/data:ro -v "$PWD":/backup alpine tar czf /backup/hs-prx-data.tgz -C /data .
 docker compose start
 
-# 恢复到一个空卷
-docker run --rm -v <卷名>:/data -v "$PWD":/backup busybox \
-  sh -c 'tar xzf /backup/hs-prx-data.tar.gz -C /data && chown -R 65532:65532 /data && chmod 700 /data'
+# 恢复到一个空卷：解压回卷，并修正属主与权限
+docker run --rm -v hs-prx_data:/data -v "$PWD":/backup alpine \
+  sh -c 'tar xzf /backup/hs-prx-data.tgz -C /data && chown -R 65532:65532 /data && chmod 700 /data/config && chmod 600 /data/config/config.json'
 ```
 
-卷名可用 `docker volume ls` 确认（compose 项目名会作为前缀）。
+卷名：`compose.yml` 为 `hs-prx_data`，`compose.bridge.yml` 为 `hs-prx-bridge_data`（也可用 `docker volume ls` 确认）。也可直接在容器内导出：`docker exec hs-prx hs-prx config export --scope all -o /tmp/backup.json` 后用 `docker cp` 取出，或 `docker exec hs-prx hs-prx config export --scope all > backup.json`（参数见 7.1）。
 
 ---
 
@@ -343,35 +385,41 @@ docker run --rm -v <卷名>:/data -v "$PWD":/backup busybox \
 
 适用于 deb/rpm 安装想改用容器运行的场景。**整个过程保留原 deb 安装作为回滚手段**。
 
-1. **导出或复制配置**。推荐直接复制 `/etc/hs-prx/config.json`（保留密码哈希、令牌、域名）；也可用 `hs-prx config export --scope all -o ~/hs-prx-backup.json`（需要之后重设 Web 密码与域名）：
-
-   ```bash
-   sudo cp /etc/hs-prx/config.json ~/config.json.bak
-   sudo chown "$USER" ~/config.json.bak && chmod 600 ~/config.json.bak
-   ```
-
-2. **停用并禁用 systemd 服务**（避免与容器争用端口）：
+1. **停用并禁用 systemd 服务**（避免与容器争用端口，也保证复制的文件一致）：
 
    ```bash
    sudo systemctl disable --now hs-prx
    ```
 
-3. **准备卷并放入配置**。容器以非 root 用户 65532 运行，卷内文件属主必须是 65532，目录权限 0700、`config.json` 权限 0600：
+2. **复制配置与数据到宿主机临时目录**（主方案：直接复制，保留密码哈希、令牌与对外域名）：
 
    ```bash
-   docker volume create <卷名>
-   docker run --rm -v <卷名>:/data -v ~/config.json.bak:/in/config.json:ro busybox \
-     sh -c 'cp /in/config.json /data/config.json && chown -R 65532:65532 /data && chmod 700 /data && chmod 600 /data/config.json'
+   mkdir -p ~/hs-prx-migrate && chmod 700 ~/hs-prx-migrate
+   sudo cp /etc/hs-prx/config.json ~/hs-prx-migrate/config.json
+   # 数据目录里的 stats、rules、bin 为可选项：不复制也能运行（规则集与内核镜像自带，会自动更新）
+   sudo cp -a /var/lib/hs-prx ~/hs-prx-migrate/state
+   sudo chown -R "$USER" ~/hs-prx-migrate
    ```
 
-   TODO（待补充）：容器内配置文件在卷中的确切路径（`/data/config.json` 还是 `/data/config/config.json`）与 compose 中卷名，待容器实现合入后核对。
+   备选方案：改用 `sudo hs-prx config export --scope all -o ~/hs-prx-migrate/backup.json` 导出，在容器里 `config import`。注意它会**清除** Web 密码哈希、API 令牌与对外域名，迁移后需重新执行 `web passwd` 与 `web domain add`。
 
-   此外，原配置里的监听地址与 `Environment=` 之类 systemd 细节不会带入容器；内核与规则集由镜像自带，无需迁移 `/var/lib/hs-prx`。
+3. **准备卷并放入配置**。容器配置路径为 `/data/config/config.json`，数据目录为 `/data/state`；容器以非 root 用户 65532 运行，所以卷内文件属主必须是 65532，目录权限 0700、`config.json` 权限 0600（下面以 host 网络的 `compose.yml` 与卷 `hs-prx_data` 为例；bridge 版卷名为 `hs-prx-bridge_data`，且需按 C2 先把监听改为 `0.0.0.0`）：
+
+   ```bash
+   docker volume create hs-prx_data
+   docker run --rm -v hs-prx_data:/data -v "$HOME/hs-prx-migrate":/in:ro alpine \
+     sh -c 'mkdir -p /data/config /data/state \
+            && cp /in/config.json /data/config/config.json \
+            && cp -a /in/state/. /data/state/ \
+            && chown -R 65532:65532 /data && chmod 700 /data/config /data/state && chmod 600 /data/config/config.json'
+   ```
+
+   迁入后用 `docker exec hs-prx hs-prx web info` 确认监听地址是否符合预期（host 网络下建议保持 `127.0.0.1`）；原配置里的 systemd 细节不会带入容器。确认容器正常后请删除 `~/hs-prx-migrate`（含节点密码）。
 
 4. **启动容器**：
 
    ```bash
-   docker compose -f compose.yml up -d
+   docker compose up -d
    ```
 
 5. **验证**：

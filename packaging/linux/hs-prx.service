@@ -1,5 +1,5 @@
 [Unit]
-Description=HS-PRX AnyTLS Proxy Gateway
+Description=HS-PRX AnyTLS 代理网关
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=60
@@ -7,9 +7,33 @@ StartLimitBurst=10
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/hs-prx serve --daemon
+WorkingDirectory=/var/lib/hs-prx
+Environment="PATH=/usr/local/bin:/usr/bin:/bin"
+Environment="HS_PRX_CONFIG_DIR=/etc/hs-prx"
+Environment="HS_PRX_DATA_DIR=/var/lib/hs-prx"
+ExecStart="/usr/bin/hs-prx" serve --daemon
 Restart=always
 RestartSec=3
+# 安全加固：服务只写配置目录与数据目录；旧目录迁移与系统包升级在沙箱外（安装脚本 / 终端）完成
+ConfigurationDirectory=hs-prx
+ConfigurationDirectoryMode=0700
+StateDirectory=hs-prx
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/hs-prx /var/lib/hs-prx
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

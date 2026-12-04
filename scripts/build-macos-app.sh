@@ -117,15 +117,15 @@ if [ "$BUNDLE_ASSETS" = "1" ]; then
       "$ROOT_DIR/scripts/fetch-bundled-assets.sh"
     TARGET_OS=darwin TARGET_ARCH=amd64 SINGBOX_VERSION="$SINGBOX_VERSION" OUT_DIR="$WORK_TMP/bundled-amd64" \
       "$ROOT_DIR/scripts/fetch-bundled-assets.sh"
-    lipo -create -output "$APP_DIR/Contents/MacOS/sing-box" \
-      "$WORK_TMP/bundled-arm64/sing-box" "$WORK_TMP/bundled-amd64/sing-box"
-    chmod 0755 "$APP_DIR/Contents/MacOS/sing-box"
+    lipo -create -output "$APP_DIR/Contents/MacOS/hs-prx-core" \
+      "$WORK_TMP/bundled-arm64/hs-prx-core" "$WORK_TMP/bundled-amd64/hs-prx-core"
+    chmod 0755 "$APP_DIR/Contents/MacOS/hs-prx-core"
     cp "$WORK_TMP/bundled-arm64/rules/"*.srs "$APP_DIR/Contents/Resources/rules/"
     cp "$WORK_TMP/bundled-arm64/THIRD_PARTY_NOTICES.txt" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.txt"
   else
     TARGET_OS=darwin TARGET_ARCH="$GOARCH" SINGBOX_VERSION="$SINGBOX_VERSION" OUT_DIR="$WORK_TMP/bundled-${GOARCH}" \
       "$ROOT_DIR/scripts/fetch-bundled-assets.sh"
-    install -m 0755 "$WORK_TMP/bundled-${GOARCH}/sing-box" "$APP_DIR/Contents/MacOS/sing-box"
+    install -m 0755 "$WORK_TMP/bundled-${GOARCH}/hs-prx-core" "$APP_DIR/Contents/MacOS/hs-prx-core"
     cp "$WORK_TMP/bundled-${GOARCH}/rules/"*.srs "$APP_DIR/Contents/Resources/rules/"
     cp "$WORK_TMP/bundled-${GOARCH}/THIRD_PARTY_NOTICES.txt" "$APP_DIR/Contents/Resources/THIRD_PARTY_NOTICES.txt"
   fi
@@ -182,8 +182,8 @@ if command -v plutil >/dev/null 2>&1; then
   plutil -lint "$APP_DIR/Contents/Info.plist" >/dev/null
 fi
 if command -v codesign >/dev/null 2>&1; then
-  if [ -f "$APP_DIR/Contents/MacOS/sing-box" ]; then
-    codesign --force --sign - "$APP_DIR/Contents/MacOS/sing-box"
+  if [ -f "$APP_DIR/Contents/MacOS/hs-prx-core" ]; then
+    codesign --force --sign - "$APP_DIR/Contents/MacOS/hs-prx-core"
   fi
   codesign --force --deep --sign - "$APP_DIR"
   codesign --verify --deep --strict "$APP_DIR"

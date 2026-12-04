@@ -42,9 +42,9 @@ const (
 // DefaultRemoteDNSList provides multiple independent encrypted DNS vendors using literal-IP DoH
 // so there is zero bootstrap lookup overhead and no single-provider point of failure.
 var DefaultRemoteDNSList = []string{
-	"https://1.1.1.1/dns-query",    // Cloudflare
-	"https://8.8.8.8/dns-query",    // Google
-	"https://9.9.9.9/dns-query",    // Quad9
+	"https://1.1.1.1/dns-query",      // Cloudflare
+	"https://8.8.8.8/dns-query",      // Google
+	"https://9.9.9.9/dns-query",      // Quad9
 	"https://94.140.14.14/dns-query", // AdGuard
 }
 

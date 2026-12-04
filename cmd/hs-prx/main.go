@@ -2153,7 +2153,7 @@ func cmdAlerts(ctx *cliContext, args []string) int {
 
 func cmdDaemon(ctx *cliContext, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法：hs-prx daemon <install|uninstall|status|logs>")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx daemon <install|uninstall|status|logs|migrate|unit>")
 		return 2
 	}
 	switch args[0] {
@@ -2164,6 +2164,7 @@ func cmdDaemon(ctx *cliContext, args []string) int {
 		targetUser := fs.String("user", "", "系统级服务运行用户名（默认当前用户）")
 		cfgDir := fs.String("config-dir", "", "覆盖配置目录路径")
 		dataDir := fs.String("data-dir", "", "覆盖数据目录路径")
+		memoryMax := fs.String("memory-max", "", "systemd 内存上限（写入 MemoryMax=，如 512M、1G；默认不限制，仅 Linux）")
 		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
 			return 2
 		}
@@ -2178,12 +2179,16 @@ func cmdDaemon(ctx *cliContext, args []string) int {
 			if resolved, err := config.ResolvePaths(); err == nil {
 				paths = resolved
 			}
+		} else if useLinuxSystemDirs(*system, *targetUser) {
+			// Root system service on Linux: fixed /etc/hs-prx + /var/lib/hs-prx layout (a legacy
+			// /root installation is migrated by daemon.Install before the unit is rewritten).
+			paths = config.SystemPaths()
 		}
 		exe, err := os.Executable()
 		if err != nil {
 			return fail(err)
 		}
-		opts := daemon.InstallOptions{Mode: *mode, System: *system, User: *targetUser}
+		opts := daemon.InstallOptions{Mode: *mode, System: *system, User: *targetUser, MemoryMax: *memoryMax}
 		var info daemon.Info
 		if *system && os.Geteuid() != 0 {
 			info, err = daemon.InstallPrivileged(exe, paths, opts)
@@ -2273,9 +2278,73 @@ func cmdDaemon(ctx *cliContext, args []string) int {
 		}
 		fmt.Println(text)
 		return 0
+
+	case "migrate":
+		fs := flag.NewFlagSet("daemon migrate", flag.ContinueOnError)
+		dryRun := fs.Bool("dry-run", false, "只检查是否需要迁移，不做任何改动")
+		noRestart := fs.Bool("no-restart", false, "迁移时若停止了服务，完成后不自动重新启动（供安装包脚本统一重启）")
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"dry-run": true, "no-restart": true}); err != nil {
+			return 2
+		}
+		rep, err := daemon.MigrateSystemDirs(daemon.MigrateOptions{DryRun: *dryRun, NoRestart: *noRestart})
+		if err != nil {
+			if ctx.jsonOut {
+				_ = printJSON(map[string]any{"error": err.Error(), "result": rep})
+			}
+			return fail(err)
+		}
+		msg := rep.Message
+		if rep.ServiceStopped && rep.ServiceRestarted {
+			msg += "\n已在迁移前停止并于迁移后重新启动 hs-prx 服务"
+		} else if rep.ServiceStopped {
+			msg += "\n迁移前已停止 hs-prx 服务，请稍后重新启动：systemctl start hs-prx"
+		}
+		return printResult(ctx, rep, msg)
+
+	case "unit":
+		fs := flag.NewFlagSet("daemon unit", flag.ContinueOnError)
+		system := fs.Bool("system", false, "输出系统级 systemd 单元（默认输出用户级单元）")
+		targetUser := fs.String("user", "", "系统级服务运行用户名（默认 root，使用 /etc/hs-prx 与 /var/lib/hs-prx）")
+		binPath := fs.String("bin", "", "单元中 ExecStart 使用的程序路径（默认当前程序）")
+		memoryMax := fs.String("memory-max", "", "systemd 内存上限（如 512M）")
+		if err := parseFlagsFlexible(fs, args[1:], map[string]bool{"system": true}); err != nil {
+			return 2
+		}
+		absBin := strings.TrimSpace(*binPath)
+		if absBin == "" {
+			exe, err := os.Executable()
+			if err != nil {
+				return fail(err)
+			}
+			if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = resolved
+			}
+			absBin = exe
+		}
+		paths := ctx.paths
+		if *system && (strings.TrimSpace(*targetUser) == "" || strings.TrimSpace(*targetUser) == "root") && !config.HasPathEnvOverride() {
+			paths = config.SystemPaths()
+		}
+		unit, err := daemon.LinuxSystemUnit(absBin, paths, *system, strings.TrimSpace(*targetUser), *memoryMax)
+		if err != nil {
+			return fail(err)
+		}
+		if ctx.jsonOut {
+			return printJSON(map[string]string{"unit": unit})
+		}
+		fmt.Print(unit)
+		return 0
+
 	default:
 		return 2
 	}
+}
+
+// useLinuxSystemDirs reports whether `daemon install --system` should use the fixed system layout:
+// Linux, running as root, service user root (or unspecified) and no path overrides.
+func useLinuxSystemDirs(system bool, targetUser string) bool {
+	u := strings.TrimSpace(targetUser)
+	return system && runtime.GOOS == "linux" && os.Geteuid() == 0 && (u == "" || u == "root") && !config.HasPathEnvOverride()
 }
 
 func cmdVersion(ctx *cliContext) int {
@@ -3172,8 +3241,8 @@ func printHelp() {
   update <status|app|core|rules>
                               一键在线升级 HS-PRX 应用本身，或管理 sing-box 内核与 .srs 规则集自动更新
   alerts <test|events>        测试通知 / 强提醒弹窗或查看告警事件流
-  daemon <install|uninstall|status|logs> [--mode serve|app] [--system]
-                              管理系统开机自启（--system 自动弹窗获取管理员权限）
+  daemon <install|uninstall|status|logs|migrate|unit> [--mode serve|app] [--system] [--memory-max 512M]
+                              管理系统开机自启（--system 自动弹窗获取管理员权限；Linux root 使用 /etc/hs-prx 与 /var/lib/hs-prx）
   version                     查看版本号与构建模式
 `)
 }

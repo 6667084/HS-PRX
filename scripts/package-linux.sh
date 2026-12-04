@@ -28,13 +28,28 @@ mkdir -p "$DIST_DIR"
 TMP_CFG="$(mktemp)"
 trap 'rm -f "$TMP_CFG"' EXIT
 
+# Fixed directories of the root system service (see internal/config/paths.go). Both are 0700:
+# the config holds node credentials and API tokens.
+append_system_dirs() {
+  cat >> "$TMP_CFG" <<EOF
+  - dst: "/etc/hs-prx"
+    type: dir
+    file_info:
+      mode: 0700
+  - dst: "/var/lib/hs-prx"
+    type: dir
+    file_info:
+      mode: 0700
+EOF
+}
+
 append_bundled_contents() {
-  if [ -z "$BUNDLED_DIR" ] || [ ! -f "$BUNDLED_DIR/sing-box" ]; then
+  if [ -z "$BUNDLED_DIR" ] || [ ! -f "$BUNDLED_DIR/hs-prx-core" ]; then
     return 0
   fi
   cat >> "$TMP_CFG" <<EOF
-  - src: "${BUNDLED_DIR}/sing-box"
-    dst: "/usr/lib/hs-prx/sing-box"
+  - src: "${BUNDLED_DIR}/hs-prx-core"
+    dst: "/usr/lib/hs-prx/hs-prx-core"
     file_info:
       mode: 0755
   - src: "${BUNDLED_DIR}/rules/geosite-cn.srs"
@@ -58,7 +73,7 @@ EOF
 
 if [ "$VARIANT" = "desktop" ]; then
   PKG_NAME="hs-prx-desktop"
-  DESC="HS-PRX AnyTLS proxy gateway and Magpie-inspired GTK3/WebKitGTK desktop tray app with bundled sing-box core & .srs rules, ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and automatic core/rules updates."
+  DESC="HS-PRX AnyTLS proxy gateway and Magpie-inspired GTK3/WebKitGTK desktop tray app with bundled proxy core & .srs rules, ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and automatic core/rules updates."
   cat > "$TMP_CFG" <<EOF
 name: "${PKG_NAME}"
 arch: "${GOARCH}"
@@ -112,6 +127,7 @@ contents:
     file_info:
       mode: 0644
 EOF
+  append_system_dirs
   append_bundled_contents
   cat >> "$TMP_CFG" <<EOF
 scripts:
@@ -120,7 +136,7 @@ scripts:
 EOF
 else
   PKG_NAME="hs-prx"
-  DESC="HS-PRX AnyTLS proxy gateway (CLI, Magpie-inspired local Web UI, REST/SSE API, and systemd daemon) with bundled sing-box core & .srs rules, ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and automatic core/rules updates."
+  DESC="HS-PRX AnyTLS proxy gateway (CLI, Magpie-inspired local Web UI, REST/SSE API, and systemd daemon) with bundled proxy core & .srs rules, ordered failover, auto-recovery, smart 3-mode routing, DNS leak protection, and automatic core/rules updates."
   cat > "$TMP_CFG" <<EOF
 name: "${PKG_NAME}"
 arch: "${GOARCH}"
@@ -151,6 +167,7 @@ contents:
     file_info:
       mode: 0644
 EOF
+  append_system_dirs
   append_bundled_contents
   cat >> "$TMP_CFG" <<EOF
 scripts:

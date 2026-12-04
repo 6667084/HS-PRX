@@ -11,14 +11,21 @@ import (
 const maxPublicHosts = 32
 
 // CleanPublicHost turns loose user input ("https://Panel.Example.com:443/") into the bare
-// lowercase hostname stored in api.public_hosts, and validates it.
+// lowercase hostname stored in api.public_hosts, and validates it. A scheme, a port and a
+// trailing slash are tolerated and dropped; paths, queries and fragments are refused because
+// the management UI must own the whole origin (sub-path proxying is not supported).
 func CleanPublicHost(raw string) (string, error) {
 	h := strings.TrimSpace(raw)
 	if i := strings.Index(h, "://"); i >= 0 {
+		scheme := strings.ToLower(h[:i])
+		if scheme != "http" && scheme != "https" {
+			return "", fmt.Errorf("对外域名 %q 无效：只填主机名，例如 panel.example.com", raw)
+		}
 		h = h[i+3:]
 	}
-	if i := strings.IndexAny(h, "/?#"); i >= 0 {
-		h = h[:i]
+	h = strings.TrimSuffix(h, "/")
+	if strings.ContainsAny(h, "/?#") {
+		return "", fmt.Errorf("对外域名 %q 无效：只填主机名，不支持路径（请为管理界面使用独立的域名或子域名）", raw)
 	}
 	if hostOnly, _, err := net.SplitHostPort(h); err == nil {
 		h = hostOnly

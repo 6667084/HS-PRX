@@ -19,8 +19,7 @@ const maxSecretInputBytes = 64 << 10
 // stdinIsTerminal reports whether standard input is an interactive terminal. It is a variable
 // so tests can simulate both interactive and piped invocations.
 var stdinIsTerminal = func() bool {
-	fi, err := os.Stdin.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	return isTerminalFD(os.Stdin.Fd())
 }
 
 var (

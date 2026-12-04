@@ -591,8 +591,10 @@ func CombinedStatus() (Info, error) {
 		out.PID = sysInfo.PID
 		out.RebootReady = sysInfo.RebootReady
 		out.Warning = sysInfo.Warning
-		if sysInfo.Running {
+		if sysInfo.Running && sysInfo.PID > 0 {
 			out.Detail = fmt.Sprintf("系统级开机后台自启运行中（PID %d），重启后无需登录即自动启动", sysInfo.PID)
+		} else if sysInfo.Running {
+			out.Detail = "系统级开机后台自启运行中，重启后无需登录即自动启动"
 		} else {
 			out.Detail = "系统级开机后台自启已配置，系统重启后无需登录即自动运行"
 		}

@@ -315,6 +315,7 @@ func runDoctor(c *cliContext, d doctorDeps) doctor.Report {
 		WebUIEnabled:   cfg.API.IsWebUIEnabled(),
 		HasCredentials: cfg.API.HasWebCredentials(),
 		HasToken:       strings.TrimSpace(cfg.API.Token) != "",
+		InContainer:    env.InContainer,
 	}
 	if rt.statusOK {
 		if rt.status.APIListen != "" {
@@ -355,6 +356,7 @@ func runDoctor(c *cliContext, d doctorDeps) doctor.Report {
 			Listen:            ep.Listen,
 			Port:              ep.Port,
 			AuthEnabled:       ep.Auth.Enabled,
+			InContainer:       env.InContainer,
 			ServiceRunning:    running,
 			ListenUnavailable: rt.unavailable(ep.ID),
 		}

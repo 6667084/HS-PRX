@@ -327,6 +327,9 @@ type WebFacts struct {
 	WebUIEnabled   bool
 	HasCredentials bool // Web username + password hash
 	HasToken       bool
+	// InContainer: inside a container a wildcard bind is normal and the real exposure is
+	// decided by the published port mapping.
+	InContainer bool
 }
 
 // CheckWeb judges the management listener and Web login protection.
@@ -348,7 +351,10 @@ func CheckWeb(f WebFacts) Item {
 	} else {
 		b.add("未设置登录账号密码")
 	}
-	if !loop {
+	switch {
+	case !loop && f.InContainer:
+		b.add("容器内监听全部网卡属正常，实际暴露范围取决于端口映射：建议映射为 127.0.0.1:端口:端口 只对宿主机开放，再经 HTTPS 反向代理或 SSH 隧道访问")
+	case !loop:
 		b.raise(StatusWarn)
 		b.add("管理端口以明文 HTTP 对外监听，登录密码与会话可能被窃听或篡改")
 		b.fix("hs-prx web enable --listen 127.0.0.1 改为仅本机监听，再通过 SSH 隧道或 hs-prx web enable --domain <域名>（HTTPS 反向代理）访问")
@@ -426,6 +432,7 @@ type EndpointFacts struct {
 	Listen      string
 	Port        int
 	AuthEnabled bool
+	InContainer bool
 	// ServiceRunning: connectivity was only tested while the service is up.
 	ServiceRunning bool
 	// ListenUnavailable mirrors the status snapshot: the address is not on any local interface.
@@ -487,7 +494,13 @@ func CheckEndpoint(f EndpointFacts) Item {
 		b.add("未开启认证")
 	}
 
-	if class != ListenLoopback && !f.AuthEnabled {
+	switch {
+	case class != ListenLoopback && !f.AuthEnabled && f.InContainer:
+		// Exposure depends on the published port mapping, which cannot be seen from inside.
+		b.raise(StatusWarn)
+		b.add("容器内非本机监听且未开启认证：若端口映射到宿主机全部网卡（如 23333:23333），任何能访问宿主机的人都能使用你的代理")
+		b.fix(fmt.Sprintf("端口映射改为 127.0.0.1:%d:%d，或 hs-prx port set %s --auth-user <用户名> --auth-pass-stdin", f.Port, f.Port, f.ID))
+	case class != ListenLoopback && !f.AuthEnabled:
 		b.raise(StatusError)
 		b.add("非本机监听且未开启认证：任何能访问该地址的人都能使用你的代理（公网开放代理会被扫描滥用）")
 		b.fix(fmt.Sprintf("hs-prx port set %s --auth-user <用户名> --auth-pass-stdin，或 hs-prx port set %s --listen 127.0.0.1", f.ID, f.ID))

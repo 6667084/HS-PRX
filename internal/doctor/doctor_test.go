@@ -132,6 +132,13 @@ func TestCheckWeb(t *testing.T) {
 
 	it = CheckWeb(WebFacts{Listen: "[::]:23330", WebUIEnabled: true, HasToken: false})
 	mustStatus(t, it, StatusError)
+
+	// Inside a container a wildcard bind is expected; exposure is decided by the port mapping.
+	it = CheckWeb(WebFacts{Listen: "0.0.0.0:23330", WebUIEnabled: true, HasCredentials: true, InContainer: true})
+	mustStatus(t, it, StatusOK)
+	if !strings.Contains(it.Detail, "127.0.0.1:端口:端口") {
+		t.Fatalf("container hint missing: %q", it.Detail)
+	}
 }
 
 func TestCheckPublicHost(t *testing.T) {
@@ -164,6 +171,11 @@ func TestCheckEndpoint(t *testing.T) {
 	it := CheckEndpoint(f)
 	mustStatus(t, it, StatusError)
 	mustFix(t, it, "hs-prx port set ep-x --auth-user")
+
+	f.InContainer = true
+	it = CheckEndpoint(f)
+	mustStatus(t, it, StatusWarn)
+	mustFix(t, it, "127.0.0.1:23340:23340")
 
 	f = base
 	f.Listen = "172.17.0.1"

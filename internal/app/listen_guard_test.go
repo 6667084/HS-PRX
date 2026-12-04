@@ -143,6 +143,7 @@ func TestListenGuardSkipsMissingAddressAndWarnsOnce(t *testing.T) {
 	eng.listen.interval = time.Hour // the poller must not fire in this test
 
 	view := eng.coreConfigLocked(eng.Config())
+	t.Cleanup(func() { eng.armListenPoller(false) })
 
 	enabled := map[string]bool{}
 	for _, ep := range view.Endpoints {
@@ -228,10 +229,17 @@ func TestListenGuardPollerTriggersReloadWhenAddressAppears(t *testing.T) {
 	eng.listen.localAddrs = addrs.list
 	eng.listen.bindCheck = func(netip.Addr, int) error { return nil }
 	eng.listen.interval = 10 * time.Millisecond
-	appeared := make(chan []string, 4)
-	eng.listen.onAppear = func(ids []string) { appeared <- ids }
+	appeared := make(chan []string, 1)
+	eng.listen.onAppear = func(ids []string) {
+		select {
+		case appeared <- ids:
+		default:
+		}
+	}
 
 	_ = eng.coreConfigLocked(eng.Config())
+	// The engine is never started here, so stop the poller explicitly.
+	t.Cleanup(func() { eng.armListenPoller(false) })
 
 	select {
 	case ids := <-appeared:
@@ -301,5 +309,26 @@ func TestListenGuardNoPollingWithoutSpecificAddresses(t *testing.T) {
 	defer eng.listen.mu.Unlock()
 	if eng.listen.pollCancel != nil || len(eng.listen.skipped) != 0 {
 		t.Fatal("loopback-only configurations never skip ports nor poll")
+	}
+}
+
+func TestListenGuardNeverStartsAStoppedCore(t *testing.T) {
+	cfg := listenGuardTestConfig()
+	eng := newGuardTestEngine(t, cfg)
+	addrs := newFakeAddrs("127.0.0.1", "10.20.30.40")
+	eng.listen.localAddrs = addrs.list
+	eng.listen.interval = time.Hour
+	_ = eng.coreConfigLocked(eng.Config())
+	t.Cleanup(func() { eng.armListenPoller(false) })
+
+	addrs.add("172.17.0.1")
+	eng.handleListenAddrsAppeared([]string{"ep-docker"})
+	if eng.core.Status().Running {
+		t.Fatal("a core that is not running must not be started by the address poller")
+	}
+	for _, ev := range eng.Notifier().Events(100) {
+		if strings.Contains(ev.Title, "已开始监听") {
+			t.Fatal("no listening event may be emitted without a reload")
+		}
 	}
 }

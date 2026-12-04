@@ -17,8 +17,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx web proxy-config [--domain 域名]` | 重新打印 Nginx / Caddy 反向代理片段与 1Panel 操作说明 |
 | `hs-prx web token [--show\|--rotate]` | 查看是否已设置 API 令牌；`--show` 显示令牌，`--rotate` 轮换令牌（`web rotate-token` 为兼容别名） |
 | `hs-prx config <export\|import> [--scope all\|nodes] [--format json\|uris] [--mode merge\|replace] [-o 文件]` | 导出或导入全部配置或仅节点（`import` 的文件参数为 `-` 时读取标准输入）；完整导出会清除 Web 密码哈希、令牌与对外域名 |
-| `hs-prx doctor [--json]` | 一次检查服务状态、监听端口、Web 管理与对外域名、节点数量与连通性、代理出口、内核来源与安装方式，每项给出结论与修复建议 |
-| `hs-prx healthcheck` | 容器健康检查专用，健康退出码 `0`，异常 `1` |
+| `hs-prx doctor [--json]` | 一次检查服务状态、监听端口、Web 管理与对外域名、节点数量与连通性、代理出口、内核来源与安装方式，每项给出结论（`ok`/`warn`/`error`/`skip`）与修复建议，有 `error` 时退出码为 `1` |
+| `hs-prx healthcheck` | 容器健康检查专用：检查本机 `GET /healthz`，健康时静默退出 `0`，否则输出原因并退出 `1` |
 | `hs-prx status [--json]` | 查看内核状态、端口激活节点、国旗与真实延迟、今日流量汇总、分流模式、窗口配置与更新状态 |
 | `hs-prx stats [reset] [--json]` | 查看流量统计、实时速率、近一年 52 周用量热力图与节点/端口排行（`reset` 清空统计） |
 | `hs-prx group <ls\|add\|rename\|assign\|reorder\|rm>` | 管理节点分组：创建/重命名/删除分组、设置分组内节点归类与排序、调整分组排列顺序 |
@@ -30,7 +30,7 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx node probe [节点ID] [--mode real\|tcp\|speed\|all]` | 按需分别或逐一测试**真实代理延迟**、**TCP Ping** 与 **真实下载速度** |
 | `hs-prx port ls [--json]` | 列出所有本地 / 局域网代理端口与绑定的分组或节点队列 |
 | `hs-prx port add --name 局域网 --protocol mixed --listen 0.0.0.0 --port 23334 [--group 分组ID] [--auth-user <用户> --auth-pass-stdin\|--auth-pass-file 文件]` | 新增代理端口（可直接绑定分组或指定节点；端口认证密码推荐 `--auth-pass-stdin` / `--auth-pass-file`，原 `--auth-pass` 仍兼容但会留在 shell 历史与进程列表中） |
-| `hs-prx port add --docker` | 新增给 Docker 容器使用的代理端口：绑定 docker0 网桥地址并强制账号密码（TODO（待补充）：最终参数与输出待实现合入后核对） |
+| `hs-prx port add --docker [--bridge 网桥 \| --listen IP] [--port 端口] [--name 名称] [--auth-user 用户] [--auth-pass-stdin\|--auth-pass-file 文件]` | 新增给 Docker 容器 / 局域网使用的 mixed 代理端口：默认绑定 docker0 网桥 IPv4 地址，强制账号密码（未提供密码则自动生成并只显示一次），默认从 23334 起选空闲端口；输出容器代理环境变量、`docker run` / compose 写法与防火墙放行命令。详见 [服务器部署指南](server.md) |
 | `hs-prx port set <端口ID> [--protocol ...] [--listen ...] [--port ...] [--auth-user ...] [--auth-pass-stdin\|--auth-pass-file 文件] [--auth-enabled true\|false]` | 修改端口参数、监听地址与认证 |
 | `hs-prx port bind <端口ID> <节点1,节点2,... \| --all \| --group 分组ID>` | 为端口绑定有序节点队列，或直接绑定分组（自动跟随组内节点排序路由） |
 | `hs-prx port use <端口ID> <节点ID>` | 手动热切端口当前激活节点 |

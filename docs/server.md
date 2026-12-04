@@ -178,7 +178,7 @@ sudo hs-prx web enable
 
 ### 3.2 SSH 隧道（最简单、最安全）
 
-在你自己的电脑上执行（端口以 `hs-prx web info` 显示为准，默认 23330）：
+在你自己的电脑上执行。`hs-prx web enable` / `web info` 会按**实际监听地址**生成这条命令，请直接复制它的输出（默认监听 `127.0.0.1:23330` 时如下）：
 
 ```bash
 ssh -N -L 23330:127.0.0.1:23330 <用户>@<服务器地址>
@@ -263,7 +263,7 @@ prx.example.com {
 1. 「网站」→「创建网站」→「反向代理」，主域名填 `prx.example.com`，代理地址填 `http://127.0.0.1:23330`。
 2. 进入该网站「HTTPS」页，申请或选择证书并启用 HTTPS，建议开启「HTTP 自动跳转 HTTPS」。
 3. 「反向代理」→「源文」，确认 location 中含 `proxy_http_version 1.1;`、`proxy_buffering off;`、`proxy_read_timeout 3600s;` 以及 `Host`、`X-Forwarded-For`、`X-Forwarded-Proto` 三个头。
-4. 1Panel 自带的 OpenResty 默认使用 host 网络，可以直接访问 `127.0.0.1`；若你把它改成了桥接网络，`127.0.0.1` 指向容器自身，需改用宿主机可达地址。
+4. **只支持 OpenResty 使用 host 网络（1Panel 默认）反代到 `127.0.0.1`**。若你把 OpenResty 改成了桥接网络，`127.0.0.1` 指向容器自身，请求会改从其他地址到达，经域名登录会被拒绝（只放行本机回环对端的转发头与已声明域名），需要改回 host 网络。
 5. 如需再加一层站点 Basic 认证，可在 1Panel 站点里开启，与 HS-PRX 自身登录叠加使用。
 
 ### 3.4 账号与密码
@@ -292,20 +292,65 @@ prx.example.com {
 宿主机上的其他容器要使用 HS-PRX 代理时，新增一个绑定 docker0 网桥地址、强制账号密码的端口：
 
 ```bash
+sudo hs-prx port add --docker
+# 自定义账号与密码（密码从标准输入或文件读取，不进入历史记录）
 printf '%s\n' '<密码>' | sudo hs-prx port add --docker --auth-user <用户> --auth-pass-stdin
-sudo hs-prx port ls
 ```
 
-TODO（待补充）：`port add --docker` 的最终参数、默认端口与名称、输出示例（由 doctor / 端口相关代理实现后核对）。
+参数：
 
-然后在容器里设置代理环境变量（地址以 `port ls` 显示的 docker0 网桥地址为准，下面是占位示例）：
+| 参数 | 说明 |
+|---|---|
+| `--docker` | 添加给容器 / 局域网使用的端口，固定 `mixed` 协议（HTTP + SOCKS5），**强制开启账号密码认证** |
+| `--bridge <网桥>` | 绑定指定网桥的 IPv4 地址，默认 `docker0`；compose / 1Panel 自建网络用 `br-xxxx`（`ip -br addr` 可查） |
+| `--listen <IP>` | 直接指定网卡地址（与 `--bridge` 二选一；不能是回环或 `0.0.0.0`），用于给局域网设备使用 |
+| `--port <端口>` | 默认从 23334 起自动选择第一个空闲端口 |
+| `--name <名称>` | 默认「Docker 容器代理」 |
+| `--auth-user <用户>` | 默认随机生成 |
+| `--auth-pass-stdin` / `--auth-pass-file <文件>` | 自定义密码；不提供则自动生成，**密码只在本次输出显示一次**，请立即保存 |
+| `--group <分组ID>` / `--nodes <节点1,节点2>` | 节点绑定；不指定时沿用 `ep-default` 的绑定，立即可用 |
+
+命令会输出可直接粘贴的代理环境变量、`docker run -e` 与 compose `environment` 两种写法，以及放行防火墙的命令。示例（占位值）：
 
 ```bash
-export HTTP_PROXY="http://<用户>:<密码>@<docker0网桥地址>:<端口>"
-export HTTPS_PROXY="$HTTP_PROXY"
-export ALL_PROXY="socks5h://<用户>:<密码>@<docker0网桥地址>:<端口>"
-export NO_PROXY="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+# 环境变量
+HTTP_PROXY=http://<用户>:<密码>@<docker0网桥地址>:<端口>
+HTTPS_PROXY=http://<用户>:<密码>@<docker0网桥地址>:<端口>
+ALL_PROXY=http://<用户>:<密码>@<docker0网桥地址>:<端口>
+NO_PROXY=localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+
+# docker run
+docker run -d \
+  -e HTTP_PROXY="http://<用户>:<密码>@<docker0网桥地址>:<端口>" \
+  -e HTTPS_PROXY="http://<用户>:<密码>@<docker0网桥地址>:<端口>" \
+  -e NO_PROXY="localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16" \
+  <镜像名>
 ```
+
+```yaml
+# docker compose
+services:
+  <服务名>:
+    environment:
+      HTTP_PROXY: "http://<用户>:<密码>@<docker0网桥地址>:<端口>"
+      HTTPS_PROXY: "http://<用户>:<密码>@<docker0网桥地址>:<端口>"
+      NO_PROXY: "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+```
+
+注意：
+
+- 密码含 `@ : / # %` 等特殊字符时，写进代理地址前需做 URL 编码（`@` 写成 `%40`，`:` 写成 `%3A`）。
+- 部分程序只认小写变量（`http_proxy` / `https_proxy` / `all_proxy` / `no_proxy`），建议同时设置一份；`NO_PROXY` 里请再加上 compose 中其他服务名（如 `db,redis`），避免容器之间的访问也走代理。
+- 宿主机启用 ufw / firewalld 时，需放行容器网段访问该端口（命令会随输出给出）。例如 ufw：
+
+  ```bash
+  sudo ufw allow from <容器网段> to <docker0网桥地址> port <端口> proto tcp
+  ```
+
+  compose / 1Panel 自建网络（常见 172.18 至 172.31 网段）里的容器同样通过该地址访问，来源网段可放宽为 `172.16.0.0/12`。
+- 代理端口绑定的地址暂不存在（例如开机时 Docker 尚未启动、docker0 还没建立）时，该端口会被暂时跳过并告警，其余端口照常工作；地址出现后自动开始监听。
+- macOS 的 Docker Desktop 没有 docker0：容器内直接用 `host.docker.internal:23333` 访问本机默认端口即可；给局域网设备用则 `--listen <本机局域网IP>`。
+- host 网络模式的容器可直接使用默认端口 `127.0.0.1:23333`，无需此命令。
 
 ---
 
@@ -328,9 +373,26 @@ sudo hs-prx doctor          # 人类可读
 sudo hs-prx doctor --json   # 结构化输出，便于脚本与智能体
 ```
 
-一次检查服务状态、监听端口、Web 管理与对外域名、节点数量与连通性、代理出口、内核来源、安装方式，每一项都给出结论与修复建议；一键脚本结束时会自动运行。`hs-prx healthcheck` 供容器健康检查使用，健康时退出码为 0，否则为 1。
+一次检查并给出结论与修复建议；只读，不修改配置，不输出密码、令牌与节点链接；一键脚本结束时会自动运行。
 
-TODO（待补充）：doctor 各检查项的最终名称与示例输出（待 doctor 实现合入后核对）。
+检查项（`id`）：配置文件（`config`）、服务状态（`service`）、开机自启（`autostart`）、Web 管理（`web`）、对外域名（`public_host:<域名>`，含经域名访问 `/healthz` 的探测；未声明则 `skip`）、每个代理端口（`port:<端口ID>`，无启用端口时为 `ports` 警告）、代理内核（`core`，含内核来源）、节点（`nodes`，数量与连通性）、代理出口（`egress`，经代理端口访问探测地址）、安装方式与升级（`install`）。
+
+状态含义：`ok` 正常；`warn` 警告，可运行但建议处理；`error` 错误，需要修复；`skip` 不适用而跳过。**只要有 `error`，退出码为 1**（否则为 0），`--json` 同样如此，方便脚本判断。
+
+`--json` 结构：
+
+```json
+{
+  "items": [
+    {"id": "service", "title": "服务状态", "status": "ok", "detail": "...", "fix": ""}
+  ],
+  "summary": {"ok": 0, "warn": 0, "error": 0}
+}
+```
+
+人类可读输出每行形如 `标记 标题：详情  → 修复建议`（`✓` 正常、`!` 警告、`✗` 错误、`-` 跳过）。
+
+**`hs-prx healthcheck`**：供容器 `HEALTHCHECK` 与外部监控使用（scratch 镜像里没有 curl）。检查本机服务的 `GET /healthz` 是否返回 `ok`：健康时静默退出 0，否则向标准错误输出原因并退出 1。
 
 ---
 

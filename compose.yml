@@ -2,9 +2,11 @@
 #
 # 用法：
 #   docker compose up -d                       # 启动（首次启动会在数据卷里生成配置）
-#   docker compose logs hs-prx                 # 查看启动日志（首次启动的登录信息也在这里）
+#   docker exec -it hs-prx hs-prx web passwd   # 首次使用：生成登录账号与密码（只在终端显示这一次）
+#   docker exec -it hs-prx hs-prx web enable --domain prx.example.com   # 或：声明对外域名并输出反代配置
+#   docker compose logs hs-prx                 # 查看启动日志（日志里不会出现密码）
 #   docker exec hs-prx hs-prx status           # 查看内核与代理端口状态
-#   docker exec hs-prx hs-prx web passwd       # 重置 Web 登录密码（新密码只显示这一次）
+#   docker exec -it hs-prx hs-prx web passwd   # 忘记密码时重置（新密码只显示这一次）
 #   docker exec hs-prx hs-prx node import "anytls://..." --bind ep-default
 #
 # 网络取舍（network_mode: host）：
@@ -30,8 +32,8 @@ services:
     container_name: hs-prx
     network_mode: host
     restart: unless-stopped
-    # 镜像默认命令为 serve --daemon --web-random：前台运行守护服务；首次启动若还没有登录凭据，
-    # 会自动生成账号与密码并在 docker logs 里打印一次。
+    # 镜像默认命令为 serve --daemon：前台运行守护服务。登录凭据不会自动生成到日志里，
+    # 首次使用请执行 docker exec -it hs-prx hs-prx web passwd。
     init: true # 由 docker-init 作 1 号进程，负责转发信号、回收僵尸进程
     user: "65532:65532" # 非 root（与镜像 USER 一致）
     read_only: true # 根文件系统只读；程序只写 /data（配置、规则、运行时文件、内核更新）

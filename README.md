@@ -220,7 +220,10 @@ make package-macos-arm64          # 快速构建 Apple Silicon 纯原生 arm64.d
 make package-macos                # 构建全部 macOS .dmg（arm64/amd64/universal）与 .pkg
 make package-linux-headless       # 构建 Linux 无头版 .deb 与 .rpm（需安装 nfpm）
 make package-linux                # 在 Linux（含 GTK3/WebKitGTK 开发头文件与 nfpm）构建桌面版与无头版
+make image                        # 构建本机架构的容器镜像并加载到本地 Docker
 ```
+
+参与开发或接手维护请先读 [智能体协作规范（AGENTS.md）](AGENTS.md) 与 [项目现状与交接](docs/status.md)，构建、测试与发布细节见 [开发、测试与发布手册](docs/development.md)。
 
 ---
 
@@ -234,4 +237,7 @@ make package-linux                # 在 Linux（含 GTK3/WebKitGTK 开发头文�
 | **[架构、故障转移与 DNS 防泄露](docs/architecture.md)** | 内部架构、真实延迟与 TCP Ping 并发探针原理、故障转移状态机、三模式分流与 DNS 防泄露设计 |
 | **[命令行与本地接口手册](docs/cli-api.md)** | 全量命令行速查、本地 HTTP REST / SSE 接口表与退出码约定 |
 | **[桌面应用、开机自启与自动更新](docs/desktop.md)** | macOS 菜单栏吸附与原生授权自启、Linux 托盘与 systemd、数据目录与镜像加速 |
-| **[智能体协作规范（AGENTS.md）](AGENTS.md)** | 面向 AI 智能体的确定性 `--json` 接口与安全规范 |
+| **[变更日志](CHANGELOG.md)** | 各版本要点（完整说明见 GitHub Releases） |
+| **[开发、测试与发布手册](docs/development.md)** | 仓库结构、隔离构建测试、端到端验证、发布流水线与踩坑记录 |
+| **[项目现状与交接](docs/status.md)** | 当前版本与发布状态、已验证 / 未验证、已知限制、待办与关键设计决定 |
+| **[智能体协作规范（AGENTS.md）](AGENTS.md)** | 面向 AI 智能体的统一指令：接手顺序、红线、开发约定、发布流程与文档维护规范 |

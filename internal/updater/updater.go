@@ -395,18 +395,25 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		}
 	}
 
-	assetName := fmt.Sprintf("sing-box-%s-%s-%s.tar.gz", ver, runtime.GOOS, runtime.GOARCH)
+	candidates := m.coreAssetCandidates(ver)
+	assetName := ""
 	officialURL := ""
 	expectedDigest := ""
-	for _, a := range rel.Assets {
-		if a.Name == assetName {
-			officialURL = a.BrowserDownloadURL
-			expectedDigest = strings.TrimSpace(a.Digest)
+	for _, want := range candidates {
+		for _, a := range rel.Assets {
+			if a.Name == want {
+				assetName = want
+				officialURL = a.BrowserDownloadURL
+				expectedDigest = strings.TrimSpace(a.Digest)
+				break
+			}
+		}
+		if officialURL != "" {
 			break
 		}
 	}
 	if officialURL == "" {
-		err := fmt.Errorf("版本 %s 缺少适配当前架构的文件 %s", rel.TagName, assetName)
+		err := fmt.Errorf("版本 %s 缺少适配当前架构的文件 %s", rel.TagName, candidates[0])
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
@@ -433,7 +440,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 		sum := sha256.Sum256(archiveBytes)
 		got := hex.EncodeToString(sum[:])
 		if got != want {
-			err := fmt.Errorf("sing-box 安装包 SHA-256 校验不匹配（实得 %s，期望 %s）", got, want)
+			err := fmt.Errorf("内核安装包 %s SHA-256 校验不匹配（实得 %s，期望 %s）", assetName, got, want)
 			m.setCoreErr(err)
 			return CoreResult{}, err
 		}
@@ -647,6 +654,51 @@ func (m *Manager) fetchLatestRelease(ctx context.Context, apiURL string) (ghRele
 		return ghRelease{}, errors.New("未获取到有效版本号")
 	}
 	return rel, nil
+}
+
+// Core release asset selection (test hooks; production code never reassigns them).
+var (
+	coreAssetGOOS   = runtime.GOOS
+	coreAssetGOARCH = runtime.GOARCH
+	// glibcLoaderPresent reports whether the glibc dynamic loader needed by the default
+	// (glibc-linked) upstream Linux build exists on this host.
+	glibcLoaderPresent = func(goarch string) bool {
+		p, ok := glibcLoaderPaths[goarch]
+		if !ok {
+			return true // unknown architecture: keep the default asset
+		}
+		_, err := os.Stat(p)
+		return err == nil
+	}
+)
+
+var glibcLoaderPaths = map[string]string{
+	"amd64": "/lib64/ld-linux-x86-64.so.2",
+	"arm64": "/lib/ld-linux-aarch64.so.1",
+}
+
+// coreAssetCandidates lists the upstream release assets for the core, most preferred first.
+// The default Linux build is linked against glibc and cannot start in scratch / Alpine images
+// ("no such file or directory" from the missing loader), so containers and hosts without the glibc
+// loader use the fully static "-musl" build; the default asset remains a fallback for releases
+// that do not publish one. The archive layout is identical (<name>/sing-box), and the asset digest
+// is verified the same way.
+func (m *Manager) coreAssetCandidates(ver string) []string {
+	base := fmt.Sprintf("sing-box-%s-%s-%s", ver, coreAssetGOOS, coreAssetGOARCH)
+	if m.preferMuslCore() {
+		return []string{base + "-musl.tar.gz", base + ".tar.gz"}
+	}
+	return []string{base + ".tar.gz"}
+}
+
+func (m *Manager) preferMuslCore() bool {
+	if coreAssetGOOS != "linux" {
+		return false
+	}
+	if m.InstallKind() == InstallContainer {
+		return true
+	}
+	return !glibcLoaderPresent(coreAssetGOARCH)
 }
 
 // extractSingboxBinary returns the core executable from an upstream release archive. Upstream names

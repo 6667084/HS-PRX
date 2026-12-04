@@ -1980,12 +1980,19 @@ func cmdUpdate(ctx *cliContext, args []string) int {
 			upgradeHint = "执行 " + updater.PackageUpdateCommand + " 通过系统包升级"
 		case kind == updater.InstallContainer:
 			upgradeHint = "请更换为新版本镜像后重建容器"
+		case kind == updater.InstallPackageUnverified:
+			upgradeHint = "但暂时无法确认是否为系统包安装（包数据库查询失败），请稍后重试"
 		}
 		if !*checkOnly && !apiFlagGiven(os.Args[1:]) {
 			// An explicit --api targets another instance: let that instance decide (below).
 			switch {
 			case kind == updater.InstallContainer:
 				return fail(errors.New(kind.UpdateHint()))
+			case kind == updater.InstallPackageUnverified:
+				// /usr/bin/hs-prx whose dpkg/rpm ownership query failed: never replace it in place.
+				return fail(fmt.Errorf("无法确认 %s 是否由系统包（dpkg / rpm）管理：%s。为避免就地替换包管理的文件，已停止升级；"+
+					"请等待正在运行的 apt / dpkg 或 dnf / yum / rpm 结束后重新执行 %s",
+					updater.PackagedExecutable, updater.InstallKindDetail(), updater.PackageUpdateCommand))
 			case kind.IsPackage():
 				// deb/rpm: upgrade locally through dpkg/rpm (never via the hardened service, which
 				// cannot and must not write /usr).

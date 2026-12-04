@@ -134,7 +134,7 @@ func (m *Manager) CheckAppUpdate(ctx context.Context) (AppCheckResult, error) {
 			hasUpdate = installed != "" && singbox.CompareVersions(latest, installed) > 0
 			assetName, _ = selectPackageAssetName(latest, packageGOARCH, pkg, kind)
 		}
-	} else {
+	} else if kind != InstallPackageUnverified {
 		assetName, _ = selectAppAssetName(latest, runtime.GOOS, runtime.GOARCH, buildMode)
 	}
 	releaseURL := strings.TrimSpace(rel.HTMLURL)
@@ -178,7 +178,8 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 	defer m.appOpMu.Unlock()
 
 	// deb/rpm and container installs are never modified in place: the package database (resp. the
-	// image) is the single source of truth, and the hardened service cannot write /usr anyway.
+	// image) is the single source of truth, and the hardened service cannot write /usr anyway. The
+	// same holds while ownership of /usr/bin/hs-prx could not be verified (package-unverified).
 	if kind := m.InstallKind(); kind != InstallSelf && kind != "" {
 		return AppResult{}, &AppUpdateUnsupportedError{Kind: kind}
 	}

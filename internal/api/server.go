@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/app"
@@ -66,6 +67,9 @@ type Server struct {
 	sessions      map[string]sessionEntry
 	loginGuard    *loginGuard
 	lastTestAlert time.Time
+
+	// sseHeartbeatNanos is the SSE heartbeat period (atomic so tests can shorten it safely).
+	sseHeartbeatNanos atomic.Int64
 }
 
 func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
@@ -83,6 +87,7 @@ func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
 		sessions:    map[string]sessionEntry{},
 		loginGuard:  newLoginGuard(time.Now),
 	}
+	s.sseHeartbeatNanos.Store(int64(15 * time.Second))
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 	s.http = &http.Server{
@@ -247,6 +252,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		// Probes issued on the host itself (container HEALTHCHECK, systemd) skip Host validation.
 		if r.URL.Path == "/healthz" {
 			if !(isLoopbackRemote(r.RemoteAddr) && !forwarded) && !s.isAllowedHost(r.Host) {
+				w.Header().Set("Cache-Control", "no-store")
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
@@ -281,9 +287,9 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 				s.writeWebUIDisabledResponse(w, r)
 				return
 			}
-			// Never hand the application shell, scripts, styles or icons to visitors who have
-			// not signed in. /update-guide keeps its own redirect to the sign-in gate.
-			if !isDesk && apiCfg.HasAuth() && r.URL.Path != "/update-guide" && !s.isRequestAuthenticated(r, apiCfg) {
+			// Never hand the application shell, scripts, styles, icons or any other page
+			// (including /update-guide) to visitors who have not signed in.
+			if !isDesk && apiCfg.HasAuth() && !s.isRequestAuthenticated(r, apiCfg) {
 				s.writeLoginPage(w, r)
 				return
 			}
@@ -2909,7 +2915,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		restartCh, unsubRestart := s.engine.SubscribeAppRestart()
 		defer unsubRestart()
 
+		// The stream was authorized when it was opened, but credentials can change while it
+		// stays open (password change, token rotation, Web UI switched off). Re-check against
+		// the live config before every event and heartbeat and end the stream once revoked.
 		writeSSE := func(eventName string, payload []byte) bool {
+			if !s.streamStillAuthorized(r) {
+				return false
+			}
 			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventName, payload); err != nil {
 				return false
 			}
@@ -2923,7 +2935,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		heartbeat := time.NewTicker(15 * time.Second)
+		heartbeat := time.NewTicker(time.Duration(s.sseHeartbeatNanos.Load()))
 		defer heartbeat.Stop()
 
 		for {
@@ -2965,6 +2977,9 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			case <-heartbeat.C:
+				if !s.streamStillAuthorized(r) {
+					return
+				}
 				if snap, err := json.Marshal(s.statusWithListen()); err == nil {
 					if !writeSSE("status", snap) {
 						return
@@ -2981,6 +2996,18 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, s.engine.Notifier().Events(limit))
+}
+
+// streamStillAuthorized re-evaluates, against the current config, whether a long-lived request
+// may keep receiving data: the same rules the middleware applies when a request starts.
+// Desktop clients and valid Bearer tokens keep passing; browser sessions stop once revoked.
+func (s *Server) streamStillAuthorized(r *http.Request) bool {
+	apiCfg := s.engine.Config().API
+	if !apiCfg.HasAuth() {
+		// Credential-free mode is only acceptable for direct local access.
+		return !hasForwardHeaders(r) && !apiCfg.IsPublicHost(requestHostname(r.Host))
+	}
+	return s.isRequestAuthenticated(r, apiCfg)
 }
 
 func decodeJSON(r *http.Request, dst any) error {

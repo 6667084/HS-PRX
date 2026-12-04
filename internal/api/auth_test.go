@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -756,5 +757,144 @@ func TestLegacyShortPasswordStillSignsIn(t *testing.T) {
 	}
 	if rec := e.do(http.MethodPost, e.host, "/api/auth/login", loginBody("someone-else", "pw12")); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong username must fail: %d", rec.Code)
+	}
+}
+
+type sseStream struct {
+	events chan string
+	closed chan struct{}
+}
+
+func openSSE(t *testing.T, e *authEnv, query string, mod func(*http.Request)) *sseStream {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, "http://"+e.host+"/api/events?stream=1"+query, nil)
+	if mod != nil {
+		mod(req)
+	}
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("opening SSE stream failed: %d", resp.StatusCode)
+	}
+	st := &sseStream{events: make(chan string, 256), closed: make(chan struct{})}
+	go func() {
+		defer close(st.closed)
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
+		for sc.Scan() {
+			if line := sc.Text(); strings.HasPrefix(line, "event: ") {
+				select {
+				case st.events <- line:
+				default:
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() { resp.Body.Close() })
+	return st
+}
+
+func (st *sseStream) drain() {
+	for {
+		select {
+		case <-st.events:
+		default:
+			return
+		}
+	}
+}
+
+func (st *sseStream) mustReceive(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-st.events:
+	case <-st.closed:
+		t.Fatalf("%s: stream closed unexpectedly", what)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: no event received", what)
+	}
+}
+
+func (st *sseStream) mustClose(t *testing.T, what string) {
+	t.Helper()
+	select {
+	case <-st.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: stream still open after its credentials were revoked", what)
+	}
+}
+
+func TestEventStreamEndsWhenCredentialsAreRevoked(t *testing.T) {
+	e := newAuthEnv(t, func(c *config.Config) { withCreds(c); withToken(c) })
+	e.srv.sseHeartbeatNanos.Store(int64(50 * time.Millisecond))
+	desk := header(desktopHeaderName, e.srv.DesktopKey())
+
+	login := func() *http.Cookie {
+		sc := sessionCookieFrom(e.do(http.MethodPost, e.host, "/api/auth/login", loginBody(tUser, tPass)))
+		if sc == nil {
+			t.Fatal("login failed")
+		}
+		return sc
+	}
+	sess := login()
+	sessStream := openSSE(t, e, "", func(r *http.Request) { r.AddCookie(sess) })
+	tokStream := openSSE(t, e, "&token="+tToken, nil)
+	deskStream := openSSE(t, e, "", func(r *http.Request) { r.Header.Set(desktopHeaderName, e.srv.DesktopKey()) })
+	for name, st := range map[string]*sseStream{"session": sessStream, "token": tokStream, "desktop": deskStream} {
+		st.mustReceive(t, name+" initial")
+	}
+
+	// Password change (local reset) revokes browser sessions: the open session stream ends at
+	// its next event or heartbeat, the token and desktop streams keep running.
+	if rec := e.do(http.MethodPut, e.host, "/api/auth/credentials", `{"username":"`+tUser+`","new_password":"`+tPass+`-2"}`, desk); rec.Code != http.StatusOK {
+		t.Fatalf("credential change failed: %d %s", rec.Code, rec.Body.String())
+	}
+	sessStream.mustClose(t, "session stream after password change")
+	tokStream.drain()
+	deskStream.drain()
+	tokStream.mustReceive(t, "token stream after password change")
+	deskStream.mustReceive(t, "desktop stream after password change")
+
+	// Token rotation ends streams authorized by the old token.
+	if rec := e.do(http.MethodPost, e.host, "/api/web/token/rotate", "", desk); rec.Code != http.StatusOK {
+		t.Fatalf("token rotation failed: %d", rec.Code)
+	}
+	tokStream.mustClose(t, "token stream after rotation")
+	deskStream.drain()
+	deskStream.mustReceive(t, "desktop stream after rotation")
+
+	// Switching the Web UI off ends browser session streams.
+	tPassNow := tPass + "-2"
+	sc := sessionCookieFrom(e.do(http.MethodPost, e.host, "/api/auth/login", loginBody(tUser, tPassNow)))
+	if sc == nil {
+		t.Fatal("re-login failed")
+	}
+	webStream := openSSE(t, e, "", func(r *http.Request) { r.AddCookie(sc) })
+	webStream.mustReceive(t, "new session stream")
+	if rec := e.do(http.MethodPut, e.host, "/api/web", `{"enabled":false}`, desk); rec.Code != http.StatusOK {
+		t.Fatalf("disabling Web UI failed: %d", rec.Code)
+	}
+	webStream.mustClose(t, "session stream after Web UI was switched off")
+	deskStream.drain()
+	deskStream.mustReceive(t, "desktop stream after Web UI was switched off")
+}
+
+func TestUpdateGuideAndHealthzRefusalsAreNeutral(t *testing.T) {
+	e := newAuthEnv(t, func(c *config.Config) { withCreds(c) })
+	rec := e.do(http.MethodGet, e.host, "/update-guide", "", header("Accept", "text/html"))
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Location") != "" {
+		t.Fatalf("anonymous /update-guide must get the sign-in page directly: %d %v", rec.Code, rec.Header())
+	}
+	assertNeutral(t, "/update-guide", rec)
+	sc := sessionCookieFrom(e.do(http.MethodPost, e.host, "/api/auth/login", loginBody(tUser, tPass)))
+	if rec := e.do(http.MethodGet, e.host, "/update-guide", "", cookie(sc)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hs-prx") {
+		t.Fatalf("signed-in /update-guide must show the guide: %d", rec.Code)
+	}
+	rec = e.do(http.MethodGet, "anything.example.test", "/healthz", "", peer(tExtPeer))
+	if rec.Code != http.StatusForbidden || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("healthz refusal must be no-store: %d %v", rec.Code, rec.Header())
 	}
 }

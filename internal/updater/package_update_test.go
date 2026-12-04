@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
 	"github.com/6667084/HS-PRX/internal/singbox"
@@ -21,10 +23,63 @@ import (
 
 func withInstallKindHooks(t *testing.T) {
 	t.Helper()
-	oldGOOS, oldEnv, oldExe, oldLook, oldRun := installKindGOOS, installKindGetenv, installKindExecutable, installKindLookPath, installKindRun
+	oldGOOS, oldEnv, oldExe, oldLook, oldRun, oldNow := installKindGOOS, installKindGetenv, installKindExecutable, installKindLookPath, installKindRun, installKindNow
+	resetInstallKindCache()
 	t.Cleanup(func() {
-		installKindGOOS, installKindGetenv, installKindExecutable, installKindLookPath, installKindRun = oldGOOS, oldEnv, oldExe, oldLook, oldRun
+		installKindGOOS, installKindGetenv, installKindExecutable, installKindLookPath, installKindRun, installKindNow = oldGOOS, oldEnv, oldExe, oldLook, oldRun, oldNow
+		resetInstallKindCache()
 	})
+}
+
+func resetInstallKindCache() {
+	installKindMu.Lock()
+	defer installKindMu.Unlock()
+	installKindCached, installKindDetail, installKindChecked = "", "", time.Time{}
+}
+
+// exitStatus mimics *exec.ExitError for the ownership-query fakes.
+type exitStatus int
+
+func (e exitStatus) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
+func (e exitStatus) ExitCode() int { return int(e) }
+
+// Canned ownership-query answers (C locale), as printed by dpkg-query -S / rpm -qf.
+type ownerAnswer struct {
+	out string
+	err error
+}
+
+var (
+	answerOwned       = ownerAnswer{"hs-prx: /usr/bin/hs-prx\n", nil}
+	answerDpkgNoOwner = ownerAnswer{"dpkg-query: no path found matching pattern /usr/bin/hs-prx\n", exitStatus(1)}
+	answerRPMNoOwner  = ownerAnswer{"file /usr/bin/hs-prx is not owned by any package\n", exitStatus(1)}
+	answerDpkgBroken  = ownerAnswer{"dpkg-query: error: parsing file '/var/lib/dpkg/status' near line 42: newline in field name\n", exitStatus(2)}
+	answerRPMBroken   = ownerAnswer{"error: rpmdb: BDB0113 Thread/process 1234/0 failed: BDB1507 Thread died in Berkeley DB library\nerror: cannot open Packages index\n", exitStatus(1)}
+	answerTimeout     = ownerAnswer{"", errors.New("signal: killed")}
+)
+
+// fakeOwnership installs detection hooks for a Linux process running /usr/bin/hs-prx; a tool whose
+// answer is nil is not installed.
+func fakeOwnership(dpkg, rpm *ownerAnswer, queried *[]string) {
+	installKindGOOS = "linux"
+	installKindGetenv = func(string) string { return "" }
+	installKindExecutable = func() (string, error) { return PackagedExecutable, nil }
+	installKindLookPath = func(name string) (string, error) {
+		if (name == "dpkg-query" && dpkg != nil) || (name == "rpm" && rpm != nil) {
+			return "/usr/bin/" + name, nil
+		}
+		return "", errors.New("not found")
+	}
+	installKindRun = func(name string, args ...string) ([]byte, error) {
+		if queried != nil {
+			*queried = append(*queried, name+" "+strings.Join(args, " "))
+		}
+		a := dpkg
+		if name == "rpm" {
+			a = rpm
+		}
+		return []byte(a.out), a.err
+	}
 }
 
 func TestDetectInstallKind(t *testing.T) {
@@ -50,12 +105,16 @@ func TestDetectInstallKind(t *testing.T) {
 			}
 			return "", errors.New("not found")
 		}
-		installKindRun = func(name string, args ...string) error {
+		installKindRun = func(name string, args ...string) ([]byte, error) {
 			queried = append(queried, name+" "+strings.Join(args, " "))
-			if (name == "dpkg-query" && dpkgOwns) || (name == "rpm" && rpmOwns) {
-				return nil
+			switch {
+			case (name == "dpkg-query" && dpkgOwns) || (name == "rpm" && rpmOwns):
+				return []byte("hs-prx: /usr/bin/hs-prx"), nil
+			case name == "dpkg-query":
+				return []byte(answerDpkgNoOwner.out), answerDpkgNoOwner.err
+			default:
+				return []byte(answerRPMNoOwner.out), answerRPMNoOwner.err
 			}
-			return errors.New("not owned")
 		}
 	}
 
@@ -81,7 +140,7 @@ func TestDetectInstallKind(t *testing.T) {
 			deployEnv = "docker"
 		}
 		set(tc.goos, tc.container, tc.exe, tc.dpkgOwns, tc.rpmOwns, tc.haveDpkg, tc.haveRPM)
-		if got := detectInstallKind(); got != tc.want {
+		if got, _ := detectInstallKind(); got != tc.want {
 			t.Errorf("%s: detectInstallKind() = %q, want %q (queries %v)", tc.name, got, tc.want, queried)
 		}
 	}
@@ -89,7 +148,7 @@ func TestDetectInstallKind(t *testing.T) {
 	// Only the packaged path is ever queried, and with the exact ownership commands.
 	deployEnv = ""
 	set("linux", "", "/usr/bin/hs-prx", false, true, true, true)
-	_ = detectInstallKind()
+	_, _ = detectInstallKind()
 	want := []string{"dpkg-query -S /usr/bin/hs-prx", "rpm -qf /usr/bin/hs-prx"}
 	if strings.Join(queried, "|") != strings.Join(want, "|") {
 		t.Fatalf("unexpected ownership queries %v", queried)
@@ -621,5 +680,127 @@ func TestUpdateAppViaPackageUsesOwningPackageNotBuildMode(t *testing.T) {
 	}
 	if installedPkg != "" || rel.dlHits.Load() != before {
 		t.Fatalf("nothing may be downloaded or installed when the owner is unknown")
+	}
+}
+
+// A failed ownership query (database broken or locked, crash, timeout) is not "not owned": the
+// packaged path must never be classified as self-upgradable on such a failure.
+func TestDetectInstallKindQueryFailureIsNotSelf(t *testing.T) {
+	withInstallKindHooks(t)
+	cases := []struct {
+		name       string
+		dpkg, rpm  *ownerAnswer
+		want       InstallKind
+		detailHint string
+	}{
+		{"dpkg database broken", &answerDpkgBroken, nil, InstallPackageUnverified, "dpkg-query -S /usr/bin/hs-prx"},
+		{"dpkg timeout", &answerTimeout, nil, InstallPackageUnverified, "signal: killed"},
+		{"rpm database broken", &answerDpkgNoOwner, &answerRPMBroken, InstallPackageUnverified, "rpmdb"},
+		{"rpm exit 1 without the not-owned message", nil, &ownerAnswer{"error: something else\n", exitStatus(1)}, InstallPackageUnverified, "something else"},
+		{"not-owned text with another exit status", &ownerAnswer{answerDpkgNoOwner.out, exitStatus(2)}, nil, InstallPackageUnverified, "exit status 2"},
+		{"dpkg broken but rpm owns", &answerDpkgBroken, &answerOwned, InstallRPM, ""},
+		{"dpkg owns, rpm never asked", &answerOwned, &answerRPMBroken, InstallDeb, ""},
+		{"both confirm not owned", &answerDpkgNoOwner, &answerRPMNoOwner, InstallSelf, ""},
+		{"only dpkg, confirms not owned", &answerDpkgNoOwner, nil, InstallSelf, ""},
+	}
+	for _, tc := range cases {
+		fakeOwnership(tc.dpkg, tc.rpm, nil)
+		got, detail := detectInstallKind()
+		if got != tc.want {
+			t.Errorf("%s: got %q want %q (detail %q)", tc.name, got, tc.want, detail)
+		}
+		if tc.detailHint != "" && !strings.Contains(detail, tc.detailHint) {
+			t.Errorf("%s: detail %q should mention %q", tc.name, detail, tc.detailHint)
+		}
+		if tc.detailHint == "" && detail != "" {
+			t.Errorf("%s: unexpected detail %q", tc.name, detail)
+		}
+	}
+
+	k := InstallPackageUnverified
+	if k.IsPackage() || k.UpdateMode() != AppUpdateModePackage || !strings.Contains(k.UpdateHint(), PackageUpdateCommand) || !strings.Contains(k.UpdateHint(), "稍后重试") {
+		t.Fatalf("unverified kind must hide the in-app button and explain: mode=%q hint=%q", k.UpdateMode(), k.UpdateHint())
+	}
+}
+
+// Definite results are cached; an unverified result is retried after the throttle interval.
+func TestDetectInstallKindRetriesUnverified(t *testing.T) {
+	withInstallKindHooks(t)
+	now := time.Unix(1_800_000_000, 0)
+	installKindNow = func() time.Time { return now }
+	var queried []string
+	fakeOwnership(&answerDpkgBroken, nil, &queried)
+
+	if k := DetectInstallKind(); k != InstallPackageUnverified || !strings.Contains(InstallKindDetail(), "dpkg-query") {
+		t.Fatalf("got %q detail %q", k, InstallKindDetail())
+	}
+	fakeOwnership(&answerOwned, nil, &queried)
+	if k := DetectInstallKind(); k != InstallPackageUnverified || len(queried) != 1 {
+		t.Fatalf("retry must be throttled: %q after %v", k, queried)
+	}
+	now = now.Add(installKindRetryInterval)
+	if k := DetectInstallKind(); k != InstallDeb || InstallKindDetail() != "" || len(queried) != 2 {
+		t.Fatalf("expected deb after retry, got %q (%v)", k, queried)
+	}
+	fakeOwnership(&answerDpkgBroken, nil, &queried)
+	now = now.Add(time.Hour)
+	if k := DetectInstallKind(); k != InstallDeb || len(queried) != 2 {
+		t.Fatalf("definite results stay cached: %q (%v)", k, queried)
+	}
+}
+
+// The daemon's updater refuses to replace /usr/bin/hs-prx while ownership is unverified, and picks
+// up the real kind in the background once the package database answers again.
+func TestManagerUnverifiedInstallRefusesInPlaceAndRedetects(t *testing.T) {
+	withInstallKindHooks(t)
+	now := time.Unix(1_800_000_000, 0)
+	var nowMu sync.Mutex
+	installKindNow = func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return now }
+	fakeOwnership(&answerDpkgBroken, nil, nil)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	root := t.TempDir()
+	target := filepath.Join(root, "usr", "bin", "hs-prx")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(testUpdaterPaths(root), nil)
+	mgr.SetAppInfo("1.4.0", "headless")
+	mgr.SetAppReleaseEndpoint(srv.URL+"/app-release", target)
+
+	_, err := mgr.UpdateApp(context.Background())
+	if !IsAppUpdateUnsupported(err) || err.Error() != InstallPackageUnverified.UpdateHint() {
+		t.Fatalf("expected refusal with retry hint, got %v", err)
+	}
+	if data, _ := os.ReadFile(target); string(data) != "old" || hits.Load() != 0 {
+		t.Fatalf("nothing may be downloaded or replaced (hits=%d, file=%q)", hits.Load(), data)
+	}
+	if st := mgr.State(); st.AppUpdateMode != AppUpdateModePackage || !strings.Contains(st.AppUpdateHint, "稍后重试") || st.AppError != "" {
+		t.Fatalf("unexpected state %+v", st)
+	}
+
+	// The database recovers (and confirms the file is not packaged): after the throttle interval
+	// the background re-detection switches the manager to self.
+	fakeOwnership(&answerDpkgNoOwner, nil, nil)
+	nowMu.Lock()
+	now = now.Add(installKindRetryInterval)
+	nowMu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	for mgr.InstallKind() != InstallSelf {
+		if time.Now().After(deadline) {
+			t.Fatalf("manager did not re-detect the install kind")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for mgr.installKindRedetect.Load() {
+		time.Sleep(5 * time.Millisecond)
 	}
 }

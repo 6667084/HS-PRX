@@ -73,7 +73,7 @@ func TestExportAndImportFullConfigBackup(t *testing.T) {
 	if env.Format != BackupFormat || env.Scope != BackupScopeAll || env.Config == nil {
 		t.Fatalf("unexpected backup envelope: %+v", env)
 	}
-	if env.Config.API.Token != "" || env.Config.API.WebPassword != "" || env.Config.Updates.CoreBinaryPath != "" {
+	if env.Config.API.Token != "" || env.Config.API.WebPassword != "" || env.Config.API.WebPasswordHash != "" || env.Config.Updates.CoreBinaryPath != "" {
 		t.Fatalf("host-local secrets/paths must be stripped on full export: api=%+v core=%q", env.Config.API, env.Config.Updates.CoreBinaryPath)
 	}
 	if env.Config.Nodes[0].Password != "node-secret-1" || env.Config.Endpoints[0].Auth.Password != "ep-secret-password" {
@@ -101,7 +101,8 @@ func TestExportAndImportFullConfigBackup(t *testing.T) {
 		t.Fatalf("unexpected import summary: %+v", sum)
 	}
 	// Target host API & CoreBinaryPath must stay intact.
-	if applied.API.Listen != "127.0.0.1:23330" || applied.API.Token != "dst-local-token" || applied.API.WebPassword != "dst-local-pass" {
+	if applied.API.Listen != "127.0.0.1:23330" || applied.API.Token != "dst-local-token" || applied.API.WebPassword != "" ||
+		applied.API.WebUsername != "dstadmin" || !VerifyPassword(applied.API.WebPasswordHash, "dst-local-pass") {
 		t.Fatalf("target host API config was overwritten: %+v", applied.API)
 	}
 	if applied.Updates.CoreBinaryPath != "/opt/dst/sing-box" {

@@ -55,6 +55,8 @@ func ExportFullBackup(cfg Config, appVersion string) BackupEnvelope {
 	cp.Normalize()
 	cp.API.Token = ""
 	cp.API.WebPassword = ""
+	cp.API.WebPasswordHash = ""
+	cp.API.PublicHosts = nil
 	cp.Updates.CoreBinaryPath = ""
 	return BackupEnvelope{
 		Format:     BackupFormat,

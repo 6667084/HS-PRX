@@ -42,9 +42,9 @@ const (
 // DefaultRemoteDNSList provides multiple independent encrypted DNS vendors using literal-IP DoH
 // so there is zero bootstrap lookup overhead and no single-provider point of failure.
 var DefaultRemoteDNSList = []string{
-	"https://1.1.1.1/dns-query",    // Cloudflare
-	"https://8.8.8.8/dns-query",    // Google
-	"https://9.9.9.9/dns-query",    // Quad9
+	"https://1.1.1.1/dns-query",      // Cloudflare
+	"https://8.8.8.8/dns-query",      // Google
+	"https://9.9.9.9/dns-query",      // Quad9
 	"https://94.140.14.14/dns-query", // AdGuard
 }
 
@@ -81,7 +81,13 @@ type APIConfig struct {
 	WebUIEnabled  *bool  `json:"web_ui_enabled,omitempty"`
 	WebUIDisabled bool   `json:"web_ui_disabled,omitempty"`
 	WebUsername   string `json:"web_username,omitempty"`
-	WebPassword   string `json:"web_password,omitempty"`
+	// WebPassword is input-only plaintext: Normalize converts it into WebPasswordHash and
+	// clears it, so it is never persisted or returned by the API.
+	WebPassword     string `json:"web_password,omitempty"`
+	WebPasswordHash string `json:"web_password_hash,omitempty"`
+	// PublicHosts lists externally visible hostnames (lowercase, no scheme/port) that a
+	// local HTTPS reverse proxy forwards to this API.
+	PublicHosts []string `json:"public_hosts,omitempty"`
 }
 
 // IsWebUIEnabled reports whether external browser access to the Web Management UI is enabled.
@@ -119,7 +125,7 @@ func (a *APIConfig) SetWebUIEnabled(enabled bool) {
 }
 
 func (a APIConfig) HasWebCredentials() bool {
-	return strings.TrimSpace(a.WebUsername) != "" && a.WebPassword != ""
+	return strings.TrimSpace(a.WebUsername) != "" && a.WebPasswordHash != ""
 }
 
 func (a APIConfig) HasAuth() bool {
@@ -376,9 +382,22 @@ func (c *Config) Normalize() {
 		c.API.Listen = "127.0.0.1:23330"
 	}
 	c.API.WebUsername = strings.TrimSpace(c.API.WebUsername)
-	if c.API.WebPassword != "" && c.API.WebUsername == "" {
+	c.API.WebPasswordHash = strings.TrimSpace(c.API.WebPasswordHash)
+	// Converge every plaintext entry point (legacy config on disk, PUT /api/config, offline
+	// mutation) onto the salted hash. On the practically impossible hashing failure the
+	// plaintext is left in place so Validate refuses to persist it.
+	if c.API.WebPassword != "" {
+		if h, err := HashPassword(c.API.WebPassword); err == nil {
+			c.API.WebPasswordHash = h
+			c.API.WebPassword = ""
+		}
+	}
+	// Legacy compatibility only: configs written by hand with a password but no username
+	// always meant "admin". New installs get a username from the CLI (prompt or RandomUsername).
+	if c.API.WebPasswordHash != "" && c.API.WebUsername == "" {
 		c.API.WebUsername = "admin"
 	}
+	c.API.PublicHosts = normalizePublicHosts(c.API.PublicHosts)
 	if c.API.WebUIEnabled != nil {
 		c.API.WebUIDisabled = !*c.API.WebUIEnabled
 	} else if c.API.WebUIDisabled {
@@ -522,8 +541,19 @@ func (c Config) Validate() error {
 	if err != nil || apiPort < 0 || apiPort > 65535 {
 		return fmt.Errorf("无效的管理 API 端口 %q", apiPortStr)
 	}
-	if c.API.WebUsername != "" && c.API.WebPassword == "" {
+	if c.API.WebPassword != "" {
+		return errors.New("Web 登录密码未能转换为哈希，拒绝保存明文密码")
+	}
+	if c.API.WebUsername != "" && c.API.WebPasswordHash == "" {
 		return errors.New("开启 Web 账号密码认证时必须设置密码")
+	}
+	if len(c.API.PublicHosts) > maxPublicHosts {
+		return fmt.Errorf("对外域名最多 %d 个", maxPublicHosts)
+	}
+	for _, h := range c.API.PublicHosts {
+		if err := ValidatePublicHost(h); err != nil {
+			return err
+		}
 	}
 	if apiHost != "" && apiHost != "localhost" {
 		addr, err := netip.ParseAddr(apiHost)
@@ -804,6 +834,7 @@ func (c Config) Redacted() Config {
 	cp := c.Clone()
 	cp.API.Token = ""
 	cp.API.WebPassword = ""
+	cp.API.WebPasswordHash = ""
 	for i := range cp.Nodes {
 		cp.Nodes[i].Password = ""
 	}
@@ -923,6 +954,7 @@ func (s *Store) Load() (Config, error) {
 	defer s.mu.RUnlock()
 
 	var cfg Config
+	legacyPlain := ""
 	err := s.withFileLock(false, func() error {
 		data, err := os.ReadFile(s.paths.ConfigFile)
 		if errors.Is(err, os.ErrNotExist) {
@@ -936,13 +968,47 @@ func (s *Store) Load() (Config, error) {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return fmt.Errorf("parse config %s: %w", s.paths.ConfigFile, err)
 		}
+		legacyPlain = cfg.API.WebPassword
 		cfg.Normalize()
 		if err := cfg.Validate(); err != nil {
 			return fmt.Errorf("invalid config %s: %w", s.paths.ConfigFile, err)
 		}
 		return nil
 	})
-	return cfg, err
+	if err != nil || legacyPlain == "" {
+		return cfg, err
+	}
+	// The file still carries a plaintext Web password from an older version. The in-memory
+	// config above is already migrated; persisting is best effort (a read-only directory
+	// must not break startup) and is simply retried on the next load.
+	_ = s.withFileLock(true, func() error {
+		data, err := os.ReadFile(s.paths.ConfigFile)
+		if err != nil {
+			return err
+		}
+		disk := DefaultConfig()
+		if err := json.Unmarshal(data, &disk); err != nil {
+			return err
+		}
+		alreadyMigrated := disk.API.WebPassword == ""
+		if disk.API.WebPassword == legacyPlain {
+			// Unchanged since the shared-lock read: reuse the hash computed above.
+			disk.API.WebPassword = ""
+			disk.API.WebPasswordHash = cfg.API.WebPasswordHash
+		}
+		disk.Normalize()
+		if err := disk.Validate(); err != nil {
+			return err
+		}
+		if !alreadyMigrated {
+			if err := writeAtomic(s.paths.ConfigFile, disk); err != nil {
+				return err
+			}
+		}
+		cfg = disk
+		return nil
+	})
+	return cfg, nil
 }
 
 func (s *Store) Save(cfg Config) error {

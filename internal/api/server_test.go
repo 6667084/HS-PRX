@@ -77,12 +77,25 @@ func TestAPIAuthCRUDAndSSE(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
 	}
 
-	// Embedded Web UI index serves 200.
+	// Unauthenticated visitors only ever get the neutral sign-in page in place of the app shell.
 	uiResp, err := client.Get(base + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	uiBody, _ := io.ReadAll(uiResp.Body)
+	uiResp.Body.Close()
+	if uiResp.StatusCode != http.StatusOK || strings.Contains(string(uiBody), "HS-PRX") || uiResp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unexpected unauthenticated UI response: %d", uiResp.StatusCode)
+	}
+
+	// With the API token the embedded Web UI index is served.
+	uiReq, _ := http.NewRequest(http.MethodGet, base+"/", nil)
+	uiReq.Header.Set("Authorization", "Bearer test-secret-token")
+	uiResp, err = client.Do(uiReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uiBody, _ = io.ReadAll(uiResp.Body)
 	uiResp.Body.Close()
 	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiBody), "HS-PRX") {
 		t.Fatalf("unexpected UI response: %d", uiResp.StatusCode)
@@ -459,7 +472,7 @@ func TestWebPasswordLoginChangeLogoutAndOptionalUI(t *testing.T) {
 	var info map[string]any
 	_ = json.NewDecoder(infoResp.Body).Decode(&info)
 	infoResp.Body.Close()
-	if infoResp.StatusCode != http.StatusOK || info["web_auth_enabled"] != true || info["authenticated"] != false {
+	if infoResp.StatusCode != http.StatusOK || info["auth_required"] != true || info["authenticated"] != false || len(info) != 2 {
 		t.Fatalf("unexpected auth info: %d %+v", infoResp.StatusCode, info)
 	}
 

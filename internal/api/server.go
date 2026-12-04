@@ -28,24 +28,25 @@ import (
 )
 
 const (
-	sessionCookieName   = "hs_prx_session"
-	desktopCookieName   = "hs_prx_desktop"
-	desktopHeaderName   = "X-HS-PRX-Desktop-Key"
-	sessionTTL          = 7 * 24 * time.Hour
-	desktopCookieTTL    = 30 * 24 * time.Hour
-	maxLoginFailures    = 6
-	loginWindowSeconds  = 60
+	// Cookie names are deliberately neutral so responses never identify the product.
+	sessionCookieName = "sid"
+	desktopCookieName = "dk"
+	// legacyDesktopCookieName is still sent by local desktop/CLI clients; it is only ever
+	// read (never set) and only honoured for direct loopback peers.
+	legacyDesktopCookieName = "hs_prx_desktop"
+	desktopHeaderName       = "X-HS-PRX-Desktop-Key"
+	sessionTTL              = 7 * 24 * time.Hour
+	desktopCookieTTL        = 30 * 24 * time.Hour
 )
 
 type sessionEntry struct {
 	username  string
 	expiresAt time.Time
 	credGen   uint64
-}
-
-type loginAttempt struct {
-	count   int
-	resetAt time.Time
+	// viaToken marks sessions obtained by exchanging the API token at sign-in; they die
+	// together with that token (tokenGen) when it is rotated or replaced.
+	viaToken bool
+	tokenGen uint64
 }
 
 type Server struct {
@@ -60,8 +61,9 @@ type Server struct {
 
 	authMu        sync.Mutex
 	credGen       uint64
+	tokenGen      uint64
 	sessions      map[string]sessionEntry
-	loginAttempts map[string]*loginAttempt
+	loginGuard    *loginGuard
 	lastTestAlert time.Time
 }
 
@@ -72,13 +74,13 @@ func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
 		runtimeDir = strings.TrimSpace(engine.Paths().RuntimeDir)
 	}
 	s := &Server{
-		engine:        engine,
-		uiFS:          uiFS,
-		desktopKey:    loadOrCreateDesktopKey(runtimeDir),
-		shutdownCtx:   sCtx,
-		shutdownFn:    sCancel,
-		sessions:      map[string]sessionEntry{},
-		loginAttempts: map[string]*loginAttempt{},
+		engine:      engine,
+		uiFS:        uiFS,
+		desktopKey:  loadOrCreateDesktopKey(runtimeDir),
+		shutdownCtx: sCtx,
+		shutdownFn:  sCancel,
+		sessions:    map[string]sessionEntry{},
+		loginGuard:  newLoginGuard(time.Now),
 	}
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
@@ -237,8 +239,30 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // 4. Cache-Control: no-store on all API responses.
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCfg := s.engine.Config().API
+		forwarded := hasForwardHeaders(r)
+
+		// Liveness probe: no auth, no product details, independent of the Web UI switch.
+		// Probes issued on the host itself (container HEALTHCHECK, systemd) skip Host validation.
+		if r.URL.Path == "/healthz" {
+			if !(isLoopbackRemote(r.RemoteAddr) && !forwarded) && !s.isAllowedHost(r.Host) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			writeHealthz(w, r)
+			return
+		}
+
 		if !s.isAllowedHost(r.Host) {
-			writeError(w, http.StatusForbidden, "forbidden host header")
+			s.writeHostRejected(w, r)
+			return
+		}
+
+		// Anything arriving through a reverse proxy (declared public host or forwarding headers)
+		// must be authenticated: a loopback listener without credentials is only safe while it
+		// is reachable from this machine alone.
+		if (forwarded || apiCfg.IsPublicHost(requestHostname(r.Host))) && !apiCfg.HasAuth() {
+			s.writeProxyNeedsAuth(w, r)
 			return
 		}
 
@@ -247,8 +271,19 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			if isDesk && (strings.TrimSpace(r.URL.Query().Get("dk")) != "" || strings.TrimSpace(r.Header.Get(desktopHeaderName)) != "") {
 				s.setDesktopCookie(w)
 			}
-			if !isDesk && !s.engine.Config().API.IsWebUIEnabled() {
+			if !isDesk && !apiCfg.IsWebUIEnabled() {
+				if apiCfg.HasAuth() && !s.isBearerTokenValid(r, apiCfg) {
+					// Unauthenticated outsiders learn nothing about what runs here.
+					writeNeutralNotFound(w, r)
+					return
+				}
 				s.writeWebUIDisabledResponse(w, r)
+				return
+			}
+			// Never hand the application shell, scripts, styles or icons to visitors who have
+			// not signed in. /update-guide keeps its own redirect to the sign-in gate.
+			if !isDesk && apiCfg.HasAuth() && r.URL.Path != "/update-guide" && !s.isRequestAuthenticated(r, apiCfg) {
+				s.writeLoginPage(w, r)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -260,8 +295,12 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 
 		// Reject cross-site browser requests (CSRF / cross-origin fetch protection).
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if !s.isAllowedOrigin(origin, r.Host) {
-				writeError(w, http.StatusForbidden, "cross-origin API request denied")
+			if ok, reason := s.checkOrigin(origin, r.Host); !ok {
+				msg := "cross-origin API request denied"
+				if reason != "" {
+					msg += ": " + reason
+				}
+				writeError(w, http.StatusForbidden, msg)
 				return
 			}
 		}
@@ -286,7 +325,6 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		apiCfg := s.engine.Config().API
 		if apiCfg.HasAuth() {
 			if !s.isRequestAuthenticated(r, apiCfg) {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
@@ -302,8 +340,13 @@ func (s *Server) isBearerTokenValid(r *http.Request, apiCfg config.APIConfig) bo
 	if token == "" {
 		return false
 	}
-	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if auth == "" && r.Method == http.MethodGet && r.URL.Path == "/api/events" {
+	// Only a strict "Bearer <token>" header counts. Any other scheme (notably the
+	// "Basic ..." header a reverse proxy with HTTP basic auth forwards) is ignored
+	// rather than being mistaken for a token.
+	auth := ""
+	if hdr := r.Header.Get("Authorization"); strings.HasPrefix(hdr, "Bearer ") {
+		auth = strings.TrimPrefix(hdr, "Bearer ")
+	} else if r.Method == http.MethodGet && r.URL.Path == "/api/events" {
 		auth = r.URL.Query().Get("token")
 	}
 	return auth != "" && subtle.ConstantTimeCompare([]byte(auth), []byte(token)) == 1
@@ -321,7 +364,7 @@ func (s *Server) isSessionCookieValid(r *http.Request) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if ent.credGen != s.credGen || now.After(ent.expiresAt) {
+	if ent.credGen != s.credGen || now.After(ent.expiresAt) || (ent.viaToken && ent.tokenGen != s.tokenGen) {
 		delete(s.sessions, cookie.Value)
 		return "", false
 	}
@@ -359,23 +402,47 @@ func (s *Server) isDesktopRequest(r *http.Request) bool {
 	if s.desktopKey == "" || !isLoopbackRemote(r.RemoteAddr) {
 		return false
 	}
-	if dk := strings.TrimSpace(r.URL.Query().Get("dk")); dk != "" &&
-		subtle.ConstantTimeCompare([]byte(dk), []byte(s.desktopKey)) == 1 {
+	if !s.hasValidDesktopKey(r) {
+		return false
+	}
+	// A request relayed by a local reverse proxy also has a loopback peer address. It must
+	// never inherit the desktop identity, even if a remote visitor somehow learned the key.
+	return !s.isProxiedRequest(r)
+}
+
+func (s *Server) hasValidDesktopKey(r *http.Request) bool {
+	match := func(v string) bool {
+		v = strings.TrimSpace(v)
+		return v != "" && subtle.ConstantTimeCompare([]byte(v), []byte(s.desktopKey)) == 1
+	}
+	if match(r.URL.Query().Get("dk")) || match(r.Header.Get(desktopHeaderName)) {
 		return true
 	}
-	if hdr := strings.TrimSpace(r.Header.Get(desktopHeaderName)); hdr != "" &&
-		subtle.ConstantTimeCompare([]byte(hdr), []byte(s.desktopKey)) == 1 {
-		return true
-	}
-	if cookie, err := r.Cookie(desktopCookieName); err == nil && cookie.Value != "" &&
-		subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(s.desktopKey)) == 1 {
-		return true
+	for _, name := range []string{desktopCookieName, legacyDesktopCookieName} {
+		if cookie, err := r.Cookie(name); err == nil && match(cookie.Value) {
+			return true
+		}
 	}
 	return false
 }
 
 func (s *Server) isExternalWebRequest(r *http.Request) bool {
 	return !s.isDesktopRequest(r) && !s.isBearerTokenValid(r, s.engine.Config().API)
+}
+
+// authGenerations returns the current credential and token generations. Sign-in captures
+// them before verifying anything so a session is never issued across a concurrent change.
+func (s *Server) authGenerations() (cred, tok uint64) {
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	return s.credGen, s.tokenGen
+}
+
+// revokeTokenSessions invalidates every session that was obtained with the API token.
+func (s *Server) revokeTokenSessions() {
+	s.authMu.Lock()
+	s.tokenGen++
+	s.authMu.Unlock()
 }
 
 func (s *Server) revokeWebSessions() {
@@ -401,14 +468,21 @@ func (s *Server) isRequestAuthenticated(r *http.Request, apiCfg config.APIConfig
 	return false
 }
 
-func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, username string) {
+// issueSessionCookie creates a browser session. It refuses (returns false) when the credential
+// or token generation moved since the caller captured cred/tok, i.e. when the credentials that
+// were just verified have been changed or revoked concurrently.
+func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, username string, viaToken bool, cred, tok uint64) bool {
 	sid := config.RandomSecret(32)
 	s.authMu.Lock()
+	if s.credGen != cred || (viaToken && s.tokenGen != tok) {
+		s.authMu.Unlock()
+		return false
+	}
 	// Opportunistically prune expired sessions to keep memory bounded.
 	now := time.Now()
 	if len(s.sessions) > 64 {
 		for k, v := range s.sessions {
-			if now.After(v.expiresAt) || v.credGen != s.credGen {
+			if now.After(v.expiresAt) || v.credGen != s.credGen || (v.viaToken && v.tokenGen != s.tokenGen) {
 				delete(s.sessions, k)
 			}
 		}
@@ -417,6 +491,8 @@ func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, user
 		username:  username,
 		expiresAt: now.Add(sessionTTL),
 		credGen:   s.credGen,
+		viaToken:  viaToken,
+		tokenGen:  s.tokenGen,
 	}
 	s.authMu.Unlock()
 
@@ -426,9 +502,10 @@ func (s *Server) issueSessionCookie(w http.ResponseWriter, r *http.Request, user
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   r.TLS != nil,
+		Secure:   requestIsHTTPS(r),
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
+	return true
 }
 
 func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
@@ -443,55 +520,9 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
+		Secure:   requestIsHTTPS(r),
 		MaxAge:   -1,
 	})
-}
-
-func clientRemoteKey(r *http.Request) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return host
-}
-
-func (s *Server) checkLoginRateLimit(remoteKey string) (bool, int) {
-	now := time.Now()
-	s.authMu.Lock()
-	defer s.authMu.Unlock()
-	b, ok := s.loginAttempts[remoteKey]
-	if !ok || now.After(b.resetAt) {
-		return true, 0
-	}
-	if b.count >= maxLoginFailures {
-		rem := int(time.Until(b.resetAt).Seconds()) + 1
-		if rem < 1 {
-			rem = 1
-		}
-		return false, rem
-	}
-	return true, 0
-}
-
-func (s *Server) recordLoginFailure(remoteKey string) {
-	now := time.Now()
-	s.authMu.Lock()
-	defer s.authMu.Unlock()
-	b, ok := s.loginAttempts[remoteKey]
-	if !ok || now.After(b.resetAt) {
-		s.loginAttempts[remoteKey] = &loginAttempt{
-			count:   1,
-			resetAt: now.Add(loginWindowSeconds * time.Second),
-		}
-		return
-	}
-	b.count++
-}
-
-func (s *Server) resetLoginFailure(remoteKey string) {
-	s.authMu.Lock()
-	delete(s.loginAttempts, remoteKey)
-	s.authMu.Unlock()
 }
 
 func isLoopbackAddr(addrPort string) bool {
@@ -539,6 +570,11 @@ func (s *Server) isAllowedHost(rawHost string) bool {
 	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
 		return true
 	}
+	// Hostnames explicitly declared for a reverse proxy are accepted on any port. Everything
+	// else keeps being refused on loopback listeners, which is what defeats DNS rebinding.
+	if s.engine.Config().API.IsPublicHost(host) {
+		return true
+	}
 	if s.addr != "" {
 		if lh, lp, err := net.SplitHostPort(s.addr); err == nil {
 			lh = strings.ToLower(strings.Trim(lh, "[]"))
@@ -559,10 +595,36 @@ func (s *Server) isAllowedHost(rawHost string) bool {
 }
 
 func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
+	ok, _ := s.checkOrigin(origin, reqHost)
+	return ok
+}
+
+// checkOrigin validates the Origin header of an API request. For declared public hosts it
+// demands HTTPS and strict same-origin with the request Host; reason explains a refusal
+// when there is something actionable to say.
+func (s *Server) checkOrigin(origin, reqHost string) (bool, string) {
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return false
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false, ""
 	}
+	apiCfg := s.engine.Config().API
+	originIsPublic := apiCfg.IsPublicHost(requestHostname(u.Host))
+	// Requests addressed to a declared public host, or coming from a page served under one,
+	// must be strictly same-origin over HTTPS. Loopback/LAN origins never get to talk to the
+	// public name (and vice versa).
+	if originIsPublic || apiCfg.IsPublicHost(requestHostname(reqHost)) {
+		if originIsPublic && u.Scheme != "https" {
+			return false, "已声明的对外域名必须通过 HTTPS 访问，请为反向代理启用 HTTPS 后使用 https:// 地址打开"
+		}
+		if u.Scheme != "https" || !sameOriginHost(u, reqHost) {
+			return false, "Origin 与请求 Host 不一致"
+		}
+		return true, ""
+	}
+	return s.isAllowedLocalOrigin(u, reqHost), ""
+}
+
+func (s *Server) isAllowedLocalOrigin(u *url.URL, reqHost string) bool {
 	if s.isUnspecifiedBind() {
 		// Enforce strict same-origin when exposed on all interfaces.
 		return strings.EqualFold(u.Host, reqHost) && s.isAllowedHost(u.Host)
@@ -576,6 +638,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("PUT /api/auth/credentials", s.handleUpdateAuthCredentials)
 	mux.HandleFunc("PUT /api/web", s.handlePutWeb)
+	mux.HandleFunc("GET /api/web/domains", s.handleGetWebDomains)
+	mux.HandleFunc("PUT /api/web/domains", s.handlePutWebDomains)
+	mux.HandleFunc("POST /api/web/token/rotate", s.handleRotateAPIToken)
 
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/config", s.handleGetConfig)
@@ -678,6 +743,15 @@ func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 		s.setDesktopCookie(w)
 	}
 	authed := !apiCfg.HasAuth() || s.isRequestAuthenticated(r, apiCfg)
+	if !authed {
+		// Visitors who have not signed in learn only that sign-in is required: no username,
+		// deployment environment, token flag or desktop hint.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_required": true,
+			"authenticated": false,
+		})
+		return
+	}
 	user := apiCfg.WebUsername
 	if u, ok := s.isSessionCookieValid(r); ok && u != "" {
 		user = u
@@ -697,6 +771,9 @@ func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	// Capture the credential generations before reading the credentials, so a password or
+	// token change racing with this request can never yield a session for the old secret.
+	credGen, tokGen := s.authGenerations()
 	apiCfg := s.engine.Config().API
 	if !apiCfg.IsWebUIEnabled() && !s.isDesktopRequest(r) {
 		writeError(w, http.StatusForbidden, "Web 管理界面已关闭，无法通过浏览器登录")
@@ -706,10 +783,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
 		return
 	}
-
-	remoteKey := clientRemoteKey(r)
-	if allowed, retrySec := s.checkLoginRateLimit(remoteKey); !allowed {
-		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("登录失败次数过多，请在 %d 秒后重试", retrySec))
+	// Sign-in through a declared public hostname must arrive over HTTPS (directly or via a
+	// local proxy that sets X-Forwarded-Proto), otherwise the session cookie could not be
+	// marked Secure and the password would cross the network in clear text.
+	if s.engine.Config().API.IsPublicHost(requestHostname(r.Host)) && !requestIsHTTPS(r) {
+		writeError(w, http.StatusForbidden, "经对外域名登录必须使用 HTTPS：请为反向代理启用 HTTPS，并传递 X-Forwarded-Proto 头")
 		return
 	}
 
@@ -723,19 +801,30 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	matched := false
+	// Lockout is keyed by the real client source only (never by account), so an attacker
+	// cannot lock the legitimate user out. The attempt is counted before verification so
+	// parallel guesses cannot outrun the limit; a successful sign-in clears the counter.
+	remoteKey := clientRemoteKey(r)
+	if allowed, retrySec := s.loginGuard.begin(remoteKey); !allowed {
+		s.writeLoginLocked(w, retrySec)
+		return
+	}
+
+	matched, viaToken := false, false
 	loggedUser := apiCfg.WebUsername
 	if apiCfg.HasWebCredentials() && req.Password != "" {
-		uOK := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Username)), []byte(strings.TrimSpace(apiCfg.WebUsername))) == 1
-		pOK := subtle.ConstantTimeCompare([]byte(req.Password), []byte(apiCfg.WebPassword)) == 1
+		uOK := secureEqual(strings.TrimSpace(req.Username), strings.TrimSpace(apiCfg.WebUsername))
+		// Always run the full hash verification, even for an unknown username, so response
+		// timing does not reveal whether the username exists.
+		pOK := config.VerifyPassword(apiCfg.WebPasswordHash, req.Password)
 		if uOK && pOK {
 			matched = true
 			loggedUser = apiCfg.WebUsername
 		}
 	}
 	if !matched && strings.TrimSpace(apiCfg.Token) != "" && strings.TrimSpace(req.Token) != "" {
-		if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(strings.TrimSpace(apiCfg.Token))) == 1 {
-			matched = true
+		if secureEqual(strings.TrimSpace(req.Token), strings.TrimSpace(apiCfg.Token)) {
+			matched, viaToken = true, true
 			if loggedUser == "" {
 				loggedUser = "token"
 			}
@@ -743,13 +832,15 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !matched {
-		s.recordLoginFailure(remoteKey)
 		writeError(w, http.StatusUnauthorized, "账号或密码不正确")
 		return
 	}
 
-	s.resetLoginFailure(remoteKey)
-	s.issueSessionCookie(w, r, loggedUser)
+	s.loginGuard.succeed(remoteKey)
+	if !s.issueSessionCookie(w, r, loggedUser, viaToken, credGen, tokGen) {
+		writeError(w, http.StatusConflict, "登录凭据刚刚发生变更，请重新登录")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"username":      loggedUser,
@@ -772,48 +863,74 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	nextUser := strings.TrimSpace(req.Username)
-	if nextUser == "" || len(nextUser) > 64 || strings.ContainsAny(nextUser, "\r\n\t") {
-		writeError(w, http.StatusBadRequest, "用户名不能为空且长度不能超过 64 个字符")
+	if err := config.CheckWebUsername(nextUser); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	curCfg := s.engine.Config().API
 	usedMasterToken := s.isBearerTokenValid(r, curCfg)
-	if curCfg.HasWebCredentials() && !usedMasterToken {
-		if subtle.ConstantTimeCompare([]byte(req.CurrentPassword), []byte(curCfg.WebPassword)) != 1 {
+	// The local CLI (API token or the 0600 desktop key, both readable only by the owner of the
+	// config) may reset a forgotten password by omitting current_password. Whenever
+	// current_password is supplied it is verified, whoever sends it.
+	trustedLocal := req.CurrentPassword == "" && (usedMasterToken || s.isDesktopRequest(r))
+	if curCfg.HasWebCredentials() && !trustedLocal {
+		// Guessing the current password through this endpoint is throttled like sign-in.
+		remoteKey := clientRemoteKey(r)
+		if allowed, retrySec := s.loginGuard.begin(remoteKey); !allowed {
+			s.writeLoginLocked(w, retrySec)
+			return
+		}
+		if !config.VerifyPassword(curCfg.WebPasswordHash, req.CurrentPassword) {
 			writeError(w, http.StatusBadRequest, "当前密码不正确")
 			return
 		}
+		s.loginGuard.succeed(remoteKey)
 	}
 
-	nextPass := req.NewPassword
-	if nextPass == "" {
-		if curCfg.HasWebCredentials() {
-			nextPass = curCfg.WebPassword
-		} else {
-			writeError(w, http.StatusBadRequest, "请设置新的登录密码（至少 4 位）")
+	// An empty new_password keeps the current password and only renames the account.
+	nextHash := curCfg.WebPasswordHash
+	if req.NewPassword != "" {
+		if err := config.CheckNewPassword(req.NewPassword); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-	}
-	if len(nextPass) < 4 {
-		writeError(w, http.StatusBadRequest, "登录密码长度至少为 4 位")
+		h, err := config.HashPassword(req.NewPassword)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		nextHash = h
+	} else if !curCfg.HasWebCredentials() {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("请设置新的登录密码（至少 %d 位）", config.MinWebPasswordLength))
 		return
 	}
 
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		// The current password was verified against curCfg outside this transaction; refuse
+		// if another request changed the credentials meanwhile instead of overwriting them.
+		if c.API.WebUsername != curCfg.WebUsername || c.API.WebPasswordHash != curCfg.WebPasswordHash {
+			return errConcurrentCredentialChange
+		}
 		c.API.WebUsername = nextUser
-		c.API.WebPassword = nextPass
+		c.API.WebPassword = ""
+		c.API.WebPasswordHash = nextHash
 		return nil
 	}, false)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, errConcurrentCredentialChange) {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 
 	// Revoke all previously issued browser sessions and seamlessly re-issue one for the current client.
 	s.revokeWebSessions()
 	if !usedMasterToken && !s.isDesktopRequest(r) && saved.API.IsWebUIEnabled() {
-		s.issueSessionCookie(w, r, saved.API.WebUsername)
+		credGen, tokGen := s.authGenerations()
+		s.issueSessionCookie(w, r, saved.API.WebUsername, false, credGen, tokGen)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -822,6 +939,8 @@ func (s *Server) handleUpdateAuthCredentials(w http.ResponseWriter, r *http.Requ
 		"web_ui_enabled":   saved.API.IsWebUIEnabled(),
 	})
 }
+
+var errConcurrentCredentialChange = errors.New("登录凭据已被其他操作修改，请刷新后重试")
 
 func (s *Server) handlePutWeb(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -854,6 +973,73 @@ func (s *Server) handlePutWeb(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func webDomainsPayload(apiCfg config.APIConfig) map[string]any {
+	hosts := apiCfg.PublicHosts
+	if hosts == nil {
+		hosts = []string{}
+	}
+	return map[string]any{
+		"public_hosts":     hosts,
+		"web_auth_enabled": apiCfg.HasWebCredentials(),
+		"auth_configured":  apiCfg.HasAuth(),
+	}
+}
+
+func (s *Server) handleGetWebDomains(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, webDomainsPayload(s.engine.Config().API))
+}
+
+// handlePutWebDomains replaces the declared public hosts. Changes apply immediately: Host and
+// Origin validation read the live config on every request, so no core reload is needed.
+func (s *Server) handlePutWebDomains(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PublicHosts []string `json:"public_hosts"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	hosts := make([]string, 0, len(req.PublicHosts))
+	for _, raw := range req.PublicHosts {
+		h, err := config.CleanPublicHost(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		hosts = append(hosts, h)
+	}
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		c.API.PublicHosts = hosts
+		return nil
+	}, false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, webDomainsPayload(saved.API))
+}
+
+// handleRotateAPIToken replaces api.token with a fresh random value and returns it once.
+// Web sessions are unaffected; scripts using the old token must switch to the new one.
+func (s *Server) handleRotateAPIToken(w http.ResponseWriter, r *http.Request) {
+	// A browser session must not be able to mint itself the master token: the token bypasses
+	// the current-password check and the restrictions on external Web clients.
+	if s.isExternalWebRequest(r) {
+		writeError(w, http.StatusForbidden, "API 令牌只能在服务器上通过命令行轮换：hs-prx web token --rotate")
+		return
+	}
+	tok := config.RandomSecret(16)
+	if _, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		c.API.Token = tok
+		return nil
+	}, false); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.revokeTokenSessions()
+	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "token_protected": true})
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.statusWithListen())
 }
@@ -870,17 +1056,71 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	isExtWeb := s.isExternalWebRequest(r)
 	prevWebUI := false
+	// A plaintext web_password in the body sets a new password; it is hashed here and never
+	// stored. A client-supplied web_password_hash is always ignored: GET /api/config redacts
+	// the hash, so the stored one is carried over unless a new plaintext password is given.
+	newWebHash := ""
+	if next.API.WebPassword != "" {
+		if isExtWeb {
+			// Browser sessions must prove the current password via PUT /api/auth/credentials.
+			writeError(w, http.StatusBadRequest, "请通过「修改账号密码」（需验证当前密码）修改 Web 登录密码")
+			return
+		}
+		if err := config.CheckNewPassword(next.API.WebPassword); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		h, err := config.HashPassword(next.API.WebPassword)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		newWebHash = h
+	}
+	next.API.WebPassword = ""
+	if next.API.PublicHosts != nil {
+		cleaned := make([]string, 0, len(next.API.PublicHosts))
+		for _, raw := range next.API.PublicHosts {
+			h, err := config.CleanPublicHost(raw)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			cleaned = append(cleaned, h)
+		}
+		next.API.PublicHosts = cleaned
+	}
+	credsChanged, tokenChanged := false, false
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		prevWebUI = c.API.IsWebUIEnabled()
 		// Preserve redacted secrets and immutable binary path override when omitted.
-		if next.API.Token == "" {
+		if next.API.Token == "" || isExtWeb {
+			// Browser sessions can never set the master token (it would let them skip the
+			// current-password check and the external-client restrictions).
 			next.API.Token = c.API.Token
 		}
-		if next.API.WebPassword == "" {
-			next.API.WebPassword = c.API.WebPassword
+		tokenChanged = strings.TrimSpace(next.API.Token) != strings.TrimSpace(c.API.Token)
+		next.API.WebPasswordHash = c.API.WebPasswordHash
+		if newWebHash != "" {
+			next.API.WebPasswordHash = newWebHash
 		}
-		if next.API.WebUsername == "" && c.API.WebUsername != "" {
+		if (next.API.WebUsername == "" && c.API.WebUsername != "") || isExtWeb {
+			// Browser sessions keep the account name; renaming goes through PUT /api/auth/credentials.
 			next.API.WebUsername = c.API.WebUsername
+		}
+		next.API.WebUsername = strings.TrimSpace(next.API.WebUsername)
+		if newWebHash != "" && next.API.WebUsername == "" {
+			return errors.New("设置 Web 登录密码时必须同时提供用户名")
+		}
+		if next.API.WebUsername != c.API.WebUsername {
+			if err := config.CheckWebUsername(next.API.WebUsername); err != nil {
+				return err
+			}
+		}
+		credsChanged = newWebHash != "" || next.API.WebUsername != c.API.WebUsername
+		// public_hosts omitted (null) keeps the declared hosts; send [] to clear them.
+		if next.API.PublicHosts == nil {
+			next.API.PublicHosts = c.API.PublicHosts
 		}
 		if next.API.Listen == "" {
 			next.API.Listen = c.API.Listen
@@ -930,8 +1170,11 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if prevWebUI && !saved.API.IsWebUIEnabled() {
+	if credsChanged || (prevWebUI && !saved.API.IsWebUIEnabled()) {
 		s.revokeWebSessions()
+	}
+	if tokenChanged {
+		s.revokeTokenSessions()
 	}
 	writeJSON(w, http.StatusOK, saved.Redacted())
 }

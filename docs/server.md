@@ -445,52 +445,49 @@ docker run --rm -v hs-prx_data:/data -v "$PWD":/backup alpine \
 
 ## 八、从 deb 安装迁移到容器
 
-适用于 deb/rpm 安装想改用容器运行的场景。**整个过程保留原 deb 安装作为回滚手段**。
+适用于 deb/rpm 安装想改用容器运行的场景。**整个过程不改动原 deb 安装的配置与数据，可随时回滚。** 下面的步骤只依赖 HS-PRX 镜像本身，不需要额外拉取其他镜像（适合无法访问 Docker Hub 的服务器），已按 1.10.2 deb 的真实目录布局实测。
 
-1. **停用并禁用 systemd 服务**（避免与容器争用端口，也保证复制的文件一致）：
+配置文件位置：1.11.0 及以后的 deb/rpm 为 `/etc/hs-prx/config.json`；尚未升级的 1.10.x deb 为 `/root/.config/hs-prx/config.json`（明文密码会在容器首次加载时自动转成哈希）。
+
+1. **导入镜像并放好 `compose.yml`**（离线导入见 C3），在 `compose.yml` 所在目录执行后续命令。
+
+2. **停用并禁用 systemd 服务**（容器与它使用相同端口）：
 
    ```bash
    sudo systemctl disable --now hs-prx
    ```
 
-2. **复制配置与数据到宿主机临时目录**（主方案：直接复制，保留密码哈希、令牌与对外域名）：
+3. **准备迁移目录**：属主必须是容器用户 65532，目录 0700、`config.json` 0600。
 
    ```bash
-   mkdir -p ~/hs-prx-migrate && chmod 700 ~/hs-prx-migrate
-   sudo cp /etc/hs-prx/config.json ~/hs-prx-migrate/config.json
-   # 数据目录里的 stats、rules、bin 为可选项：不复制也能运行（规则集与内核镜像自带，会自动更新）
-   sudo cp -a /var/lib/hs-prx ~/hs-prx-migrate/state
-   sudo chown -R "$USER" ~/hs-prx-migrate
+   sudo install -d -m 700 -o 65532 -g 65532 /tmp/hsprx-mig /tmp/hsprx-mig/config /tmp/hsprx-mig/state
+   sudo install -m 600 -o 65532 -g 65532 /etc/hs-prx/config.json /tmp/hsprx-mig/config/config.json
+   # 可选：保留流量统计（1.10.x 为 /root/.local/share/hs-prx/stats.json）
+   sudo install -m 600 -o 65532 -g 65532 /var/lib/hs-prx/stats.json /tmp/hsprx-mig/state/stats.json
    ```
 
-   备选方案：改用 `sudo hs-prx config export --scope all -o ~/hs-prx-migrate/backup.json` 导出，在容器里 `config import`。注意它会**清除** Web 密码哈希、API 令牌与对外域名，迁移后需重新执行 `web passwd` 与 `web domain add`。
+   不要复制数据目录里的 `bin/`（服务器上托管更新的内核是 glibc 版，容器里用不了；镜像自带静态内核）和 `runtime/`（旧进程的运行时文件）。规则集镜像自带，并会自动更新。
 
-3. **准备卷并放入配置**。容器配置路径为 `/data/config/config.json`，数据目录为 `/data/state`；容器以非 root 用户 65532 运行，所以卷内文件属主必须是 65532，目录权限 0700、`config.json` 权限 0600（下面以 host 网络的 `compose.yml` 与卷 `hs-prx_data` 为例；bridge 版卷名为 `hs-prx-bridge_data`，且需按 C2 先把监听改为 `0.0.0.0`）：
+4. **创建容器、把配置放进数据卷、启动**：
 
    ```bash
-   docker volume create hs-prx_data
-   docker run --rm -v hs-prx_data:/data -v "$HOME/hs-prx-migrate":/in:ro alpine \
-     sh -c 'mkdir -p /data/config /data/state \
-            && cp /in/config.json /data/config/config.json \
-            && cp -a /in/state/. /data/state/ \
-            && chown -R 65532:65532 /data && chmod 700 /data/config /data/state && chmod 600 /data/config/config.json'
+   docker compose create
+   sudo docker cp -a /tmp/hsprx-mig/. hs-prx:/data/
+   docker compose start
+   sudo rm -rf /tmp/hsprx-mig      # 含节点密码，确认后删除
    ```
 
-   迁入后用 `docker exec hs-prx hs-prx web info` 确认监听地址是否符合预期（host 网络下建议保持 `127.0.0.1`）；原配置里的 systemd 细节不会带入容器。确认容器正常后请删除 `~/hs-prx-migrate`（含节点密码）。
-
-4. **启动容器**：
-
-   ```bash
-   docker compose up -d
-   ```
+   `docker cp -a` 会保留 65532 属主。原配置里的 Web 监听地址、账号、密码（哈希）、令牌、对外域名与节点都会原样带入；host 网络下建议监听保持 `127.0.0.1`，可用 `docker exec hs-prx hs-prx web info` 确认。
 
 5. **验证**：
 
    ```bash
+   docker inspect -f '{{.State.Health.Status}}' hs-prx    # healthy
    docker exec hs-prx hs-prx doctor
-   docker exec hs-prx hs-prx status
    curl -x http://127.0.0.1:23333 https://api.ipify.org
    ```
+
+   宿主机上的反向代理（Nginx / Caddy / 1Panel OpenResty）仍指向 `127.0.0.1:23330`，无需改动。
 
 6. **回滚**：
 
@@ -500,7 +497,9 @@ docker run --rm -v hs-prx_data:/data -v "$PWD":/backup alpine \
    sudo hs-prx doctor
    ```
 
-   迁移过程中没有改动 `/etc/hs-prx` 与 `/var/lib/hs-prx`，回滚后即回到迁移前状态；在容器内产生的新配置变更不会同步回来，需要时用 `config export` 取出。
+   迁移过程没有改动原配置与数据目录，回滚后即回到迁移前状态；在容器内产生的新配置变更不会同步回来，需要时先用 `docker cp hs-prx:/data/config/config.json ./` 取出。
+
+   备选方案：`sudo hs-prx config export --scope all -o <文件>` 导出、在容器里 `config import`。它会**清除** Web 密码哈希、API 令牌与对外域名，迁移后需重新执行 `web passwd` 与 `web domain add`。
 
 ---
 

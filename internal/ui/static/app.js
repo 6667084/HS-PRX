@@ -97,7 +97,30 @@ let statsReport = null;
 let activeTab = 'ports';
 let focusedEndpointId = '';
 let routingDirty = false;
-let sysDirty = false;
+// Settings inputs with unsaved edits. Tracked per field so saving one card (e.g. DNS) never
+// overwrites another card's draft (e.g. health-check interval) on the next status push.
+// Each edit gets a sequence number, so a save only clears the edits it actually submitted: typing
+// on while the request is in flight keeps the newer draft.
+const sysDirtyIds = new Map();
+let sysEditSeq = 0;
+const SYS_FIELDS_UPDATES = ['uMirror', 'coreAutoChk', 'coreIntervalNum', 'rulesAutoChk', 'rulesIntervalNum'];
+const SYS_FIELDS_HEALTH = ['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover'];
+const SYS_FIELDS_ALERTS = ['aDesktopChk', 'aCriticalChk', 'aWebhook'];
+const SYS_FIELDS_DNS = ['dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'];
+function markSysDirty(id) {
+  sysDirtyIds.set(id, ++sysEditSeq);
+}
+// Take right before building a save request; pass to clearSysDirty after it succeeds.
+function sysDirtySnapshot(ids) {
+  const snap = new Map();
+  ids.forEach(id => snap.set(id, sysDirtyIds.get(id)));
+  return snap;
+}
+function clearSysDirty(ids, snap) {
+  ids.forEach(id => {
+    if (!snap || sysDirtyIds.get(id) === snap.get(id)) sysDirtyIds.delete(id);
+  });
+}
 let toastTimer = null;
 let lastStatsFetchAt = 0;
 let statsFetchPending = false;
@@ -113,6 +136,8 @@ let suppressNextClickUntil = 0;
 const activeNodeTests = new Set(); // `${nodeId}:${mode}`
 const expandedPopPorts = new Set(); // Menu bar popover: ports are collapsed by default; tracks expanded IDs
 const expandedFlowGroups = new Set(); // Status topology: group rows are collapsed by default; tracks expanded keys
+const collapsedFlowGroups = new Set(); // Status topology: auto-expanded (in-use) groups the user collapsed by hand
+const flowGroupKeyGid = new Map(); // expand / collapse key → group ID (IDs may contain ':', so keys are not parsed)
 const overviewGroupTargetEp = {}; // Multi-port shared group: chosen endpoint ID for manual node switching
 const collapsedNodeGroups = new Set(); // Nodes view: groups are expanded by default; tracks collapsed IDs
 let nodesSelectMode = false;
@@ -281,7 +306,10 @@ function initTheme() {
     applyThemeLocal(qp, false, false);
     return;
   }
-  const saved = localStorage.getItem('hs-prx-theme');
+  let saved = null;
+  try {
+    saved = localStorage.getItem('hs-prx-theme');
+  } catch {}
   if (saved === 'dark' || saved === 'light') {
     applyThemeLocal(saved, true, false);
   }
@@ -361,11 +389,13 @@ function renderAuthGateMode() {
   const swBtn = document.getElementById('authModeSwitchBtn');
   if (!userPassBox || !tokBox) return;
 
+  // Signed-out /api/auth/info deliberately omits which methods are enabled; then offer both.
+  const modeKnown = typeof authInfoState.web_auth_enabled === 'boolean' || typeof authInfoState.token_protected === 'boolean';
   const hasPass = !!authInfoState.web_auth_enabled;
   const hasTok = !!authInfoState.token_protected;
-  if (!hasPass && hasTok) {
+  if (modeKnown && !hasPass && hasTok) {
     authLoginMode = 'token';
-  } else if (hasPass && !hasTok) {
+  } else if (modeKnown && hasPass && !hasTok) {
     authLoginMode = 'password';
   }
 
@@ -376,7 +406,7 @@ function renderAuthGateMode() {
     subEl.textContent = useToken ? '请输入管理访问令牌完成身份验证' : '请输入管理账号与密码完成身份验证';
   }
   if (swBtn) {
-    const canSwitch = hasPass && hasTok;
+    const canSwitch = !modeKnown || (hasPass && hasTok);
     swBtn.classList.toggle('hidden', !canSwitch);
     swBtn.textContent = useToken ? '改用账号密码登录' : '改用令牌登录';
   }
@@ -412,6 +442,10 @@ async function showAuthGate(errMsg = '') {
   if (!gate) return;
   authGateOpen = true;
   document.body.classList.add('auth-locked');
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
   await fetchAuthInfo();
   if (authInfoState.web_auth_enabled) {
     authLoginMode = 'password';
@@ -449,8 +483,14 @@ function hideAuthGate() {
   if (passInp) passInp.value = '';
 }
 
-async function api(method, path, body) {
+async function api(method, path, body, { timeoutMs = 0 } = {}) {
   const opts = { method, headers: {}, credentials: 'same-origin' };
+  let abortTimer = null;
+  if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    const ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    abortTimer = setTimeout(() => ctrl.abort(), timeoutMs);
+  }
   if (apiToken) {
     opts.headers['Authorization'] = `Bearer ${apiToken}`;
   }
@@ -458,8 +498,14 @@ async function api(method, path, body) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  const resp = await fetch(path, opts);
-  const text = await resp.text();
+  let resp;
+  let text;
+  try {
+    resp = await fetch(path, opts);
+    text = await resp.text();
+  } finally {
+    clearTimeout(abortTimer);
+  }
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch {}
   if (resp.status === 401) {
@@ -898,6 +944,11 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
 
   const beginDrag = (item, pid) => {
     cancelLongPress();
+    // A status push can re-render the list during the long-press wait; never drag a detached row.
+    if (!item || !item.isConnected || !container.contains(item)) {
+      detachWindowListeners();
+      return;
+    }
     const items = directItems();
     if (items.length < 2) return;
 
@@ -1056,8 +1107,8 @@ async function selectRoutingMode(mode) {
   if (!status || !mode || status.routing.mode === mode) return;
   syncRouteSelectors(mode);
   try {
+    // Saved rules + new mode only; unsaved rule drafts in the routing page stay as they are.
     await api('PUT', '/api/routing', { ...status.routing, mode });
-    routingDirty = false;
     toast(`已切换至「${t('routing.' + mode)}」模式`);
     await refresh();
   } catch (err) {
@@ -1210,6 +1261,87 @@ const FLOW_PALETTE_LIGHT = ['#16a34a', '#0284c7', '#7c3aed', '#d97706', '#e11d48
 const FLOW_PALETTE_DARK = ['#22c55e', '#38bdf8', '#a78bfa', '#fbbf24', '#fb7185'];
 const GROUP_ICON_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 4.5a1.3 1.3 0 0 1 1.3-1.3h2.6l1.2 1.3h5.2a1.3 1.3 0 0 1 1.3 1.3v5.7a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3V4.5Z"/></svg>`;
 
+function fmtRelativeTime(iso) {
+  const ts = Date.parse(iso || '');
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const sec = Math.max(0, (Date.now() - ts) / 1000);
+  if (sec < 60) return '刚刚';
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`;
+  return fmtDateTime(iso);
+}
+
+// Decide which port → exit paths the status views should show:
+//  - 'live':   paths carrying traffic right now (drawn animated);
+//  - 'recent': nothing flowing — the most recently used paths (stats.recent_routes), drawn static;
+//  - 'none':   no traffic and no usage record yet.
+// Each route: { key, epId, nodeId, isDirect, bps, at }.
+function computeFlowFocus(st, eps, nodeById, running) {
+  // IDs come from config / persisted stats; never let them resolve to Object.prototype members.
+  const epById = Object.create(null);
+  eps.forEach(item => { epById[item.endpoint.id] = item; });
+  const hasNode = nid => !!nid && Object.prototype.hasOwnProperty.call(nodeById, nid);
+  const routes = [];
+  const seen = new Set();
+  const push = (epId, nodeId, isDirect, bps, at) => {
+    const nid = isDirect ? '' : (nodeId || '');
+    if (!isDirect && !hasNode(nid)) return;
+    // Unambiguous even when IDs contain '|' or a node is literally called "__direct__".
+    const key = JSON.stringify([epId, isDirect ? 'direct' : 'node', nid]);
+    if (seen.has(key)) return;
+    seen.add(key);
+    routes.push({ key, epId, nodeId: nid, isDirect: !!isDirect, bps: Number(bps) || 0, at: at || '' });
+  };
+  const flowBps = f => (f ? (Number(f.down_bps) || 0) + (Number(f.up_bps) || 0) : 0);
+
+  if (running) {
+    // Ports whose live traffic already has a known route. If that route was dropped (e.g. its
+    // node was just deleted), the port must not be re-attributed to whatever exit it uses now.
+    const epsWithRoutes = new Set();
+    (st.live_routes || []).forEach(r => {
+      const item = epById[r.endpoint_id];
+      if (r.flowing) epsWithRoutes.add(r.endpoint_id);
+      if (!r.flowing || !item || !item.endpoint.enabled) return;
+      // A port whose nodes all just went down keeps its last proxy route for the 3 s hold
+      // window at zero speed; that is not "in use" any more.
+      if (!r.is_direct && item.all_down && flowBps(r) === 0) return;
+      push(r.endpoint_id, r.node_id, !!r.is_direct, flowBps(r), r.last_active_at);
+    });
+    // A port reported as flowing without a resolvable route falls back to its current exit.
+    (st.live_endpoints || []).forEach(ef => {
+      const item = epById[ef.endpoint_id];
+      if (!ef.flowing || !item || !item.endpoint.enabled || item.all_down) return;
+      if (epsWithRoutes.has(ef.endpoint_id)) return;
+      if (ef.direct_active) {
+        push(ef.endpoint_id, '', true, flowBps(ef), ef.last_active_at);
+        return;
+      }
+      const nid = (ef.active_nodes || []).find(hasNode) || item.active_node_id || '';
+      push(ef.endpoint_id, nid, false, flowBps(ef), ef.last_active_at);
+    });
+  }
+  if (routes.length) return { mode: 'live', routes, lastAt: '' };
+
+  (st.recent_routes || []).forEach(r => {
+    const item = epById[r.endpoint_id];
+    if (!item || !item.endpoint.enabled) return;
+    push(r.endpoint_id, r.node_id, !!r.is_direct, 0, r.last_active_at);
+  });
+  if (routes.length) {
+    let lastAt = '';
+    let lastTs = 0;
+    routes.forEach(r => {
+      const ts = Date.parse(r.at || '');
+      if (Number.isFinite(ts) && ts > lastTs) {
+        lastTs = ts;
+        lastAt = r.at;
+      }
+    });
+    return { mode: 'recent', routes, lastAt };
+  }
+  return { mode: 'none', routes: [], lastAt: '' };
+}
+
 function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
   const card = document.getElementById('popFlowCard');
   const stage = document.getElementById('popFlowStage');
@@ -1220,24 +1352,28 @@ function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
   const sumEl = document.getElementById('popFlowSummary');
   if (!card || !stage || !leftEl || !midEl || !rightEl) return;
 
-  const epById = {};
-  const epColorById = {};
+  const epById = Object.create(null);
+  const epColorById = Object.create(null);
+  const epOrder = Object.create(null);
   eps.forEach((item, idx) => {
     epById[item.endpoint.id] = item;
     epColorById[item.endpoint.id] = flowAccentColor(idx);
+    epOrder[item.endpoint.id] = idx;
   });
+  const nodeOrder = Object.create(null);
+  nodes.forEach((nr, idx) => { nodeOrder[nr.node.id] = idx; });
 
-  const liveEpById = {};
+  const liveEpById = Object.create(null);
   (st.live_endpoints || []).forEach(e => { liveEpById[e.endpoint_id] = e; });
-  const liveNodeById = {};
+  const liveNodeById = Object.create(null);
   (st.live_nodes || []).forEach(n => { liveNodeById[n.node_id] = n; });
-  const liveRoutes = st.live_routes || [];
 
-  const isEpFlowing = item => !!(running && item.endpoint.enabled && !item.all_down && liveEpById[item.endpoint.id]?.flowing);
+  const focus = computeFlowFocus(st, eps, nodeById, running);
+  const isLive = focus.mode === 'live';
+  const isRecent = focus.mode === 'recent';
+  const recentAgo = isRecent ? fmtRelativeTime(focus.lastAt) : '';
   const enabledEps = eps.filter(e => e.endpoint.enabled);
   const baseEps = enabledEps.length ? enabledEps : eps;
-  const flowingEps = baseEps.filter(isEpFlowing);
-  const anyFlowing = running && flowingEps.length > 0;
   const anyDown = baseEps.some(e => e.all_down);
 
   if (dotEl && sumEl) {
@@ -1249,74 +1385,91 @@ function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
     const liveUp = Number(st.up_bps) || 0;
     const conns = Number(st.active_connections) || 0;
     const todayTxt = fmtBytes(todayTotal);
-    const hasLiveRate = running && (anyFlowing || liveDown > 0 || liveUp > 0);
+    const hasLiveRate = running && (isLive || liveDown > 0 || liveUp > 0);
     const summaryWrap = sumEl.parentElement;
     if (summaryWrap) {
       summaryWrap.title =
         `今日流量：${todayTxt}（↑ ${fmtBytes(todayUp)} / ↓ ${fmtBytes(todayDown)}）\n` +
         `累计总流量：${fmtBytes(allTotal)}\n` +
-        `实时速率：↓ ${fmtRate(liveDown)} / ↑ ${fmtRate(liveUp)} · 活跃连接：${conns}`;
+        `实时速率：↓ ${fmtRate(liveDown)} / ↑ ${fmtRate(liveUp)} · 活跃连接：${conns}` +
+        (isRecent && focus.lastAt ? `\n最近使用：${fmtDateTime(focus.lastAt)}` : '');
     }
 
     if (!running) {
       dotEl.className = 'dot';
-      sumEl.innerHTML = `<strong>已停止</strong> · 今日 <span class="mono">${esc(todayTxt)}</span>`;
+      sumEl.innerHTML = `<strong>已停止</strong> · 今日 <span class="mono">${esc(todayTxt)}</span>` +
+        (isRecent && recentAgo ? ` · <span class="muted">最近使用 ${esc(recentAgo)}</span>` : '');
     } else if (hasLiveRate) {
       dotEl.className = 'dot ok pulse-ok';
       sumEl.innerHTML = `今日 <strong class="mono">${esc(todayTxt)}</strong> · <span class="pop-flow-rates mono">↓ ${esc(fmtRate(liveDown))} ↑ ${esc(fmtRate(liveUp))}</span>`;
     } else if (anyDown) {
       dotEl.className = 'dot down';
       sumEl.innerHTML = `<strong>节点故障</strong> · 今日 <span class="mono">${esc(todayTxt)}</span>`;
+    } else if (isRecent && recentAgo) {
+      dotEl.className = 'dot ok';
+      sumEl.innerHTML = `今日 <strong class="mono">${esc(todayTxt)}</strong> · <span class="muted">最近使用 ${esc(recentAgo)}</span>`;
     } else {
       dotEl.className = 'dot ok';
       sumEl.innerHTML = `今日 <strong class="mono">${esc(todayTxt)}</strong> · <span class="pop-flow-rates mono">↓ 0 B/s</span>`;
     }
   }
 
-  if (!baseEps.length) {
+  const showEmpty = msg => {
+    stage.classList.add('is-empty');
     leftEl.innerHTML = '';
     midEl.innerHTML = '';
-    rightEl.innerHTML = `<div class="pop-flow-empty">暂无代理端口，点击右上角打开主界面添加</div>`;
+    rightEl.innerHTML = `<div class="pop-flow-empty">${esc(msg)}</div>`;
     const svg = document.getElementById('popFlowSvg');
     if (svg) svg.innerHTML = '';
     lastPopFlowSig = '';
+  };
+  if (!baseEps.length) {
+    showEmpty('暂无代理端口，点击右上角打开主界面添加');
     return;
   }
+  if (focus.mode === 'none') {
+    showEmpty(running
+      ? '暂无使用记录：代理产生流量后，这里只显示正在使用的端口和线路'
+      : '内核已停止，暂无使用记录');
+    return;
+  }
+  stage.classList.remove('is-empty');
 
-  // Sort left ports: flowing first (by rate desc), then original config order.
   const MAX_PILLS = 4;
-  const rankedEps = [...baseEps].sort((a, b) => {
-    const fa = isEpFlowing(a) ? 1 : 0;
-    const fb = isEpFlowing(b) ? 1 : 0;
-    if (fa !== fb) return fb - fa;
-    if (fa && fb) {
-      const ea = liveEpById[a.endpoint.id];
-      const eb = liveEpById[b.endpoint.id];
-      const ba = (ea?.down_bps || 0) + (ea?.up_bps || 0);
-      const bb = (eb?.down_bps || 0) + (eb?.up_bps || 0);
+  const stateAttr = isLive ? 'flowing' : 'recent';
+
+  // Left: only the ports on the shown paths. Live: busiest first; recent: configured order.
+  const epBpsInFocus = Object.create(null);
+  focus.routes.forEach(r => { epBpsInFocus[r.epId] = (epBpsInFocus[r.epId] || 0) + r.bps; });
+  const focusEpIds = Object.keys(epBpsInFocus).sort((a, b) => {
+    if (isLive) {
+      const ba = Math.max(epBpsInFocus[a], (Number(liveEpById[a]?.down_bps) || 0) + (Number(liveEpById[a]?.up_bps) || 0));
+      const bb = Math.max(epBpsInFocus[b], (Number(liveEpById[b]?.down_bps) || 0) + (Number(liveEpById[b]?.up_bps) || 0));
       if (ba !== bb) return bb - ba;
     }
-    return 0;
+    return epOrder[a] - epOrder[b];
   });
-  const visibleEps = rankedEps.slice(0, MAX_PILLS);
-  const hiddenEpCount = rankedEps.length - visibleEps.length;
+  const visibleEpIds = focusEpIds.slice(0, MAX_PILLS);
+  const hiddenEpCount = focusEpIds.length - visibleEpIds.length;
 
-  let leftHtml = visibleEps.map(item => {
+  let leftHtml = visibleEpIds.map(epId => {
+    const item = epById[epId];
     const ep = item.endpoint;
     const epFlow = liveEpById[ep.id];
-    const flowing = isEpFlowing(item);
     const col = epColorById[ep.id];
-    const bps = epFlow ? ((Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0)) : 0;
-    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (flowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn')));
-    const tip = flowing
-      ? `${ep.name} (:${ep.port}) · ${fmtLiveFlowBadge(epFlow)}（点击查看下方端口）`
-      : `${ep.name} (${ep.listen}:${ep.port})（点击查看下方端口）`;
+    const bps = isLive
+      ? Math.max(epBpsInFocus[ep.id] || 0, epFlow ? (Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0) : 0)
+      : 0;
+    const dCls = item.all_down ? 'down' : (isLive ? 'ok pulse-ok' : 'ok');
+    const tip = isLive
+      ? `${ep.name} (:${ep.port}) · ${fmtLiveFlowBadge(epFlow || { flowing: true, down_bps: bps })}（点击查看下方端口）`
+      : `${ep.name} (:${ep.port}) · 最近使用${recentAgo ? ` ${recentAgo}` : ''}（点击查看下方端口）`;
     return `
       <button type="button"
-              class="pop-flow-pill ${flowing ? 'is-flowing' : ''} ${item.all_down ? 'is-down' : ''}"
+              class="pop-flow-pill ${isLive ? 'is-flowing' : 'is-recent'} ${item.all_down ? 'is-down' : ''}"
               style="--pill-col:${col}"
               data-pop-flow-ep="${esc(ep.id)}"
-              data-ep-flowing="${flowing ? '1' : '0'}"
+              data-ep-state="${stateAttr}"
               data-ep-bps="${bps}"
               data-ep-color="${col}"
               data-ep-down="${item.all_down ? '1' : '0'}"
@@ -1328,14 +1481,14 @@ function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
   }).join('');
   if (hiddenEpCount > 0) {
     leftHtml += `
-      <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="打开主界面查看全部 ${rankedEps.length} 个端口">
+      <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="打开主界面查看全部 ${focusEpIds.length} 个${isLive ? '正在使用' : '最近使用'}的端口">
         <span class="pop-flow-pill-label">+${hiddenEpCount} 端口</span>
       </button>`;
   }
   leftEl.innerHTML = leftHtml;
 
   midEl.innerHTML = `
-    <div class="pop-flow-hub ${anyFlowing ? 'is-live' : ''}" id="popFlowHub" title="HS-PRX 路由引擎">
+    <div class="pop-flow-hub ${isLive ? 'is-live' : ''}" id="popFlowHub" title="HS-PRX 路由引擎">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
         <rect width="24" height="24" rx="6" fill="currentColor"/>
         <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
@@ -1343,263 +1496,102 @@ function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
       </svg>
     </div>`;
 
-  // Build aggregated right targets: group-bound ports collapse to a group pill; manual ports show node pills.
+  // Right: the exits actually used — group-bound ports resolve to the concrete node inside the group.
   const targetMap = new Map();
-  const groupMemberIds = {};
-  nodes.forEach(nr => {
-    const gid = nr.node.group_id || '';
-    if (!gid) return;
-    if (!groupMemberIds[gid]) groupMemberIds[gid] = [];
-    groupMemberIds[gid].push(nr.node.id);
-  });
-
-  const ensureGroupTarget = (gid, gname) => {
-    const key = `group:${gid}`;
-    if (!targetMap.has(key)) {
-      targetMap.set(key, {
+  focus.routes.forEach(r => {
+    const key = r.isDirect ? 'direct' : `node:${r.nodeId}`;
+    let tObj = targetMap.get(key);
+    if (!tObj) {
+      tObj = {
         key,
-        kind: 'group',
-        groupId: gid,
-        label: gname || gid,
-        flowing: false,
-        active: false,
-        down: true,
+        kind: r.isDirect ? 'direct' : 'node',
+        nodeId: r.nodeId,
+        nr: r.isDirect ? null : nodeById[r.nodeId],
         bps: 0,
         colors: [],
-        colorSet: new Set(),
-        activeNodeName: '',
-        activeLatency: 0,
-        memberCount: (groupMemberIds[gid] || []).length,
-        epId: ''
-      });
+        groupName: '',
+        epNames: [],
+        epRank: Infinity
+      };
+      targetMap.set(key, tObj);
     }
-    return targetMap.get(key);
-  };
-
-  const ensureNodeTarget = nid => {
-    const nr = nodeById[nid];
-    if (!nr) return null;
-    const key = `node:${nid}`;
-    if (!targetMap.has(key)) {
-      const nf = liveNodeById[nid];
-      targetMap.set(key, {
-        key,
-        kind: 'node',
-        nodeId: nid,
-        nr,
-        label: nr.node.name,
-        flowing: false,
-        active: false,
-        down: nr.health.status === 'down',
-        bps: nf ? ((Number(nf.down_bps) || 0) + (Number(nf.up_bps) || 0)) : 0,
-        colors: [],
-        colorSet: new Set(),
-        epId: ''
-      });
-    }
-    return targetMap.get(key);
-  };
-
-  // Map live proxy routes to either the endpoint's group pill or node pill.
-  const epFlowingProxyRoutes = {};
-  const flowingDirectRoutes = [];
-  if (running) {
-    liveRoutes.forEach(r => {
-      if (!r.flowing || !epById[r.endpoint_id]) return;
-      if (r.is_direct) {
-        flowingDirectRoutes.push(r);
-        return;
-      }
-      if (!epFlowingProxyRoutes[r.endpoint_id]) epFlowingProxyRoutes[r.endpoint_id] = [];
-      epFlowingProxyRoutes[r.endpoint_id].push(r);
-    });
-  }
-
-  baseEps.forEach(item => {
-    const ep = item.endpoint;
-    const col = epColorById[ep.id];
-    const routes = epFlowingProxyRoutes[ep.id] || [];
-    const epFlow = liveEpById[ep.id];
-
-    if (ep.group_id && item.group_name) {
-      const tObj = ensureGroupTarget(ep.group_id, item.group_name);
-      if (!tObj.epId) tObj.epId = ep.id;
-      if (!item.all_down && item.active_node_id) {
-        tObj.active = true;
-        tObj.down = false;
-        const anr = nodeById[item.active_node_id];
-        if (anr && !tObj.activeNodeName) {
-          tObj.activeNodeName = anr.node.name;
-          tObj.activeLatency = anr.health.latency_ms || 0;
-        }
-      } else if (!item.all_down && (groupMemberIds[ep.group_id] || []).some(id => nodeById[id]?.health?.status !== 'down')) {
-        tObj.down = false;
-      }
-      if (routes.length > 0) {
-        tObj.flowing = true;
-        tObj.down = false;
-        if (!tObj.colorSet.has(col)) {
-          tObj.colorSet.add(col);
-          tObj.colors.push(col);
-        }
-        routes.forEach(r => {
-          tObj.bps += (Number(r.down_bps) || 0) + (Number(r.up_bps) || 0);
-          if (r.node_id && nodeById[r.node_id]) {
-            tObj.activeNodeName = nodeById[r.node_id].node.name;
-            tObj.activeLatency = nodeById[r.node_id].health.latency_ms || 0;
-          }
-        });
-      } else if (running && epFlow?.flowing && !epFlow.direct_active && !item.all_down) {
-        tObj.flowing = true;
-        tObj.down = false;
-        if (!tObj.colorSet.has(col)) {
-          tObj.colorSet.add(col);
-          tObj.colors.push(col);
-        }
-        tObj.bps += (Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0);
-      }
-    } else {
-      if (routes.length > 0) {
-        routes.forEach(r => {
-          const tObj = ensureNodeTarget(r.node_id);
-          if (!tObj) return;
-          if (!tObj.epId) tObj.epId = ep.id;
-          tObj.flowing = true;
-          tObj.active = true;
-          tObj.down = false;
-          tObj.bps = Math.max(tObj.bps, (Number(r.down_bps) || 0) + (Number(r.up_bps) || 0));
-          if (!tObj.colorSet.has(col)) {
-            tObj.colorSet.add(col);
-            tObj.colors.push(col);
-          }
-        });
-      } else if (item.active_node_id && nodeById[item.active_node_id]) {
-        const tObj = ensureNodeTarget(item.active_node_id);
-        if (tObj) {
-          if (!tObj.epId) tObj.epId = ep.id;
-          if (!item.all_down) tObj.active = true;
-          if (running && epFlow?.flowing && !epFlow.direct_active && !item.all_down) {
-            tObj.flowing = true;
-            if (!tObj.colorSet.has(col)) {
-              tObj.colorSet.add(col);
-              tObj.colors.push(col);
-            }
-            tObj.bps = Math.max(tObj.bps, (Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0));
-          }
-        }
-      } else {
-        const firstBound = (item.effective_node_ids || ep.node_ids || []).find(id => !!nodeById[id]);
-        if (firstBound) {
-          const tObj = ensureNodeTarget(firstBound);
-          if (tObj && !tObj.epId) tObj.epId = ep.id;
-        }
-      }
+    const item = epById[r.epId];
+    tObj.bps += r.bps;
+    const col = epColorById[r.epId];
+    if (col && !tObj.colors.includes(col)) tObj.colors.push(col);
+    if (item && !tObj.epNames.includes(item.endpoint.name)) tObj.epNames.push(item.endpoint.name);
+    const rank = focusEpIds.indexOf(r.epId);
+    if (rank >= 0 && rank < tObj.epRank) tObj.epRank = rank;
+    if (!tObj.groupName && tObj.nr && item && item.endpoint.group_id && item.group_name && tObj.nr.node.group_id === item.endpoint.group_id) {
+      tObj.groupName = item.group_name;
     }
   });
-
-  if (flowingDirectRoutes.length > 0) {
-    let bps = 0;
-    const cols = [];
-    const colSet = new Set();
-    flowingDirectRoutes.forEach(r => {
-      bps += (Number(r.down_bps) || 0) + (Number(r.up_bps) || 0);
-      const c = epColorById[r.endpoint_id];
-      if (c && !colSet.has(c)) {
-        colSet.add(c);
-        cols.push(c);
-      }
-    });
-    targetMap.set('direct', {
-      key: 'direct',
-      kind: 'direct',
-      label: '直连出口',
-      flowing: true,
-      active: true,
-      down: false,
-      bps,
-      colors: cols.length ? cols : [flowAccentColor(0)],
-      epId: flowingDirectRoutes[0].endpoint_id
-    });
-  }
-
+  targetMap.forEach(tObj => {
+    if (isLive && tObj.kind === 'node') {
+      const nf = liveNodeById[tObj.nodeId];
+      if (nf) tObj.bps = Math.max(tObj.bps, (Number(nf.down_bps) || 0) + (Number(nf.up_bps) || 0));
+    }
+  });
+  // Keep exits in the same vertical order as their source ports so the lines don't cross.
   const allTargets = Array.from(targetMap.values()).sort((a, b) => {
-    if (a.flowing !== b.flowing) return (b.flowing ? 1 : 0) - (a.flowing ? 1 : 0);
-    if (a.bps !== b.bps) return b.bps - a.bps;
-    if (a.active !== b.active) return (b.active ? 1 : 0) - (a.active ? 1 : 0);
-    if (a.down !== b.down) return (a.down ? 1 : 0) - (b.down ? 1 : 0);
-    return 0;
+    if (a.epRank !== b.epRank) return a.epRank - b.epRank;
+    if (isLive && a.bps !== b.bps) return b.bps - a.bps;
+    if (a.kind !== b.kind) return a.kind === 'direct' ? 1 : -1;
+    return (nodeOrder[a.nodeId] ?? 0) - (nodeOrder[b.nodeId] ?? 0);
   });
-
   const visibleTargets = allTargets.slice(0, MAX_PILLS);
   const hiddenTargetCount = allTargets.length - visibleTargets.length;
 
-  if (!visibleTargets.length) {
-    rightEl.innerHTML = `
-      <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="前往主界面为端口绑定节点或分组">
-        <span class="dot"></span>
-        <span class="pop-flow-pill-label">未绑定节点</span>
-      </button>`;
-  } else {
-    let rightHtml = visibleTargets.map(tObj => {
-      const primaryCol = (tObj.colors && tObj.colors[0]) || flowAccentColor(0);
-      const stateAttr = tObj.flowing ? 'flowing' : (tObj.active ? 'active' : (tObj.down ? 'down' : 'idle'));
-      const dCls = tObj.flowing
-        ? 'dot ok pulse-ok'
-        : (tObj.active ? (running ? 'dot ok' : 'dot ink') : (tObj.down ? 'dot down' : 'dot ring'));
-      let iconHtml = '';
-      let subHtml = '';
-      let tip = '';
-      if (tObj.kind === 'group') {
-        iconHtml = `<span class="pop-flow-pill-icon">${GROUP_ICON_SVG}</span>`;
-        if (tObj.flowing && tObj.bps > 0) {
-          subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
-        } else if (tObj.memberCount > 0) {
-          subHtml = `<span class="pop-flow-pill-sub mono">${tObj.memberCount}</span>`;
-        }
-        const curTxt = tObj.activeNodeName
-          ? `当前出口：${tObj.activeNodeName}${tObj.activeLatency > 0 ? ` (${tObj.activeLatency} ms)` : ''}`
-          : `${tObj.memberCount} 个节点`;
-        tip = `节点组「${tObj.label}」· ${curTxt}（点击打开主界面状态页）`;
-      } else if (tObj.kind === 'direct') {
-        iconHtml = `<span class="pop-flow-pill-icon">🌐</span>`;
-        if (tObj.bps > 0) subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
-        tip = '命中分流规则直连出口（DIRECT）';
-      } else {
-        const nr = tObj.nr;
-        iconHtml = nodeFlagHtml(nr.health, 'xs', nr.node.country_code);
-        const ms = nr.health.latency_ms || 0;
-        if (tObj.flowing && tObj.bps > 0) {
-          subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
-        } else if (ms > 0) {
-          subHtml = `<span class="pop-flow-pill-sub mono">${ms}ms</span>`;
-        }
-        tip = fmtNodeTooltip(nr.health);
+  let rightHtml = visibleTargets.map(tObj => {
+    const primaryCol = tObj.colors[0] || flowAccentColor(0);
+    const down = tObj.kind === 'node' && tObj.nr.health.status === 'down';
+    const via = tObj.epNames.length ? `端口 ${tObj.epNames.join('、')} → ` : '';
+    const when = isLive ? '正在使用' : `最近使用${recentAgo ? ` ${recentAgo}` : ''}`;
+    let iconHtml = '';
+    let label = '';
+    let subHtml = '';
+    let tip = '';
+    if (tObj.kind === 'direct') {
+      iconHtml = `<span class="pop-flow-pill-icon">🌐</span>`;
+      label = '直连';
+      if (isLive && tObj.bps > 0) subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
+      tip = `${via}直连出口（命中分流规则，DIRECT）· ${when}`;
+    } else {
+      const nr = tObj.nr;
+      // The flag doubles as the status icon; the group (if any) is named in the tooltip.
+      iconHtml = nodeFlagHtml(nr.health, 'xs', nr.node.country_code);
+      label = nr.node.name;
+      const ms = nr.health.latency_ms || 0;
+      if (isLive && tObj.bps > 0) {
+        subHtml = `<span class="pop-flow-pill-sub mono">${esc(fmtRate(tObj.bps))}</span>`;
+      } else if (ms > 0) {
+        subHtml = `<span class="pop-flow-pill-sub mono">${ms}ms</span>`;
       }
-      return `
-        <button type="button"
-                class="pop-flow-pill ${tObj.flowing ? 'is-flowing' : ''} ${tObj.down ? 'is-down' : ''}"
-                style="--pill-col:${primaryCol}"
-                data-pop-target="${esc(tObj.key)}"
-                data-pop-flow-open="1"
-                data-target-flowing="${tObj.flowing ? '1' : '0'}"
-                data-target-state="${stateAttr}"
-                data-target-bps="${tObj.bps || 0}"
-                data-target-colors="${esc((tObj.colors || []).join(','))}"
-                title="${esc(tip)}">
-          <span class="${dCls}"></span>
-          ${iconHtml}
-          <span class="pop-flow-pill-label">${esc(tObj.label)}</span>
-          ${subHtml}
-        </button>`;
-    }).join('');
-    if (hiddenTargetCount > 0) {
-      rightHtml += `
-        <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="打开主界面查看全部出口">
-          <span class="pop-flow-pill-label">+${hiddenTargetCount} 出口</span>
-        </button>`;
+      const grpTxt = tObj.groupName ? `分组「${tObj.groupName}」中的节点 ` : '';
+      tip = `${via}${grpTxt}${nr.node.name} · ${when}\n${fmtNodeTooltip(nr.health)}`;
     }
-    rightEl.innerHTML = rightHtml;
+    return `
+      <button type="button"
+              class="pop-flow-pill ${isLive ? 'is-flowing' : 'is-recent'} ${down ? 'is-down' : ''}"
+              style="--pill-col:${primaryCol}"
+              data-pop-target="${esc(tObj.key)}"
+              data-pop-flow-open="1"
+              data-target-state="${stateAttr}"
+              data-target-bps="${tObj.bps || 0}"
+              data-target-colors="${esc(tObj.colors.join(','))}"
+              title="${esc(tip)}">
+        ${iconHtml}
+        <span class="pop-flow-pill-label">${esc(label)}</span>
+        ${subHtml}
+      </button>`;
+  }).join('');
+  if (hiddenTargetCount > 0) {
+    rightHtml += `
+      <button type="button" class="pop-flow-pill is-more" data-pop-flow-open="1" title="打开主界面查看全部出口">
+        <span class="pop-flow-pill-label">+${hiddenTargetCount} 出口</span>
+      </button>`;
   }
+  rightEl.innerHTML = rightHtml;
 
   drawPopFlowLines(false);
   requestAnimationFrame(() => drawPopFlowLines(false));
@@ -1636,11 +1628,11 @@ function drawPopFlowLines(force = false) {
     isDarkMode() ? 'd' : 'l',
     ...leftPills.map(el => {
       const r = el.getBoundingClientRect();
-      return `l:${el.dataset.popFlowEp}:${Math.round(r.top - sRect.top)}:${Math.round(r.right - sRect.left)}:${el.dataset.epFlowing || 0}:${flowSpeedTier(el.dataset.epBps)}:${el.dataset.epColor || ''}:${el.dataset.epDown || 0}`;
+      return `l:${el.dataset.popFlowEp}:${Math.round(r.top - sRect.top)}:${Math.round(r.right - sRect.left)}:${el.dataset.epState || ''}:${flowSpeedTier(el.dataset.epBps)}:${el.dataset.epColor || ''}:${el.dataset.epDown || 0}`;
     }),
     ...rightPills.map(el => {
       const r = el.getBoundingClientRect();
-      return `r:${el.dataset.popTarget}:${Math.round(r.top - sRect.top)}:${Math.round(r.left - sRect.left)}:${el.dataset.targetState || ''}:${el.dataset.targetFlowing || 0}:${flowSpeedTier(el.dataset.targetBps)}:${el.dataset.targetColors || ''}`;
+      return `r:${el.dataset.popTarget}:${Math.round(r.top - sRect.top)}:${Math.round(r.left - sRect.left)}:${el.dataset.targetState || ''}:${flowSpeedTier(el.dataset.targetBps)}:${el.dataset.targetColors || ''}`;
     })
   ];
   const sig = sigParts.join('|');
@@ -1682,17 +1674,23 @@ function drawPopFlowLines(force = false) {
     }
     return out;
   };
+  // Most recently used path: same colours as the live path but static (no dashes, no packets).
+  const recentLine = (d, col, x, y) => {
+    els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.5" opacity="0.55" stroke-linecap="round"/>`);
+    els.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="1.9" fill="${col}" opacity="0.7"/>`);
+  };
 
   leftPills.forEach(el => {
     const r = el.getBoundingClientRect();
     const x1 = r.right - sRect.left;
     const y1 = r.top - sRect.top + r.height / 2;
-    const flowing = el.dataset.epFlowing === '1';
+    const state = el.dataset.epState;
     const down = el.dataset.epDown === '1';
     const col = el.dataset.epColor || cOk;
     const tier = flowSpeedTier(el.dataset.epBps);
     const d = curveD(x1, y1, hubL.x, hubL.y);
-    if (running && flowing && !down) {
+    // A port whose proxy nodes are all down can still be carrying live direct traffic.
+    if (running && state === 'flowing') {
       const p = tierParams(tier);
       els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="3.6" class="flow-line-glow" stroke-linecap="round"/>`);
       els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.6" stroke-dasharray="4 3.5" class="flow-line-moving-in" stroke-linecap="round"/>`);
@@ -1700,6 +1698,8 @@ function drawPopFlowLines(force = false) {
       els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.1" fill="${col}"/>`);
     } else if (down) {
       els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.2" stroke-dasharray="2.5 3.5" stroke-linecap="round"/>`);
+    } else if (state === 'recent' || state === 'flowing') {
+      recentLine(d, col, x1, y1);
     } else {
       els.push(`<path d="${d}" fill="none" stroke="${cIdle}" stroke-width="1.1" opacity="0.88" stroke-linecap="round"/>`);
     }
@@ -1709,20 +1709,19 @@ function drawPopFlowLines(force = false) {
     const r = el.getBoundingClientRect();
     const x2 = r.left - sRect.left;
     const y2 = r.top - sRect.top + r.height / 2;
-    const flowing = el.dataset.targetFlowing === '1';
     const state = el.dataset.targetState;
     const cols = (el.dataset.targetColors || '').split(',').map(s => s.trim()).filter(Boolean);
     const primaryCol = cols[0] || cOk;
     const tier = flowSpeedTier(el.dataset.targetBps);
     const d = curveD(hubR.x, hubR.y, x2, y2);
-    if (running && flowing) {
+    if (running && state === 'flowing') {
       const p = tierParams(tier);
       els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="3.8" class="flow-line-glow" stroke-linecap="round"/>`);
       els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="1.65" stroke-dasharray="4.5 3.5" class="flow-line-moving-out" stroke-linecap="round"/>`);
       els.push(packets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
       els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.1" fill="${primaryCol}"/>`);
-    } else if (state === 'active' && running) {
-      els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="1.25" opacity="0.45" stroke-linecap="round"/>`);
+    } else if (state === 'recent' || state === 'flowing') {
+      recentLine(d, primaryCol, x2, y2);
     } else if (state === 'down') {
       els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.15" stroke-dasharray="2.5 3.5" stroke-linecap="round"/>`);
     } else {
@@ -1792,7 +1791,7 @@ function renderPopover() {
   }
 
   // Ports & bound nodes (collapsed by default; click port header to expand/collapse; ONLY real latency shown)
-  const nodeById = {};
+  const nodeById = Object.create(null);
   nodes.forEach(n => { nodeById[n.node.id] = n; });
 
   renderPopoverFlowCard(eps, nodes, nodeById, running, st);
@@ -1812,14 +1811,16 @@ function renderPopover() {
       const authPrefix = ep.auth?.enabled ? `${encodeURIComponent(ep.auth.username)}:<密码>@` : '';
       const httpUrl = `http://${authPrefix}${hostForCopy}:${ep.port}`;
       const socksUrl = `socks5h://${authPrefix}${hostForCopy}:${ep.port}`;
-      const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn'));
+      const dCls = !ep.enabled ? '' : (item.listen_unavailable ? 'warn' : (item.all_down ? 'down' : (item.active_node_id ? 'ok' : 'warn')));
       const boundIds = item.effective_node_ids || ep.node_ids || [];
 
       const activeNr = item.active_node_id ? nodeById[item.active_node_id] : null;
       let summaryHtml = item.group_name
         ? `<span class="muted">分组「${esc(item.group_name)}」暂无节点</span>`
         : `<span class="muted">${esc(t('ports.noNodes'))}</span>`;
-      if (item.all_down) {
+      if (ep.enabled && item.listen_unavailable) {
+        summaryHtml = `<span class="warn-text" title="监听地址尚未出现在本机网卡上（例如 Docker 网桥还没创建），地址出现后会自动开始监听">等待监听地址就绪</span>`;
+      } else if (item.all_down) {
         summaryHtml = `<span class="danger">${esc(t('ports.allDown'))}</span>`;
       } else if (activeNr) {
         const aMS = activeNr.health.latency_ms || 0;
@@ -1914,7 +1915,7 @@ function buildAccessibleWebURL(listenAddr) {
   let host = raw.slice(0, lastColon).replace(/^\[|\]$/g, '');
   const port = raw.slice(lastColon + 1);
   if (!host || host === '0.0.0.0' || host === '::') {
-    host = window.location.hostname || '127.0.0.1';
+    host = (window.location.hostname || '127.0.0.1').replace(/^\[|\]$/g, '');
   }
   const formattedHost = host.includes(':') ? `[${host}]` : host;
   return `http://${formattedHost}:${port}`;
@@ -2146,8 +2147,8 @@ function renderAll() {
 
   renderPorts();
   renderNodes();
-  if (!routingDirty) renderRouting();
-  if (!sysDirty) renderSystem();
+  renderRouting();
+  renderSystem();
   renderAppUpdateCard();
   renderDNSProviders();
   if (status.notification_permission) renderNotifyPermission(status.notification_permission);
@@ -2186,15 +2187,15 @@ function renderPorts() {
   const eps = status.endpoints || [];
   const nodes = status.nodes || [];
   const groups = status.groups || [];
-  const nodeById = {};
+  const nodeById = Object.create(null);
   nodes.forEach(n => { nodeById[n.node.id] = n; });
-  const epById = {};
-  const epColorById = {};
+  const epById = Object.create(null);
+  const epColorById = Object.create(null);
   eps.forEach((item, idx) => {
     epById[item.endpoint.id] = item;
     epColorById[item.endpoint.id] = flowAccentColor(idx);
   });
-  const groupCountById = {};
+  const groupCountById = Object.create(null);
   nodes.forEach(nr => {
     if (nr.node.group_id) {
       groupCountById[nr.node.group_id] = (groupCountById[nr.node.group_id] || 0) + 1;
@@ -2223,36 +2224,59 @@ function renderPorts() {
 
   const running = !!(status.core && status.core.running);
   const stSummary = status.stats || {};
-  const liveEpById = {};
+  const liveEpById = Object.create(null);
   (stSummary.live_endpoints || []).forEach(e => { liveEpById[e.endpoint_id] = e; });
-  const liveNodeById = {};
+  const liveNodeById = Object.create(null);
   (stSummary.live_nodes || []).forEach(n => { liveNodeById[n.node_id] = n; });
   const liveRoutes = stSummary.live_routes || [];
 
-  const isEndpointFlowing = item => !!(running && item.endpoint.enabled && !item.all_down && liveEpById[item.endpoint.id]?.flowing);
-  const flowingEps = eps.filter(isEndpointFlowing);
-  const flowingDirectRoutes = running ? liveRoutes.filter(r => r.flowing && r.is_direct && epById[r.endpoint_id]) : [];
+  // Paths to highlight: in use right now ('live'), else the most recently used ('recent').
+  // Every "flowing" decision below derives from these filtered routes (disabled ports, deleted
+  // nodes and zero-speed routes of failed ports are already excluded).
+  const flowFocus = computeFlowFocus(stSummary, eps, nodeById, running);
+  const focusLive = running && flowFocus.mode === 'live';
+  const focusUsedState = flowFocus.mode === 'live' ? 'flowing' : (flowFocus.mode === 'recent' ? 'recent' : '');
+  const focusRecentAgo = flowFocus.mode === 'recent' ? fmtRelativeTime(flowFocus.lastAt) : '';
+  const focusEpIds = new Set(flowFocus.routes.map(r => r.epId));
+  const focusNodeColors = Object.create(null);
+  const focusNodeIdsByEp = Object.create(null);
+  const focusGroupIds = new Set();
+  flowFocus.routes.forEach(r => {
+    if (r.isDirect) return;
+    const col = epColorById[r.epId];
+    if (!focusNodeColors[r.nodeId]) focusNodeColors[r.nodeId] = [];
+    if (col && !focusNodeColors[r.nodeId].includes(col)) focusNodeColors[r.nodeId].push(col);
+    if (!focusNodeIdsByEp[r.epId]) focusNodeIdsByEp[r.epId] = new Set();
+    focusNodeIdsByEp[r.epId].add(r.nodeId);
+    const gid = nodeById[r.nodeId].node.group_id;
+    if (gid) focusGroupIds.add(gid);
+  });
+  const focusNodeIdsInGroup = gid => new Set(flowFocus.routes
+    .filter(r => !r.isDirect && nodeById[r.nodeId].node.group_id === gid)
+    .map(r => r.nodeId));
 
-  const flowingSourceEpsForNode = nid => {
-    if (!running) return [];
+  const isEndpointFlowing = item => !!(focusLive && focusEpIds.has(item.endpoint.id));
+  const flowingEps = eps.filter(isEndpointFlowing);
+  const flowingDirectRoutes = focusLive
+    ? liveRoutes.filter(r => r.flowing && r.is_direct && epById[r.endpoint_id] && focusEpIds.has(r.endpoint_id))
+    : [];
+  const focusSourceEpsForNode = nid => {
     const seen = new Set();
     const out = [];
-    liveRoutes.forEach(r => {
-      if (r.flowing && !r.is_direct && r.node_id === nid && epById[r.endpoint_id] && !seen.has(r.endpoint_id)) {
-        seen.add(r.endpoint_id);
-        out.push(epById[r.endpoint_id]);
+    flowFocus.routes.forEach(r => {
+      if (!r.isDirect && r.nodeId === nid && epById[r.epId] && !seen.has(r.epId)) {
+        seen.add(r.epId);
+        out.push(epById[r.epId]);
       }
     });
-    if (!out.length && liveNodeById[nid]?.flowing) {
-      (liveNodeById[nid].endpoint_ids || []).forEach(eid => {
-        if (epById[eid] && !seen.has(eid)) {
-          seen.add(eid);
-          out.push(epById[eid]);
-        }
-      });
-    }
     return out;
   };
+  // Multi-port overview only lists the used / recently used paths; with no usage record yet it
+  // keeps the full idle overview so a fresh setup is still visible.
+  const overviewFiltered = isOverviewMode && flowFocus.mode !== 'none';
+
+  // Ports whose live traffic currently leaves through this node.
+  const flowingSourceEpsForNode = nid => (focusLive ? focusSourceEpsForNode(nid) : []);
 
   const standbySourceEpsForNode = nid =>
     eps.filter(item => item.endpoint.enabled && !item.all_down && item.active_node_id === nid);
@@ -2276,9 +2300,16 @@ function renderPorts() {
   };
 
   if (isOverviewMode) {
-    const headSummary = flowingEps.length > 0
-      ? `${flowingEps.length} 个端口实时传输中 · ↓ ${fmtRate(stSummary.down_bps || 0)} · ↑ ${fmtRate(stSummary.up_bps || 0)}（点击任意端口可管理故障转移队列）`
-      : `共 ${eps.length} 个监听端口 · 任意端口有流量时将自动点亮对应端口与出口节点（点击端口可管理队列）`;
+    const hiddenCount = eps.length - focusEpIds.size;
+    const hiddenNote = hiddenCount > 0 ? ` · 其余 ${hiddenCount} 个端口未使用，可在下方端口列表点击查看` : '';
+    let headSummary;
+    if (flowFocus.mode === 'live') {
+      headSummary = `${focusEpIds.size} 个端口实时传输中 · ↓ ${fmtRate(stSummary.down_bps || 0)} · ↑ ${fmtRate(stSummary.up_bps || 0)}${hiddenNote}`;
+    } else if (flowFocus.mode === 'recent') {
+      headSummary = `当前无代理流量 · 显示最近使用的线路${focusRecentAgo ? `（${focusRecentAgo}）` : ''}${hiddenNote}`;
+    } else {
+      headSummary = `共 ${eps.length} 个监听端口 · 任意端口有流量时将自动点亮对应端口与出口节点（点击端口可管理队列）`;
+    }
     document.getElementById('flowHead').innerHTML = `
       <div class="flow-head-title">
         <span>实时流量拓扑</span>
@@ -2312,27 +2343,33 @@ function renderPorts() {
       ${targetSelectHtml}`;
   }
 
-  document.getElementById('flowEndpoints').innerHTML = eps.map(item => {
+  const shownEps = overviewFiltered ? eps.filter(item => focusEpIds.has(item.endpoint.id)) : eps;
+  document.getElementById('flowEndpoints').innerHTML = shownEps.map(item => {
     const ep = item.endpoint;
     const isSel = !isOverviewMode && focused && ep.id === focused.endpoint.id;
     const isLan = ep.listen === '0.0.0.0' || ep.listen === '::';
     const epFlow = liveEpById[ep.id];
-    const isFlowing = isEndpointFlowing(item);
+    const inFocus = focusEpIds.has(ep.id);
+    const isFlowing = isEndpointFlowing(item) || (running && inFocus && focusUsedState === 'flowing');
+    const isRecent = !isFlowing && inFocus && focusUsedState === 'recent';
     const epCol = epColorById[ep.id];
     const epBps = epFlow ? ((Number(epFlow.down_bps) || 0) + (Number(epFlow.up_bps) || 0)) : 0;
-    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (isFlowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn')));
-    const tags = [protoLabel(ep.protocol), isLan ? t('ports.lan') : t('ports.local'), ep.auth?.enabled ? t('ports.authOn') : ''].filter(Boolean).join(' · ');
+    const dCls = !ep.enabled ? '' : (item.listen_unavailable ? 'warn' : (item.all_down ? 'down' : (isFlowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn'))));
+    const tags = [protoLabel(ep.protocol), isLan ? t('ports.lan') : t('ports.local'), ep.auth?.enabled ? t('ports.authOn') : '', ep.enabled && item.listen_unavailable ? '等待监听' : ''].filter(Boolean).join(' · ');
 
     let liveBadgeHtml = '';
     if (isFlowing) {
-      liveBadgeHtml = `<span class="flow-ep-live-badge mono">${esc(fmtLiveFlowBadge(epFlow))}</span>`;
+      liveBadgeHtml = `<span class="flow-ep-live-badge mono">${esc(fmtLiveFlowBadge(epFlow || { flowing: true }))}</span>`;
+    } else if (isRecent) {
+      liveBadgeHtml = `<span class="flow-ep-live-badge is-recent"${focusRecentAgo ? ` title="${esc(`最近使用：${focusRecentAgo}`)}"` : ''}>最近使用</span>`;
     }
 
     return `
-      <div class="flow-ep-box ${isSel ? 'selected' : ''} ${isFlowing ? 'is-flowing' : ''} ${item.all_down ? 'all-down' : ''}"
+      <div class="flow-ep-box ${isSel ? 'selected' : ''} ${isFlowing ? 'is-flowing' : ''} ${isRecent ? 'is-recent' : ''} ${item.all_down ? 'all-down' : ''}"
            style="--ep-flow-col:${epCol}"
            data-focus-ep="${esc(ep.id)}"
            data-ep-flowing="${isFlowing ? '1' : '0'}"
+           data-ep-recent="${isRecent ? '1' : '0'}"
            data-ep-bps="${epBps}"
            data-ep-color="${epCol}"
            title="${esc(isSel && eps.length > 1 ? '再次点击返回全部端口实时视图' : '点击管理该端口的故障转移队列')}">
@@ -2348,16 +2385,22 @@ function renderPorts() {
       </div>`;
   }).join('');
 
-  const anyFlowing = running && flowingEps.length > 0;
+  const anyFlowing = running && (flowingEps.length > 0 || flowFocus.mode === 'live');
   const anyDown = eps.some(e => e.all_down);
+  const liveEpCount = Math.max(flowingEps.length, flowFocus.mode === 'live' ? focusEpIds.size : 0);
+  const firstLiveEp = flowingEps[0] || (flowFocus.mode === 'live' ? epById[flowFocus.routes[0].epId] : null);
   const hubAddrText = anyFlowing
     ? `↓ ${fmtRate(stSummary.down_bps || 0)} · ↑ ${fmtRate(stSummary.up_bps || 0)}`
-    : (focused ? `${fep.listen}:${fep.port}` : `${eps.filter(e => e.endpoint.enabled).length} 监听端口`);
+    : (flowFocus.mode === 'recent' && focusRecentAgo
+        ? focusRecentAgo
+        : (focused ? `${fep.listen}:${fep.port}` : `${eps.filter(e => e.endpoint.enabled).length} 监听端口`));
   const hubPillText = !running
     ? t('core.stopped')
     : (anyFlowing
-        ? (flowingEps.length > 1 ? `${flowingEps.length} 端口传输中` : `${flowingEps[0].endpoint.name} 传输中`)
-        : (focused && isGroupBound ? `分组 · ${focused.group_name}` : '空闲待命'));
+        ? (liveEpCount > 1 || !firstLiveEp ? `${liveEpCount} 端口传输中` : `${firstLiveEp.endpoint.name} 传输中`)
+        : (flowFocus.mode === 'recent'
+            ? '最近使用'
+            : (focused && isGroupBound ? `分组 · ${focused.group_name}` : '空闲待命')));
 
   document.getElementById('flowCenter').innerHTML = `
     <div class="flow-hub ${anyFlowing ? 'is-live' : ''}" id="flowHub">
@@ -2416,17 +2459,63 @@ function renderPorts() {
       </div>`;
   };
 
-  const renderOverviewNodeRowHtml = (nid, compactOther = false) => {
+  // Port chips for a used / recently used exit: only the ports on the highlighted paths.
+  const renderFocusPortTagsHtml = (nid, live) => {
+    const chips = focusSourceEpsForNode(nid).map(item => {
+      const col = epColorById[item.endpoint.id];
+      return live
+        ? `<span class="flow-port-tag is-live mono" style="--tag-col:${col}" data-focus-ep="${esc(item.endpoint.id)}" title="${esc(item.endpoint.name)} (:${item.endpoint.port}) 实时流量正经由此节点发出"><i class="flow-port-dot"></i>:${item.endpoint.port}</span>`
+        : `<span class="flow-port-tag mono" style="--tag-col:${col}" data-focus-ep="${esc(item.endpoint.id)}" title="${esc(item.endpoint.name)} (:${item.endpoint.port}) 最近经由此节点发出">:${item.endpoint.port}</span>`;
+    });
+    return chips.length ? `<span class="flow-port-tags">${chips.join('')}</span>` : '';
+  };
+
+  // Static direct-exit row for the most recently used paths (optionally only for some ports).
+  const renderRecentDirectRowHtml = onlyEpIds => {
+    if (flowFocus.mode !== 'recent') return '';
+    const directEps = [];
+    flowFocus.routes.forEach(r => {
+      if (!r.isDirect || !epById[r.epId] || (onlyEpIds && !onlyEpIds.has(r.epId))) return;
+      if (!directEps.includes(epById[r.epId])) directEps.push(epById[r.epId]);
+    });
+    if (!directEps.length) return '';
+    const cols = directEps.map(item => epColorById[item.endpoint.id]);
+    const tags = directEps.map(item => `<span class="flow-port-tag mono" style="--tag-col:${epColorById[item.endpoint.id]}" data-focus-ep="${esc(item.endpoint.id)}">:${item.endpoint.port}</span>`);
+    return `
+      <div class="flow-node-row flow-target-row is-recent is-direct-row"
+           style="--node-flow-col:${cols[0] || flowAccentColor(0)}"
+           data-flow-anchor="1"
+           data-flow-node="__direct__"
+           data-flow-state="recent"
+           data-node-flowing="0"
+           data-node-bps="0"
+           data-node-colors="${esc(cols.join(','))}"
+           title="命中中国大陆 / 局域网 / 白名单分流规则，直接由本机网络发出">
+        <div class="flow-node-left">
+          <span class="dot ok"></span>
+          <span class="node-flag">🌐</span>
+          <span class="flow-node-name">直连出口（DIRECT）</span>
+          <span class="flow-port-tags">${tags.join('')}</span>
+        </div>
+        <div class="flow-node-right">
+          <span class="flow-node-state mono">${esc(['最近使用', focusRecentAgo].filter(Boolean).join(' · '))}</span>
+        </div>
+      </div>`;
+  };
+
+  const renderOverviewNodeRowHtml = (nid, compactOther = false, used = '') => {
     const nr = nodeById[nid];
     if (!nr) return '';
     const nFlow = liveNodeById[nid];
     const liveSrc = flowingSourceEpsForNode(nid);
-    const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
+    const isFlowing = !!(running && (liveSrc.length > 0 || used === 'flowing'));
+    const isRecent = !isFlowing && used === 'recent';
     const standbySrc = standbySourceEpsForNode(nid);
     const isServing = standbySrc.length > 0;
     const isDown = nr.health.status === 'down';
     const nBps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
-    const cols = liveSrc.map(x => epColorById[x.endpoint.id]);
+    let cols = liveSrc.map(x => epColorById[x.endpoint.id]);
+    if (!cols.length && (isFlowing || isRecent)) cols = focusNodeColors[nid] || [];
     const primaryCol = cols[0] || flowAccentColor(0);
     const realMS = nr.health.latency_ms || 0;
     const realStr = realMS > 0 ? `${realMS} ms` : '';
@@ -2435,6 +2524,8 @@ function renderPorts() {
     if (isFlowing) {
       const rateBadge = fmtLiveFlowBadge(nFlow || { flowing: true });
       stateText = realStr ? `${rateBadge} · ${realStr}` : rateBadge;
+    } else if (isRecent) {
+      stateText = ['最近使用', focusRecentAgo, realStr].filter(Boolean).join(' · ');
     } else if (isServing) {
       stateText = realStr ? `${t('ports.serving')} · ${realStr}` : t('ports.serving');
     } else if (isDown) {
@@ -2445,12 +2536,13 @@ function renderPorts() {
 
     const leadDot = isFlowing
       ? 'dot ok pulse-ok'
-      : (isServing ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring'));
-    const focusTargetEp = (liveSrc[0] || standbySrc[0] || eps.find(e => (e.effective_node_ids || e.endpoint.node_ids || []).includes(nid)));
-    const flowStateAttr = isFlowing ? 'flowing' : (isServing ? 'active' : (isDown ? 'down' : 'idle'));
+      : (isRecent ? 'dot ok' : (isServing ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring')));
+    const focusTargetEp = (liveSrc[0] || focusSourceEpsForNode(nid)[0] || standbySrc[0] || eps.find(e => (e.effective_node_ids || e.endpoint.node_ids || []).includes(nid)));
+    const flowStateAttr = isFlowing ? 'flowing' : (isRecent ? 'recent' : (isServing ? 'active' : (isDown ? 'down' : 'idle')));
+    const portTagsHtml = used ? renderFocusPortTagsHtml(nid, isFlowing) : renderPortTagsHtml(nid, !compactOther);
 
     return `
-      <div class="flow-node-row flow-target-row ${isFlowing ? 'is-flowing' : ''} ${isServing ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
+      <div class="flow-node-row flow-target-row ${isFlowing ? 'is-flowing' : ''} ${isRecent ? 'is-recent' : ''} ${isServing && !isRecent ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
            style="--node-flow-col:${primaryCol}"
            ${focusTargetEp ? `data-overview-focus-ep="${esc(focusTargetEp.endpoint.id)}"` : ''}
            data-flow-anchor="1"
@@ -2464,7 +2556,7 @@ function renderPorts() {
           <span class="${leadDot}"></span>
           ${nodeFlagHtml(nr.health, '', nr.node.country_code)}
           <span class="flow-node-name">${esc(nr.node.name)}</span>
-          ${renderPortTagsHtml(nid, !compactOther)}
+          ${portTagsHtml}
           <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
         </div>
         <div class="flow-node-right">
@@ -2473,18 +2565,24 @@ function renderPorts() {
       </div>`;
   };
 
-  const renderQueueNodeRowHtml = (nid, idx, totalLen, targetItem, isGrpQueue) => {
+  // opts.used: 'flowing' | 'recent' marks the node on a highlighted path;
+  // opts.anchorUsedOnly: draw a line only to used / flowing rows (other queue rows stay unlinked).
+  const renderQueueNodeRowHtml = (nid, idx, totalLen, targetItem, isGrpQueue, opts = {}) => {
     const nr = nodeById[nid];
     if (!nr) return '';
+    const used = opts.used || '';
     const tep = targetItem.endpoint;
     const isActive = targetItem.active_node_id === nid && !targetItem.all_down;
     const isDown = nr.health.status === 'down';
     const nFlow = liveNodeById[nid];
     const liveSrc = flowingSourceEpsForNode(nid);
-    const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
+    const isFlowing = !!(running && (liveSrc.length > 0 || used === 'flowing'));
+    const isRecent = !isFlowing && used === 'recent';
     const nBps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
-    const cols = liveSrc.map(x => epColorById[x.endpoint.id]);
+    let cols = liveSrc.map(x => epColorById[x.endpoint.id]);
+    if (!cols.length && (isFlowing || isRecent)) cols = focusNodeColors[nid] || [epColorById[tep.id]];
     const primaryCol = cols[0] || epColorById[tep.id] || flowAccentColor(0);
+    const hasAnchor = !opts.anchorUsedOnly || isFlowing || isRecent;
 
     const realMS = nr.health.latency_ms || 0;
     const realStr = realMS > 0 ? `${realMS} ms` : '';
@@ -2492,6 +2590,8 @@ function renderPorts() {
     if (isFlowing) {
       const rateBadge = fmtLiveFlowBadge(nFlow || { flowing: true });
       stateText = realStr ? `${rateBadge} · ${realStr}` : rateBadge;
+    } else if (isRecent) {
+      stateText = ['最近使用', focusRecentAgo, realStr].filter(Boolean).join(' · ');
     } else if (isActive) {
       stateText = realStr ? `${t('ports.serving')} · ${realStr}` : t('ports.serving');
     } else if (isDown) {
@@ -2501,7 +2601,7 @@ function renderPorts() {
     }
     const leadDot = isFlowing
       ? 'dot ok pulse-ok'
-      : (isActive ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring'));
+      : (isRecent ? 'dot ok' : (isActive ? (running ? 'dot ok' : 'dot ink') : (isDown ? 'dot down' : 'dot ring')));
     const opsHtml = isGrpQueue
       ? `
         ${idx > 0 ? `<button class="chip-op" data-move-group="${esc(tep.group_id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移分组内优先级">↑</button>` : ''}
@@ -2510,11 +2610,11 @@ function renderPorts() {
         ${idx > 0 ? `<button class="chip-op" data-move-ep="${esc(tep.id)}" data-move-idx="${idx}" data-move-dir="-1" title="上移优先级">↑</button>` : ''}
         ${idx < totalLen - 1 ? `<button class="chip-op" data-move-ep="${esc(tep.id)}" data-move-idx="${idx}" data-move-dir="1" title="下移优先级">↓</button>` : ''}
         <button class="chip-op" data-unbind-ep="${esc(tep.id)}" data-unbind-node="${esc(nid)}" title="解绑该节点">×</button>`;
-    const flowStateAttr = isFlowing ? 'flowing' : (isActive ? 'active' : (isDown ? 'down' : 'idle'));
+    const flowStateAttr = isFlowing ? 'flowing' : (isRecent ? 'recent' : (isActive ? 'active' : (isDown ? 'down' : 'idle')));
     return `
-      <div class="flow-node-row flow-target-row ${isFlowing ? 'is-flowing' : ''} ${isActive ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
+      <div class="flow-node-row flow-target-row ${isFlowing ? 'is-flowing' : ''} ${isRecent ? 'is-recent' : ''} ${isActive && !isRecent ? 'is-active' : ''} ${isDown ? 'is-down' : ''}"
            style="--node-flow-col:${primaryCol}"
-           data-flow-anchor="1"
+           ${hasAnchor ? 'data-flow-anchor="1"' : ''}
            data-select-ep="${esc(tep.id)}"
            data-select-node="${esc(nid)}"
            data-flow-node="${esc(nid)}"
@@ -2528,7 +2628,7 @@ function renderPorts() {
           <span class="flow-node-rank mono">#${idx + 1}</span>
           ${nodeFlagHtml(nr.health, '', nr.node.country_code)}
           <span class="flow-node-name">${esc(nr.node.name)}</span>
-          ${isFlowing ? renderPortTagsHtml(nid, false) : ''}
+          ${isFlowing ? renderPortTagsHtml(nid, false) : (isRecent ? renderFocusPortTagsHtml(nid, false) : '')}
           <span class="flow-node-host mono">${esc(nr.node.server)}:${nr.node.port}</span>
         </div>
         <div class="flow-node-right">
@@ -2540,10 +2640,16 @@ function renderPorts() {
 
   // Collapsible group block renderer: collapsed by default (flow lines attach to the group row);
   // manually expanded to reveal all nodes inside the group for viewing and manual switching.
-  const renderFlowGroupBlockHtml = (gid, gname, expandKey, boundEps, showStandbyTags = true) => {
+  // opts.autoExpand: the group is on a used / recently used path → expanded unless the user collapsed it;
+  // opts.usedNodeIds + opts.used ('flowing' | 'recent'): the concrete member nodes on that path, which
+  // receive the (animated or static) line instead of the group row or the other members.
+  const renderFlowGroupBlockHtml = (gid, gname, expandKey, boundEps, showStandbyTags = true, opts = {}) => {
     const memberIds = nodes.filter(nr => nr.node.group_id === gid).map(nr => nr.node.id);
     const memberSet = new Set(memberIds);
-    const isExpanded = expandedFlowGroups.has(expandKey);
+    const usedNodeIds = new Set(Array.from(opts.usedNodeIds || []).filter(id => memberSet.has(id)));
+    const used = usedNodeIds.size > 0 ? (opts.used || '') : '';
+    flowGroupKeyGid.set(expandKey, gid);
+    const isExpanded = expandedFlowGroups.has(expandKey) || (!!opts.autoExpand && !collapsedFlowGroups.has(expandKey));
 
     let chosenEp = boundEps.find(e => e.endpoint.id === overviewGroupTargetEp[gid]);
     if (!chosenEp) {
@@ -2554,37 +2660,49 @@ function renderPorts() {
     let groupDown = 0;
     let groupConns = 0;
     const liveSrcMap = new Map();
-    const nodeBpsInGroup = {};
-    if (running) {
-      liveRoutes.forEach(r => {
-        if (!r.flowing || r.is_direct || !r.node_id || !memberSet.has(r.node_id) || !epById[r.endpoint_id]) return;
-        const up = Number(r.up_bps) || 0;
-        const dn = Number(r.down_bps) || 0;
-        groupUp += up;
-        groupDown += dn;
-        groupConns += Number(r.active_connections) || 0;
-        nodeBpsInGroup[r.node_id] = (nodeBpsInGroup[r.node_id] || 0) + up + dn;
-        liveSrcMap.set(r.endpoint_id, epById[r.endpoint_id]);
+    const nodeBpsInGroup = Object.create(null);
+    if (focusLive) {
+      // Sources are the ports whose shown routes actually reach a member of this group — not every
+      // port bound to it (a bound port may be going direct while another port uses the group).
+      flowFocus.routes.forEach(r => {
+        if (r.isDirect || !memberSet.has(r.nodeId) || !epById[r.epId]) return;
+        nodeBpsInGroup[r.nodeId] = (nodeBpsInGroup[r.nodeId] || 0) + r.bps;
+        liveSrcMap.set(r.epId, epById[r.epId]);
       });
-      boundEps.forEach(item => {
-        const ef = liveEpById[item.endpoint.id];
-        if (ef && ef.flowing && !ef.direct_active && !item.all_down && !liveSrcMap.has(item.endpoint.id)) {
-          liveSrcMap.set(item.endpoint.id, item);
-          groupUp += Number(ef.up_bps) || 0;
-          groupDown += Number(ef.down_bps) || 0;
-          groupConns += Number(ef.active_connections) || 0;
-        }
+      const routedEps = new Set();
+      liveRoutes.forEach(r => {
+        if (!r.flowing || r.is_direct || !r.node_id || !memberSet.has(r.node_id) || !liveSrcMap.has(r.endpoint_id)) return;
+        groupUp += Number(r.up_bps) || 0;
+        groupDown += Number(r.down_bps) || 0;
+        groupConns += Number(r.active_connections) || 0;
+        routedEps.add(r.endpoint_id);
+      });
+      // Routes resolved from the port-level fallback have no per-route numbers; use the port's.
+      liveSrcMap.forEach((item, epId) => {
+        if (routedEps.has(epId)) return;
+        const ef = liveEpById[epId];
+        if (!ef) return;
+        groupUp += Number(ef.up_bps) || 0;
+        groupDown += Number(ef.down_bps) || 0;
+        groupConns += Number(ef.active_connections) || 0;
       });
     }
-
     const liveSrcEps = Array.from(liveSrcMap.values());
     const liveSrcIdSet = new Set(liveSrcEps.map(x => x.endpoint.id));
     const isGroupFlowing = !!(running && liveSrcEps.length > 0);
+    const isGroupRecent = !isGroupFlowing && used === 'recent';
     const isGroupActive = boundEps.some(e => e.endpoint.enabled && !e.all_down && e.active_node_id);
     const onlineCnt = memberIds.filter(id => nodeById[id]?.health?.status === 'healthy').length;
     const isGroupDown = boundEps.every(e => e.all_down) || (memberIds.length > 0 && memberIds.every(id => nodeById[id]?.health?.status === 'down'));
     const groupBps = groupUp + groupDown;
-    const cols = liveSrcEps.map(x => epColorById[x.endpoint.id]);
+    let cols = liveSrcEps.map(x => epColorById[x.endpoint.id]);
+    if (isGroupRecent) {
+      cols = [];
+      flowFocus.routes.forEach(r => {
+        const col = epColorById[r.epId];
+        if (!r.isDirect && memberSet.has(r.nodeId) && col && !cols.includes(col)) cols.push(col);
+      });
+    }
     const primaryCol = cols[0] || (chosenEp ? epColorById[chosenEp.endpoint.id] : flowAccentColor(0));
 
     // Representative current exit node for the collapsed summary
@@ -2596,6 +2714,9 @@ function renderPorts() {
         repNodeId = nid;
       }
     });
+    if (!repNodeId && usedNodeIds.size > 0) {
+      repNodeId = memberIds.find(id => usedNodeIds.has(id)) || '';
+    }
     if (!repNodeId && chosenEp && chosenEp.active_node_id && nodeById[chosenEp.active_node_id]) {
       repNodeId = chosenEp.active_node_id;
     }
@@ -2611,6 +2732,8 @@ function renderPorts() {
     if (isGroupFlowing) {
       const rateTxt = fmtLiveFlowBadge({ flowing: true, down_bps: groupDown, up_bps: groupUp, active_connections: groupConns });
       stateText = repLatStr ? `${rateTxt} · ${repLatStr}` : rateTxt;
+    } else if (isGroupRecent) {
+      stateText = ['最近使用', focusRecentAgo, repLatStr].filter(Boolean).join(' · ');
     } else if (isGroupActive) {
       stateText = repLatStr ? `${t('ports.serving')} · ${repLatStr}` : t('ports.serving');
     } else if (isGroupDown) {
@@ -2621,8 +2744,8 @@ function renderPorts() {
 
     const leadDot = isGroupFlowing
       ? 'dot ok pulse-ok'
-      : (isGroupActive ? (running ? 'dot ok' : 'dot ink') : (isGroupDown ? 'dot down' : 'dot ring'));
-    const flowStateAttr = isGroupFlowing ? 'flowing' : (isGroupActive ? 'active' : (isGroupDown ? 'down' : 'idle'));
+      : (isGroupRecent ? 'dot ok' : (isGroupActive ? (running ? 'dot ok' : 'dot ink') : (isGroupDown ? 'dot down' : 'dot ring')));
+    const flowStateAttr = isGroupFlowing ? 'flowing' : (isGroupRecent ? 'recent' : (isGroupActive ? 'active' : (isGroupDown ? 'down' : 'idle')));
 
     const portChips = liveSrcEps.map(item => {
       const col = epColorById[item.endpoint.id];
@@ -2637,7 +2760,7 @@ function renderPorts() {
     const portTagsHtml = portChips.length ? `<span class="flow-port-tags">${portChips.join('')}</span>` : '';
 
     const curNodeSummaryHtml = repNr
-      ? `<span class="flow-group-cur" title="当前出口节点：${esc(repNr.node.name)}">→ ${nodeFlagHtml(repNr.health, 'xs', repNr.node.country_code)}<span>${esc(repNr.node.name)}</span></span>`
+      ? `<span class="flow-group-cur" title="${isGroupRecent ? '最近使用的出口节点' : '当前出口节点'}：${esc(repNr.node.name)}">→ ${nodeFlagHtml(repNr.health, 'xs', repNr.node.country_code)}<span>${esc(repNr.node.name)}</span></span>`
       : '';
 
     const anchorAttrs = isExpanded
@@ -2656,7 +2779,10 @@ function renderPorts() {
            </div>`
         : '';
       const rows = memberIds.length
-        ? memberIds.map((nid, idx) => renderQueueNodeRowHtml(nid, idx, memberIds.length, chosenEp, true)).join('')
+        ? memberIds.map((nid, idx) => renderQueueNodeRowHtml(nid, idx, memberIds.length, chosenEp, true, {
+            anchorUsedOnly: usedNodeIds.size > 0,
+            used: usedNodeIds.has(nid) ? used : ''
+          })).join('')
         : `<div class="empty">分组「${esc(gname)}」内暂无节点，请前往「节点」页将节点归入该分组</div>`;
       childrenHtml = `
         <div class="flow-group-children">
@@ -2671,7 +2797,7 @@ function renderPorts() {
 
     const html = `
       <div class="flow-group-wrap ${isExpanded ? 'is-expanded' : ''}" data-flow-group-wrap="${esc(gid)}">
-        <div class="flow-group-row ${!isExpanded ? 'flow-target-row' : ''} ${isGroupFlowing ? 'is-flowing' : ''} ${isGroupActive ? 'is-active' : ''} ${isGroupDown ? 'is-down' : ''}"
+        <div class="flow-group-row ${!isExpanded ? 'flow-target-row' : ''} ${isGroupFlowing ? 'is-flowing' : ''} ${isGroupRecent ? 'is-recent' : ''} ${isGroupActive && !isGroupRecent ? 'is-active' : ''} ${isGroupDown ? 'is-down' : ''}"
              style="--node-flow-col:${primaryCol}"
              data-toggle-flow-group="${esc(expandKey)}"
              ${anchorAttrs}
@@ -2698,15 +2824,74 @@ function renderPorts() {
     return {
       html,
       flowing: isGroupFlowing,
+      recent: isGroupRecent,
       bps: groupBps,
       active: isGroupActive,
       down: isGroupDown
     };
   };
 
-  if (isOverviewMode) {
-    // Group-bound endpoints aggregate into collapsible group rows by default;
-    // manual-queue endpoints display individual nodes as before.
+  if (overviewFiltered) {
+    // Only the used (or most recently used) paths. A group-bound port expands its group and the line
+    // points at the concrete member node carrying the traffic; manual-queue ports show the used node.
+    const usedGroups = new Map();
+    const groupOfUsedNode = Object.create(null);
+    const standaloneIds = [];
+    let usesDirect = false;
+    flowFocus.routes.forEach(r => {
+      const item = epById[r.epId];
+      if (!item) return;
+      if (r.isDirect) {
+        usesDirect = true;
+        return;
+      }
+      const gid = item.endpoint.group_id;
+      if (gid && item.group_name && nodeById[r.nodeId]?.node.group_id === gid) {
+        if (!usedGroups.has(gid)) usedGroups.set(gid, { name: item.group_name, eps: [], nodeIds: new Set() });
+        const g = usedGroups.get(gid);
+        if (!g.eps.includes(item)) g.eps.push(item);
+        g.nodeIds.add(r.nodeId);
+        groupOfUsedNode[r.nodeId] = gid;
+      } else if (!standaloneIds.includes(r.nodeId)) {
+        standaloneIds.push(r.nodeId);
+      }
+    });
+
+    const entries = [];
+    usedGroups.forEach((g, gid) => {
+      entries.push(renderFlowGroupBlockHtml(gid, g.name, `overview:${gid}`, g.eps, true, {
+        autoExpand: true,
+        usedNodeIds: g.nodeIds,
+        used: focusUsedState
+      }));
+    });
+    // A node shared with a manual-queue port gets its own row unless its group block is expanded
+    // (then the member row already carries the line).
+    const groupBlockExpanded = gid => expandedFlowGroups.has(`overview:${gid}`) || !collapsedFlowGroups.has(`overview:${gid}`);
+    standaloneIds.filter(nid => !(groupOfUsedNode[nid] && groupBlockExpanded(groupOfUsedNode[nid]))).forEach(nid => {
+      const nFlow = liveNodeById[nid];
+      entries.push({
+        html: renderOverviewNodeRowHtml(nid, false, focusUsedState),
+        flowing: focusUsedState === 'flowing',
+        bps: nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0
+      });
+    });
+    if (flowFocus.mode === 'live') {
+      entries.sort((a, b) => (b.bps || 0) - (a.bps || 0));
+    }
+
+    let directHtml = '';
+    if (usesDirect) {
+      if (flowFocus.mode === 'live') {
+        directHtml = renderLiveDirectRowHtml();
+      } else {
+        directHtml = renderRecentDirectRowHtml(null);
+      }
+    }
+    document.getElementById('flowNodes').innerHTML = entries.map(x => x.html).join('') + directHtml;
+  } else if (isOverviewMode) {
+    // No usage record yet: full idle overview. Group-bound endpoints aggregate into collapsible
+    // group rows; manual-queue endpoints display individual nodes.
     const epsByGroupId = new Map();
     const coveredNodeIds = new Set();
     eps.forEach(item => {
@@ -2741,16 +2926,10 @@ function renderPorts() {
         });
       }
     });
-    (stSummary.live_nodes || []).forEach(n => {
-      if (n.flowing && nodeById[n.node_id] && !coveredNodeIds.has(n.node_id)) {
-        standaloneNodeSet.add(n.node_id);
-      }
-    });
-
     standaloneNodeSet.forEach(nid => {
       const nFlow = liveNodeById[nid];
       const liveSrc = flowingSourceEpsForNode(nid);
-      const isFlowing = !!(running && ((nFlow && nFlow.flowing) || liveSrc.length > 0));
+      const isFlowing = !!(running && liveSrc.length > 0);
       const bps = nFlow ? ((Number(nFlow.down_bps) || 0) + (Number(nFlow.up_bps) || 0)) : 0;
       const active = standbySourceEpsForNode(nid).length > 0;
       const down = nodeById[nid]?.health?.status === 'down';
@@ -2775,46 +2954,67 @@ function renderPorts() {
     document.getElementById('flowNodes').innerHTML = rowsHtml || `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
   } else {
     // Focused single-port queue view (still animating live traffic across ALL flowing ports & nodes!)
-    const boundSet = new Set(boundIds);
     let primaryHtml = '';
+    // When the queue carries a used / recently used path (by this or another port), expand the
+    // group and link only the used members.
+    const fepUsedNodes = focusNodeIdsByEp[fep.id] || new Set();
+    let queueIds = boundIds;
     if (isGroupBound) {
-      const grpBlk = renderFlowGroupBlockHtml(fep.group_id, focused.group_name, `focus:${fep.id}:${fep.group_id}`, [focused], false);
+      queueIds = nodes.filter(nr => nr.node.group_id === fep.group_id).map(nr => nr.node.id);
+      const usedInGroup = focusNodeIdsInGroup(fep.group_id);
+      const grpBlk = renderFlowGroupBlockHtml(fep.group_id, focused.group_name, `focus:${fep.id}:${fep.group_id}`, [focused], false,
+        usedInGroup.size > 0 ? { autoExpand: true, usedNodeIds: usedInGroup, used: focusUsedState } : {});
       primaryHtml = grpBlk.html;
     } else {
-      const nodeRowsHtml = boundIds.map((nid, idx) => renderQueueNodeRowHtml(nid, idx, boundIds.length, focused, false)).join('');
+      const usedInQueue = new Set(boundIds.filter(nid => focusNodeColors[nid]));
+      const nodeRowsHtml = boundIds.map((nid, idx) => renderQueueNodeRowHtml(nid, idx, boundIds.length, focused, false,
+        usedInQueue.size > 0 ? { anchorUsedOnly: true, used: usedInQueue.has(nid) ? focusUsedState : '' } : {})).join('');
       const emptyNodesHtml = `<div class="empty">${esc(t('ports.noNodes'))}</div>`;
       primaryHtml = nodeRowsHtml || emptyNodesHtml;
     }
+    // Exits this port used that are no longer in its queue (node moved out of the group or unbound).
+    const queueIdSet = new Set(queueIds);
+    primaryHtml += Array.from(fepUsedNodes)
+      .filter(nid => !queueIdSet.has(nid))
+      .map(nid => renderOverviewNodeRowHtml(nid, true, focusUsedState))
+      .join('');
+    primaryHtml += renderRecentDirectRowHtml(new Set([fep.id]));
 
-    // Show any OTHER ports' actively flowing exits right below (group-bound ports collapse to group rows too).
+    // Other ports' live exits right below; their groups expand onto the node actually in use.
     const otherGroupMap = new Map();
-    const otherCoveredNodes = new Set(boundSet);
-    if (running) {
-      flowingEps.forEach(item => {
-        if (item.endpoint.id === fep.id) return;
+    const extraFlowNodeIds = [];
+    const shownNodeIds = new Set([...queueIds, ...fepUsedNodes]);
+    if (focusLive) {
+      flowFocus.routes.forEach(r => {
+        // A node already shown above (this port's queue / used exits) keeps its single line anchor;
+        // its row lists every port flowing through it.
+        if (r.epId === fep.id || r.isDirect || shownNodeIds.has(r.nodeId)) return;
+        const item = epById[r.epId];
         const gid = item.endpoint.group_id;
-        if (gid && item.group_name && gid !== fep.group_id) {
-          if (!otherGroupMap.has(gid)) {
-            otherGroupMap.set(gid, { name: item.group_name, eps: [] });
-          }
-          otherGroupMap.get(gid).eps.push(item);
-          nodes.forEach(nr => {
-            if (nr.node.group_id === gid) otherCoveredNodes.add(nr.node.id);
-          });
+        if (gid && item.group_name && gid !== fep.group_id && nodeById[r.nodeId].node.group_id === gid) {
+          if (!otherGroupMap.has(gid)) otherGroupMap.set(gid, { name: item.group_name, eps: [], nodeIds: new Set() });
+          const g = otherGroupMap.get(gid);
+          if (!g.eps.includes(item)) g.eps.push(item);
+          g.nodeIds.add(r.nodeId);
+        } else if (!shownNodeIds.has(r.nodeId) && !extraFlowNodeIds.includes(r.nodeId)) {
+          extraFlowNodeIds.push(r.nodeId);
         }
       });
     }
+    otherGroupMap.forEach(g => g.nodeIds.forEach(nid => {
+      const i = extraFlowNodeIds.indexOf(nid);
+      if (i >= 0) extraFlowNodeIds.splice(i, 1);
+    }));
     const extraGroupHtml = Array.from(otherGroupMap.entries())
-      .map(([gid, gInfo]) => renderFlowGroupBlockHtml(gid, gInfo.name, `extra:${gid}`, gInfo.eps, true).html)
+      .map(([gid, gInfo]) => renderFlowGroupBlockHtml(gid, gInfo.name, `extra:${gid}`, gInfo.eps, true, {
+        autoExpand: true,
+        usedNodeIds: gInfo.nodeIds,
+        used: 'flowing'
+      }).html)
       .join('');
-    const extraFlowNodeIds = running
-      ? (stSummary.live_nodes || [])
-          .filter(n => n.flowing && nodeById[n.node_id] && !otherCoveredNodes.has(n.node_id))
-          .map(n => n.node_id)
-      : [];
     const directRowHtml = renderLiveDirectRowHtml();
     const extraFlowHtml = (extraGroupHtml || extraFlowNodeIds.length > 0 || directRowHtml)
-      ? `<div class="flow-other-divider">实时活跃出口</div>${extraGroupHtml}${extraFlowNodeIds.map(id => renderOverviewNodeRowHtml(id, true)).join('')}${directRowHtml}`
+      ? `<div class="flow-other-divider">实时活跃出口</div>${extraGroupHtml}${extraFlowNodeIds.map(id => renderOverviewNodeRowHtml(id, true, 'flowing')).join('')}${directRowHtml}`
       : '';
 
     let flowNodesFooter = '';
@@ -2831,21 +3031,26 @@ function renderPorts() {
 
     document.getElementById('flowNodes').innerHTML = primaryHtml + extraFlowHtml + flowNodesFooter;
   }
+  // A manual collapse only sticks while the group stays on a highlighted path (in any view).
+  Array.from(collapsedFlowGroups).forEach(key => {
+    if (!focusGroupIds.has(flowGroupKeyGid.get(key))) collapsedFlowGroups.delete(key);
+  });
 
   let leadHtml = '';
   if (anyFlowing) {
     const segs = [];
     flowingEps.forEach(item => {
       const ep = item.endpoint;
-      const ef = liveEpById[ep.id];
+      const ef = liveEpById[ep.id] || { flowing: true };
       const rate = fmtLiveFlowBadge(ef);
-      const activeNids = (ef.active_nodes || []).filter(id => !!nodeById[id]);
+      const epRoutes = flowFocus.routes.filter(r => r.epId === ep.id);
+      const activeNids = epRoutes.filter(r => !r.isDirect).map(r => r.nodeId);
       if (activeNids.length > 0) {
         const nr = nodeById[activeNids[0]];
         const flHtml = nodeFlagHtml(nr.health, 'sm inline', nr.node.country_code);
         const extra = activeNids.length > 1 ? ` 等 ${activeNids.length} 节点` : '';
         segs.push(`${esc(`${ep.name} (:${ep.port}) → `)}${flHtml}${esc(`${nr.node.name}${extra}`)} <span class="mono muted">(${esc(rate)})</span>`);
-      } else if (ef.direct_active) {
+      } else if (epRoutes.some(r => r.isDirect)) {
         segs.push(`${esc(`${ep.name} (:${ep.port}) → 直连出口`)} <span class="mono muted">(${esc(rate)})</span>`);
       } else if (item.active_node_id && nodeById[item.active_node_id]) {
         const nr = nodeById[item.active_node_id];
@@ -2854,6 +3059,21 @@ function renderPorts() {
       }
     });
     leadHtml = `实时流量：${segs.join(' · ')}`;
+  } else if (flowFocus.mode === 'recent' && (!focused || focusEpIds.has(fep.id))) {
+    const segs = [];
+    const epOrderIds = [];
+    flowFocus.routes.forEach(r => { if (!epOrderIds.includes(r.epId)) epOrderIds.push(r.epId); });
+    epOrderIds.forEach(epId => {
+      const item = epById[epId];
+      if (!item) return;
+      const outs = flowFocus.routes.filter(r => r.epId === epId).map(r => {
+        if (r.isDirect) return esc('直连出口');
+        const nr = nodeById[r.nodeId];
+        return `${nodeFlagHtml(nr.health, 'sm inline', nr.node.country_code)}${esc(nr.node.name)}`;
+      });
+      segs.push(`${esc(`${item.endpoint.name} (:${item.endpoint.port}) → `)}${outs.join('、')}`);
+    });
+    leadHtml = `${esc(`最近使用${focusRecentAgo ? `（${focusRecentAgo}）` : ''}：`)}${segs.join(' · ')}`;
   } else if (focused) {
     const activeNr = focused.active_node_id ? nodeById[focused.active_node_id] : null;
     leadHtml = esc(isGroupBound ? `分组「${focused.group_name}」暂无可用节点` : t('ports.noNodes'));
@@ -2924,7 +3144,7 @@ function renderPorts() {
     const protoIcon = ep.protocol === 'http' ? 'HTTP' : (ep.protocol === 'socks5' ? 'S5' : '混合');
     const epFlow = liveEpById[ep.id];
     const isFlowing = isEndpointFlowing(item);
-    const dCls = !ep.enabled ? '' : (item.all_down ? 'down' : (isFlowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn')));
+    const dCls = !ep.enabled ? '' : (item.listen_unavailable ? 'warn' : (item.all_down ? 'down' : (isFlowing ? 'ok pulse-ok' : (item.active_node_id ? 'ok' : 'warn'))));
     const activeNrForEp = item.active_node_id ? nodeById[item.active_node_id] : null;
     const epNodeCC = activeNrForEp ? normalizeCountryCodeClient(activeNrForEp.health.country_code || activeNrForEp.node.country_code) : '';
     const activeFlagHtml = activeNrForEp && (epNodeCC || activeNrForEp.health.country_flag)
@@ -2951,10 +3171,11 @@ function renderPorts() {
             <div class="row-title">
               <span class="mono">${esc(ep.listen)}:${ep.port}</span>
               <span>${esc(ep.name)}</span>
-              ${isFlowing ? `<span class="pill-badge ok mono">${esc(fmtLiveFlowBadge(epFlow))}</span>` : ''}
+              ${isFlowing ? `<span class="pill-badge ok mono">${esc(fmtLiveFlowBadge(epFlow || { flowing: true }))}</span>` : ''}
               ${item.group_name ? `<span class="pill-badge group-badge">分组 · ${esc(item.group_name)}</span>` : ''}
               ${ep.auth?.enabled ? `<span class="pill-badge ok">${esc(t('ports.authOn'))}</span>` : ''}
               ${item.all_down ? `<span class="pill-badge down">${esc(t('ports.allDown'))}</span>` : ''}
+              ${ep.enabled && item.listen_unavailable ? `<span class="pill-badge warn" title="监听地址尚未出现在本机网卡上（例如 Docker 网桥还没创建），地址出现后会自动开始监听">等待监听</span>` : ''}
             </div>
             <div class="row-sub">
               <span>${subPartsHtml}</span>
@@ -3084,7 +3305,7 @@ function drawFlowLines(force = false) {
     ...epBoxes.map(el => {
       const r = el.getBoundingClientRect();
       const tier = flowSpeedTier(el.dataset.epBps);
-      return `e:${el.dataset.focusEp}:${Math.round(r.top - sRect.top)}:${el.dataset.epFlowing || 0}:${tier}:${el.dataset.epColor || ''}:${el.classList.contains('selected') ? 1 : 0}:${el.classList.contains('all-down') ? 1 : 0}`;
+      return `e:${el.dataset.focusEp}:${Math.round(r.top - sRect.top)}:${el.dataset.epFlowing || 0}:${el.dataset.epRecent || 0}:${tier}:${el.dataset.epColor || ''}:${el.classList.contains('selected') ? 1 : 0}:${el.classList.contains('all-down') ? 1 : 0}`;
     }),
     ...nodeRows.map(el => {
       const r = el.getBoundingClientRect();
@@ -3144,7 +3365,8 @@ function drawFlowLines(force = false) {
     const tier = flowSpeedTier(el.dataset.epBps);
     const d = curveD(x1, y1, hubL.x, hubL.y);
 
-    if (running && flowing && !down) {
+    // A port whose proxy nodes are all down can still be carrying live direct traffic.
+    if (running && flowing) {
       const p = tierParams(tier);
       els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="4.5" class="flow-line-glow" stroke-linecap="round"/>`);
       els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.9" stroke-dasharray="5 4" class="flow-line-moving-in" stroke-linecap="round"/>`);
@@ -3153,6 +3375,10 @@ function drawFlowLines(force = false) {
       els.push(`<circle cx="${hubL.x.toFixed(1)}" cy="${hubL.y.toFixed(1)}" r="2.8" fill="${col}"/>`);
     } else if (down) {
       els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.35" stroke-dasharray="3 4" stroke-linecap="round"/>`);
+    } else if (el.dataset.epRecent === '1' || (flowing && !running)) {
+      // Most recently used path: keep it visible in the port colour, without any motion.
+      els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.8" opacity="0.6" stroke-linecap="round"/>`);
+      els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.4" fill="${col}" opacity="0.75"/>`);
     } else if (selected) {
       els.push(`<path d="${d}" fill="none" stroke="${cActive}" stroke-width="1.45" opacity="0.65" stroke-linecap="round"/>`);
     } else {
@@ -3178,6 +3404,9 @@ function drawFlowLines(force = false) {
       els.push(animatedPackets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
       els.push(`<circle cx="${hubR.x.toFixed(1)}" cy="${hubR.y.toFixed(1)}" r="2.9" fill="${primaryCol}"/>`);
       els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.9" fill="${primaryCol}"/>`);
+    } else if (stState === 'recent' || (flowing && !running)) {
+      els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="1.8" opacity="0.6" stroke-linecap="round"/>`);
+      els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.4" fill="${primaryCol}" opacity="0.75"/>`);
     } else if (stState === 'active') {
       if (running) {
         els.push(`<path d="${d}" fill="none" stroke="${cOk}" stroke-width="1.5" opacity="0.48" stroke-linecap="round"/>`);
@@ -3290,6 +3519,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
         <div class="row-main" data-edit-node="${esc(n.id)}">
           <div class="row-title">
             <span>${esc(n.name)}</span>
+            ${n.enabled === false ? `<span class="pill-badge warn" title="该节点已停用，点击节点名称在编辑窗口中重新启用">已停用</span>` : ''}
             ${boundPorts}
           </div>
           <div class="row-sub mono" title="${esc(subTooltip)}">${esc(subMeta)}</div>
@@ -3361,6 +3591,10 @@ function attachNodesCrossGroupDrag(rootEl) {
 
   const beginDrag = row => {
     cancelLongPress();
+    if (!row || !row.isConnected || !rootEl.contains(row)) {
+      detachWindowListeners();
+      return;
+    }
     if (!canDragNodesNow()) return;
 
     isDraggingUI = true;
@@ -3421,8 +3655,8 @@ function attachNodesCrossGroupDrag(rootEl) {
         const r = card.getBoundingClientRect();
         if (r.height === 0) continue;
         if (y >= r.top - 6 && y <= r.bottom + 6) {
-          if (card.classList.contains('is-collapsed') && card.dataset.groupId) {
-            collapsedNodeGroups.delete(card.dataset.groupId);
+          if (card.classList.contains('is-collapsed')) {
+            collapsedNodeGroups.delete(card.dataset.groupId || '__ungrouped__');
             card.classList.remove('is-collapsed');
           }
           targetList = card.querySelector('.node-drop-list[data-drop-group]');
@@ -4052,9 +4286,13 @@ function renderRouting() {
   });
   document.getElementById('blacklistActionWrap').classList.toggle('hidden', rt.mode !== 'blacklist');
 
-  document.getElementById('whitelistArea').value = (rt.whitelist || []).join('\n');
-  document.getElementById('blacklistArea').value = (rt.blacklist || []).join('\n');
-  document.getElementById('blockArea').value = (rt.block || []).join('\n');
+  // Mode / switches above always follow the saved state (they save immediately, and may change
+  // from the menu-bar card or another window); rule lists keep an unsaved draft untouched.
+  if (!routingDirty) {
+    document.getElementById('whitelistArea').value = (rt.whitelist || []).join('\n');
+    document.getElementById('blacklistArea').value = (rt.blacklist || []).join('\n');
+    document.getElementById('blockArea').value = (rt.block || []).join('\n');
+  }
   updateRuleCounts();
 
   const loaded = status.core.loaded_rule_sets || [];
@@ -4062,14 +4300,20 @@ function renderRouting() {
 }
 
 function renderSystem() {
+  const setVal = (id, v) => {
+    if (!sysDirtyIds.has(id)) document.getElementById(id).value = v;
+  };
+  const setSw = (id, v) => {
+    if (!sysDirtyIds.has(id)) setSwitch(document.getElementById(id), v);
+  };
   const uc = status.update_config;
   const us = status.update_state;
   const hc = status.health_config;
   const ac = status.alert_config;
 
   document.getElementById('sysCoreVer').textContent = status.core.version || us.core_version || '—';
-  setSwitch(document.getElementById('coreAutoChk'), !!uc.core_auto_update);
-  document.getElementById('coreIntervalNum').value = uc.core_interval_hours || 24;
+  setSw('coreAutoChk', !!uc.core_auto_update);
+  setVal('coreIntervalNum', uc.core_interval_hours || 24);
   const coreTimeText = fmtDateTime(us.core_updated_at || us.core_checked_at);
   const coreIsBundled = (status.core.binary_source || us.core_source) === 'bundled';
   document.getElementById('coreMetaLine').textContent = us.core_error || (
@@ -4079,8 +4323,8 @@ function renderSystem() {
   );
 
   document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3 套`;
-  setSwitch(document.getElementById('rulesAutoChk'), !!uc.rules_auto_update);
-  document.getElementById('rulesIntervalNum').value = uc.rules_interval_hours || 24;
+  setSw('rulesAutoChk', !!uc.rules_auto_update);
+  setVal('rulesIntervalNum', uc.rules_interval_hours || 24);
   const rulesTimeText = fmtDateTime(us.rules_updated_at || us.rules_checked_at);
   document.getElementById('rulesMetaLine').textContent = us.rules_error || (
     rulesTimeText !== '—' ? `最近检查：${rulesTimeText}` : (
@@ -4088,26 +4332,26 @@ function renderSystem() {
     )
   );
 
-  document.getElementById('hInterval').value = hc.interval_sec;
-  document.getElementById('hTimeout').value = hc.timeout_ms;
-  document.getElementById('hFailThr').value = hc.fail_threshold;
-  document.getElementById('hRecThr').value = hc.recover_threshold;
-  document.getElementById('hProbeUrl').value = hc.probe_url;
-  setSwitch(document.getElementById('hAutoRecover'), !!hc.auto_recover);
+  setVal('hInterval', hc.interval_sec);
+  setVal('hTimeout', hc.timeout_ms);
+  setVal('hFailThr', hc.fail_threshold);
+  setVal('hRecThr', hc.recover_threshold);
+  setVal('hProbeUrl', hc.probe_url);
+  setSw('hAutoRecover', !!hc.auto_recover);
 
-  setSwitch(document.getElementById('aDesktopChk'), !!ac.desktop_notify);
-  setSwitch(document.getElementById('aCriticalChk'), !!ac.critical_popup);
-  document.getElementById('aWebhook').value = ac.webhook_url || '';
-  document.getElementById('uMirror').value = uc.github_mirror || '';
+  setSw('aDesktopChk', !!ac.desktop_notify);
+  setSw('aCriticalChk', !!ac.critical_popup);
+  setVal('aWebhook', ac.webhook_url || '');
+  setVal('uMirror', uc.github_mirror || '');
 
   const dns = status.dns || {};
-  document.getElementById('dnsDirect').value = dns.direct_dns || 'local';
-  document.getElementById('dnsStrategy').value = dns.strategy ?? 'prefer_ipv4';
-  document.getElementById('dnsCacheCapNum').value = dns.cache_capacity || 8192;
-  setSwitch(document.getElementById('dnsAutoFailoverChk'), dns.auto_failover !== false);
-  setSwitch(document.getElementById('dnsOptimisticChk'), dns.optimistic_cache !== false);
-  setSwitch(document.getElementById('dnsHijackChk'), !!dns.hijack_dns);
-  setSwitch(document.getElementById('dnsResolveIPChk'), !!dns.resolve_for_ip_rules);
+  setVal('dnsDirect', dns.direct_dns || 'local');
+  setVal('dnsStrategy', dns.strategy ?? 'prefer_ipv4');
+  setVal('dnsCacheCapNum', dns.cache_capacity || 8192);
+  setSw('dnsAutoFailoverChk', dns.auto_failover !== false);
+  setSw('dnsOptimisticChk', dns.optimistic_cache !== false);
+  setSw('dnsHijackChk', !!dns.hijack_dns);
+  setSw('dnsResolveIPChk', !!dns.resolve_for_ip_rules);
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.deployment_label || buildModeLabel(status.build_mode)}`;
 
   const allBadge = document.getElementById('backupAllSummaryBadge');
@@ -4124,7 +4368,7 @@ async function fetchAppUpdateInfo() {
   appUpdateInfo.fetched = true;
   try {
     const res = await api('GET', '/api/updates');
-    const src = (res && res.update_state) || res || {};
+    const src = (res && (res.state || res.update_state)) || res || {};
     appUpdateInfo.mode = src.app_update_mode || 'self';
     appUpdateInfo.hint = src.app_update_hint || '';
     renderAppUpdateCard();
@@ -4151,9 +4395,9 @@ function hintToHTML(hint) {
 function showAppUpdateHintModal(hint) {
   const text = hint || '当前安装方式不支持在界面内就地升级，请参考服务器上的升级说明。';
   openModal('升级方式说明', `
-    <div class="stack">
+    <div class="stack-sm">
       <div class="small" style="line-height:1.7;">${hintToHTML(text)}</div>
-      <div class="form-footer">
+      <div class="modal-foot">
         <button type="button" class="btn" id="appHintCopyBtn">复制命令</button>
         <button type="button" class="btn primary" onclick="closeModal()">知道了</button>
       </div>
@@ -5291,6 +5535,11 @@ function showNodeModal(node) {
         <span>${esc(t('form.insecure'))}</span>
         <label class="switch ${data.insecure ? 'is-on' : ''}"><input type="checkbox" name="insecure" ${data.insecure ? 'checked' : ''} /><span class="switch-track"></span></label>
       </div>
+      ${isEdit ? `
+        <div class="switch-row">
+          <span>启用节点（停用后不参与端口路由与健康检测）</span>
+          <label class="switch ${data.enabled ? 'is-on' : ''}"><input type="checkbox" name="enabled" ${data.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
+        </div>` : ''}
       ${!isEdit && eps.length ? `
         <label class="field"><span>${esc(t('form.bindTarget'))}</span>
           <select name="bind_endpoint_id">
@@ -5322,7 +5571,7 @@ function showNodeModal(node) {
       idle_session_check_interval: data.idle_session_check_interval || '',
       idle_session_timeout: data.idle_session_timeout || '',
       min_idle_session: data.min_idle_session || 0,
-      enabled: isEdit ? !!data.enabled : true
+      enabled: isEdit ? fd.get('enabled') === 'on' : true
     };
     if (!isEdit) payload.bind_endpoint_id = fd.get('bind_endpoint_id') || '';
     try {
@@ -5723,7 +5972,9 @@ const webCopyUrlBtn = document.getElementById('webCopyUrlBtn');
 if (webCopyUrlBtn) {
   webCopyUrlBtn.addEventListener('click', () => {
     if (!status) return;
-    copyText(buildAccessibleWebURL(status.api_listen));
+    // Behind a reverse proxy (or any remote browser) the backend loopback address is useless to
+    // share; copy the address this page was opened with. Desktop clients keep the local address.
+    copyText(isDesktopClient() ? buildAccessibleWebURL(status.api_listen) : window.location.origin);
   });
 }
 
@@ -5764,11 +6015,11 @@ if (webUiEnabledSwitch) {
         reopenHint = '关闭后，外部浏览器将立即无法访问管理页面。如需重新开启，请在 HS-PRX 桌面客户端「设置 → Web 管理界面」中打开开关，或在本机终端执行 <code class="mono">hs-prx web on</code>。';
       }
       openModal('确认关闭 Web 管理界面', `
-        <div class="stack">
+        <div class="stack-sm">
           <div class="small muted" style="line-height:1.6;">
             ${reopenHint}
           </div>
-          <div class="form-footer">
+          <div class="modal-foot">
             <button type="button" class="btn" id="cancelWebOffBtn">取消</button>
             <button type="button" class="btn danger-outline" id="confirmWebOffBtn">确认关闭</button>
           </div>
@@ -5996,10 +6247,14 @@ document.getElementById('flowCard').addEventListener('click', async e => {
   if (toggleGrpRow) {
     e.stopPropagation();
     const key = toggleGrpRow.dataset.toggleFlowGroup;
-    if (expandedFlowGroups.has(key)) {
+    const wrap = toggleGrpRow.closest('.flow-group-wrap');
+    const isExpandedNow = wrap ? wrap.classList.contains('is-expanded') : expandedFlowGroups.has(key);
+    if (isExpandedNow) {
       expandedFlowGroups.delete(key);
+      collapsedFlowGroups.add(key);
     } else {
       expandedFlowGroups.add(key);
+      collapsedFlowGroups.delete(key);
     }
     lastFlowSig = '';
     renderPorts();
@@ -6044,7 +6299,11 @@ document.getElementById('flowCard').addEventListener('click', async e => {
     const target = idx + Number(moveBtn.dataset.moveDir);
     if (target < 0 || target >= ep.node_ids.length) return;
     [ep.node_ids[idx], ep.node_ids[target]] = [ep.node_ids[target], ep.node_ids[idx]];
-    await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+    try {
+      await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+    } catch (err) {
+      toast(err.message);
+    }
     await refresh();
     return;
   }
@@ -6055,7 +6314,11 @@ document.getElementById('flowCard').addEventListener('click', async e => {
     const item = status.endpoints.find(x => x.endpoint.id === unbindBtn.dataset.unbindEp);
     if (!item) return;
     const ep = { ...item.endpoint, node_ids: (item.endpoint.node_ids || []).filter(id => id !== unbindBtn.dataset.unbindNode) };
-    await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+    try {
+      await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+    } catch (err) {
+      toast(err.message);
+    }
     await refresh();
     return;
   }
@@ -6106,7 +6369,11 @@ document.getElementById('flowCard').addEventListener('change', async e => {
   const item = status.endpoints.find(x => x.endpoint.id === sel.dataset.bindSelect);
   if (!item) return;
   const ep = { ...item.endpoint, group_id: '', node_ids: [...(item.endpoint.node_ids || []), sel.value] };
-  await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+  try {
+    await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+  } catch (err) {
+    toast(err.message);
+  }
   await refresh();
 });
 
@@ -6243,8 +6510,12 @@ document.getElementById('portsList').addEventListener('click', async e => {
 
   const delBtn = e.target.closest('[data-del-ep]');
   if (delBtn) {
-    await api('DELETE', `/api/endpoints/${encodeURIComponent(delBtn.dataset.delEp)}`);
-    toast('已删除代理端口');
+    try {
+      await api('DELETE', `/api/endpoints/${encodeURIComponent(delBtn.dataset.delEp)}`);
+      toast('已删除代理端口');
+    } catch (err) {
+      toast(err.message);
+    }
     await refresh();
     return;
   }
@@ -6550,8 +6821,12 @@ document.getElementById('nodesList').addEventListener('click', async e => {
   }
   const delBtn = e.target.closest('[data-del-node]');
   if (delBtn) {
-    await api('DELETE', `/api/nodes/${encodeURIComponent(delBtn.dataset.delNode)}`);
-    toast('已删除节点');
+    try {
+      await api('DELETE', `/api/nodes/${encodeURIComponent(delBtn.dataset.delNode)}`);
+      toast('已删除节点');
+    } catch (err) {
+      toast(err.message);
+    }
     await refresh();
     return;
   }
@@ -6618,6 +6893,7 @@ async function saveRouting() {
 
 // 内核与规则独立自动更新设置
 async function saveUpdatesConfig() {
+  const snap = sysDirtySnapshot(SYS_FIELDS_UPDATES);
   const next = {
     ...status.update_config,
     core_auto_update: document.getElementById('coreAutoChk').checked,
@@ -6627,7 +6903,7 @@ async function saveUpdatesConfig() {
     github_mirror: document.getElementById('uMirror').value.trim()
   };
   await api('PUT', '/api/updates', next);
-  sysDirty = false;
+  clearSysDirty(SYS_FIELDS_UPDATES, snap);
   toast(t('msg.saved'));
   await refresh();
 }
@@ -6635,9 +6911,11 @@ async function saveUpdatesConfig() {
   document.getElementById(id).addEventListener('change', () => saveUpdatesConfig().catch(err => toast(err.message)));
 });
 
-['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'].forEach(id => {
+// Typing in a field marks it dirty so status pushes never overwrite unsaved input (the update
+// interval boxes save on 'change', which fires only on Enter / blur).
+['coreIntervalNum', 'rulesIntervalNum', 'hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'].forEach(id => {
   const el = document.getElementById(id);
-  if (el) el.addEventListener('input', () => { sysDirty = true; });
+  if (el) el.addEventListener('input', () => markSysDirty(id));
 });
 
 function buildDNSPayload(overrides = {}) {
@@ -6659,8 +6937,9 @@ function buildDNSPayload(overrides = {}) {
 }
 
 async function saveDNSConfig(overrides = {}, successMsg = t('msg.saved')) {
+  const snap = sysDirtySnapshot(SYS_FIELDS_DNS);
   await api('PUT', '/api/dns', buildDNSPayload(overrides));
-  sysDirty = false;
+  clearSysDirty(SYS_FIELDS_DNS, snap);
   toast(successMsg);
   await refresh();
 }
@@ -6713,7 +6992,8 @@ async function addDNSCandidate() {
   }
   try {
     await saveDNSConfig({ remote_dns_list: list }, `已添加候选加密 DNS：${guessDNSProviderName(raw)}`);
-    input.value = '';
+    // Keep whatever was typed while the request was in flight.
+    if (input.value.trim() === raw) input.value = '';
   } catch (err) {
     toast(err.message);
   }
@@ -7018,7 +7298,7 @@ function showBackupImportModal(scope) {
       const res = await api('POST', '/api/config/import', { scope, mode, raw });
       const sum = (res && res.summary) || {};
       closeModal();
-      sysDirty = false;
+      sysDirtyIds.clear();
       routingDirty = false;
       if (isAll) {
         toast(`已导入全部配置：${sum.imported_groups || 0} 个分组、${sum.imported_nodes || 0} 个节点、${sum.imported_endpoints || 0} 个端口`);
@@ -7244,6 +7524,7 @@ document.getElementById('restartCoreBtn').addEventListener('click', async () => 
 
 document.getElementById('saveHealthBtn').addEventListener('click', async () => {
   try {
+    const snap = sysDirtySnapshot(SYS_FIELDS_HEALTH);
     await api('PUT', '/api/health-config', {
       interval_sec: Number(document.getElementById('hInterval').value),
       timeout_ms: Number(document.getElementById('hTimeout').value),
@@ -7252,7 +7533,7 @@ document.getElementById('saveHealthBtn').addEventListener('click', async () => {
       probe_url: document.getElementById('hProbeUrl').value.trim(),
       auto_recover: document.getElementById('hAutoRecover').checked
     });
-    sysDirty = false;
+    clearSysDirty(SYS_FIELDS_HEALTH, snap);
     toast(t('msg.saved'));
     await refresh();
   } catch (err) {
@@ -7262,11 +7543,13 @@ document.getElementById('saveHealthBtn').addEventListener('click', async () => {
 
 document.getElementById('saveAlertsBtn').addEventListener('click', async () => {
   try {
+    const snap = sysDirtySnapshot(SYS_FIELDS_ALERTS);
     await api('PUT', '/api/alerts', {
       desktop_notify: document.getElementById('aDesktopChk').checked,
       critical_popup: document.getElementById('aCriticalChk').checked,
       webhook_url: document.getElementById('aWebhook').value.trim()
     });
+    clearSysDirty(SYS_FIELDS_ALERTS, snap);
     await saveUpdatesConfig();
   } catch (err) {
     toast(err.message);
@@ -7302,8 +7585,12 @@ document.getElementById('testCriticalBtn').addEventListener('click', async () =>
   }
 });
 
+let sseReconnectTimer = null;
+
 function connectSSE() {
   if (authGateOpen) return;
+  clearTimeout(sseReconnectTimer);
+  sseReconnectTimer = null;
   if (sseSource) {
     sseSource.close();
     sseSource = null;
@@ -7326,9 +7613,21 @@ function connectSSE() {
   es.onerror = () => {
     es.close();
     if (sseSource === es) sseSource = null;
-    if (!authGateOpen) {
-      setTimeout(connectSSE, 3000);
-    }
+    if (authGateOpen) return;
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = setTimeout(async () => {
+      sseReconnectTimer = null;
+      if (authGateOpen) return;
+      // The stream also closes when the session is revoked (password / token change, Web turned
+      // off). Probe with a normal request first: api() handles 401 by showing the sign-in page.
+      // A probe that hangs (e.g. behind a stalled reverse proxy) is aborted so retries continue.
+      try {
+        await api('GET', '/api/status', undefined, { timeoutMs: 10000 });
+      } catch (err) {
+        if (err && err.status === 401) return;
+      }
+      connectSSE();
+    }, 3000);
   };
 }
 

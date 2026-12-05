@@ -1661,6 +1661,23 @@ body.ui-ready .pop-icon-btn {
   border-color: color-mix(in srgb, var(--pill-col, var(--ok)) 58%, var(--border));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--pill-col, var(--ok)) 18%, transparent), 0 2px 7px color-mix(in srgb, var(--pill-col, var(--ok)) 16%, transparent);
 }
+/* 最近使用（当前无流量）：保留路径但不做动效 */
+.pop-flow-pill.is-recent {
+  border-color: color-mix(in srgb, var(--pill-col, var(--ok)) 34%, var(--border));
+}
+.pop-flow-pill.is-recent .dot {
+  background: color-mix(in srgb, var(--pill-col, var(--ok)) 70%, var(--muted));
+}
+.pop-flow-stage.is-empty .pop-flow-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+.pop-flow-stage.is-empty .pop-flow-left,
+.pop-flow-stage.is-empty .pop-flow-mid {
+  display: none;
+}
+.pop-flow-stage.is-empty .pop-flow-right {
+  align-items: stretch;
+}
 .pop-flow-pill.is-down {
   border-style: dashed;
   border-color: var(--down-border);
@@ -2752,9 +2769,6 @@ body.is-drag-sorting {
   align-items: center;
   margin-right: 2px;
 }
-  z-index: 10;
-  transform: scale(1.01);
-}
 .sortable-item.drop-before::before,
 .group-row.drop-before::before {
   content: "";
@@ -3476,6 +3490,19 @@ body.ui-ready .node-group-body {
 .flow-ep-box.is-flowing.selected {
   border-width: 1.5px;
   border-color: var(--ep-flow-col, var(--ok));
+}
+/* 最近使用（当前无流量）：保留端口颜色，不做动效 */
+.flow-ep-box.is-recent {
+  border-color: color-mix(in srgb, var(--ep-flow-col, var(--ok)) 45%, var(--border));
+}
+.flow-ep-live-badge.is-recent {
+  color: var(--muted);
+  background: var(--surface-subtle);
+  font-weight: 560;
+}
+.flow-node-row.is-recent,
+.flow-group-row.is-recent {
+  border: 1.5px solid color-mix(in srgb, var(--node-flow-col, var(--ok)) 45%, var(--border));
 }
 .flow-ep-live-badge {
   display: inline-flex;

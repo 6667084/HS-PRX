@@ -26,6 +26,10 @@ const (
 	pollInterval       = 1 * time.Second
 	liveFlowHoldWindow = 3 * time.Second
 	persistedFileName  = "stats.json"
+	// recentRouteWindow groups routes that carried traffic within this span of the latest
+	// activity into one "most recently used" set; older routes drop out of the set.
+	recentRouteWindow = liveFlowHoldWindow
+	maxRecentRoutes   = 32
 )
 
 type DayBucket struct {
@@ -119,6 +123,16 @@ type LiveRouteFlow struct {
 	LastActiveAt time.Time `json:"last_active_at,omitempty"`
 }
 
+// RecentRoute is one port → exit path that carried user traffic during the most recent
+// active moment. The set survives traffic stopping and restarts (it is persisted), so the
+// status views can keep showing the last-used path instead of every configured port.
+type RecentRoute struct {
+	EndpointID   string    `json:"endpoint_id"`
+	NodeID       string    `json:"node_id,omitempty"`
+	IsDirect     bool      `json:"is_direct,omitempty"`
+	LastActiveAt time.Time `json:"last_active_at"`
+}
+
 // Summary is a lightweight stats payload embedded into StatusSnapshot for popover & live status UI.
 type Summary struct {
 	UpBPS             int64              `json:"up_bps"`
@@ -138,6 +152,7 @@ type Summary struct {
 	LiveEndpoints     []LiveEndpointFlow `json:"live_endpoints,omitempty"`
 	LiveNodes         []LiveNodeFlow     `json:"live_nodes,omitempty"`
 	LiveRoutes        []LiveRouteFlow    `json:"live_routes,omitempty"`
+	RecentRoutes      []RecentRoute      `json:"recent_routes,omitempty"`
 }
 
 // Report is the full payload returned by GET /api/stats.
@@ -169,6 +184,7 @@ type persistedStore struct {
 	Hours            map[string]*HourBucket    `json:"hours"`
 	Nodes            map[string]*NodeUsage     `json:"nodes"`
 	Endpoints        map[string]*EndpointUsage `json:"endpoints"`
+	RecentRoutes     []RecentRoute             `json:"recent_routes,omitempty"`
 }
 
 type connTrack struct {
@@ -190,16 +206,16 @@ type liveFlowState struct {
 }
 
 type Collector struct {
-	mu              sync.RWMutex
-	saveMu          sync.Mutex
-	filePath        string
-	store           persistedStore
-	dirty           bool
-	lastFlushAt     time.Time
-	nowFunc         func() time.Time
-	getConfig       func() config.Config
-	getActiveNodes  func() map[string]string
-	probeBytesFn    func() (up int64, down int64)
+	mu             sync.RWMutex
+	saveMu         sync.Mutex
+	filePath       string
+	store          persistedStore
+	dirty          bool
+	lastFlushAt    time.Time
+	nowFunc        func() time.Time
+	getConfig      func() config.Config
+	getActiveNodes func() map[string]string
+	probeBytesFn   func() (up int64, down int64)
 
 	lastGen      uint64
 	lastSampleAt time.Time
@@ -452,6 +468,9 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 		down       int64
 		conns      int
 		hasTraffic bool
+		// estimated marks bytes attributed by guess (short-lived burst on a single-port setup);
+		// they animate the live view but are never recorded as a confirmed recent route.
+		estimated bool
 	}
 	epTick := map[string]*tickAgg{}
 	nodeTick := map[string]*tickAgg{}
@@ -624,6 +643,7 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 			ra.up += deltaUp
 			ra.down += deltaDn
 			ra.hasTraffic = true
+			ra.estimated = true
 		}
 	}
 
@@ -661,6 +681,15 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 	updateFlowMap(c.liveEPState, epTick)
 	updateFlowMap(c.liveNodeState, nodeTick)
 	updateFlowMap(c.liveRouteState, routeTick)
+
+	activeRoutes := make([]RecentRoute, 0, len(routeTick))
+	for _, a := range routeTick {
+		// Only routes that actually moved bytes on an observed connection count as "used".
+		if a.up+a.down > 0 && !a.estimated {
+			activeRoutes = append(activeRoutes, RecentRoute{EndpointID: a.endpointID, NodeID: a.nodeID, IsDirect: a.isDirect})
+		}
+	}
+	c.updateRecentRoutesLocked(activeRoutes, now)
 
 	// If traffic flowed via short-lived connections without being caught open in /connections,
 	// count at least 1 logical connection for the active window.
@@ -721,6 +750,55 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 	c.lastFlowSig = nextFlowSig
 
 	return deltaTotal > 0 || newUserConns > 0 || prevUp != upBPS || prevDn != downBPS || prevActive != activeUserConns || flowChanged
+}
+
+// updateRecentRoutesLocked refreshes the persisted "most recently used" route set with the
+// routes that carried traffic in this tick. Routes whose last activity falls outside
+// recentRouteWindow of the newest activity are dropped, so the set always describes one
+// moment of use rather than accumulating history. Ticks without traffic leave it untouched.
+func (c *Collector) updateRecentRoutesLocked(active []RecentRoute, now time.Time) {
+	if len(active) == 0 {
+		return
+	}
+	merged := make([]RecentRoute, 0, len(c.store.RecentRoutes)+len(active))
+	merged = append(merged, c.store.RecentRoutes...)
+	for _, a := range active {
+		if a.IsDirect {
+			a.NodeID = ""
+		}
+		found := false
+		for i := range merged {
+			if merged[i].EndpointID == a.EndpointID && merged[i].NodeID == a.NodeID && merged[i].IsDirect == a.IsDirect {
+				merged[i].LastActiveAt = now
+				found = true
+				break
+			}
+		}
+		if !found {
+			a.LastActiveAt = now
+			merged = append(merged, a)
+		}
+	}
+	kept := merged[:0]
+	for _, r := range merged {
+		if now.Sub(r.LastActiveAt) <= recentRouteWindow {
+			kept = append(kept, r)
+		}
+	}
+	sort.SliceStable(kept, func(i, j int) bool {
+		if !kept[i].LastActiveAt.Equal(kept[j].LastActiveAt) {
+			return kept[i].LastActiveAt.After(kept[j].LastActiveAt)
+		}
+		if kept[i].EndpointID != kept[j].EndpointID {
+			return kept[i].EndpointID < kept[j].EndpointID
+		}
+		return kept[i].NodeID < kept[j].NodeID
+	})
+	if len(kept) > maxRecentRoutes {
+		kept = kept[:maxRecentRoutes]
+	}
+	c.store.RecentRoutes = kept
+	c.dirty = true
 }
 
 func (c *Collector) Summary() Summary {
@@ -842,7 +920,8 @@ func (c *Collector) Reset() error {
 		Endpoints: map[string]*EndpointUsage{},
 	}
 	c.live = nil
-	c.seenConns = map[string]*connTrack{}
+	// seenConns is kept: it holds the byte baselines of still-open connections, and clearing it
+	// would count their whole history again as new traffic right after the reset.
 	c.liveEPState = map[string]*liveFlowState{}
 	c.liveNodeState = map[string]*liveFlowState{}
 	c.liveRouteState = map[string]*liveFlowState{}
@@ -852,22 +931,46 @@ func (c *Collector) Reset() error {
 	return c.Flush()
 }
 
+// flushWriteHook, when set by tests, runs after Flush has taken its snapshot and before it writes.
+var flushWriteHook func()
+
 func (c *Collector) Flush() error {
-	c.mu.RLock()
+	// saveMu is taken before the snapshot so that concurrent flushes (the periodic one and
+	// Reset) write their snapshots in the order they were taken: an older snapshot can never
+	// land on disk after a newer one. dirty is cleared together with the snapshot, so any change
+	// made while the file is being written marks the collector dirty again for the next flush.
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
+	c.mu.Lock()
 	if !c.dirty || c.filePath == "" {
-		c.mu.RUnlock()
+		c.mu.Unlock()
 		return nil
 	}
 	raw, err := json.MarshalIndent(c.store, "", "  ")
 	path := c.filePath
-	c.mu.RUnlock()
+	if err == nil {
+		c.dirty = false
+	}
+	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
+	if flushWriteHook != nil {
+		flushWriteHook()
+	}
 
-	c.saveMu.Lock()
-	defer c.saveMu.Unlock()
+	saved := false
+	defer func() {
+		c.mu.Lock()
+		if saved {
+			c.lastFlushAt = time.Now()
+		} else {
+			c.dirty = true
+		}
+		c.mu.Unlock()
+	}()
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -903,11 +1006,7 @@ func (c *Collector) Flush() error {
 		return err
 	}
 	cleanup = false
-
-	c.mu.Lock()
-	c.dirty = false
-	c.lastFlushAt = time.Now()
-	c.mu.Unlock()
+	saved = true
 	return nil
 }
 
@@ -994,6 +1093,11 @@ func (c *Collector) buildSummaryLocked(now time.Time) Summary {
 	copy(mini, fullHeat[miniStart:])
 
 	liveEPs, liveNodes, liveRoutes := c.buildLiveFlowsLocked(now)
+	var recent []RecentRoute
+	if len(c.store.RecentRoutes) > 0 {
+		recent = make([]RecentRoute, len(c.store.RecentRoutes))
+		copy(recent, c.store.RecentRoutes)
+	}
 
 	return Summary{
 		UpBPS:             c.upBPS,
@@ -1013,6 +1117,7 @@ func (c *Collector) buildSummaryLocked(now time.Time) Summary {
 		LiveEndpoints:     liveEPs,
 		LiveNodes:         liveNodes,
 		LiveRoutes:        liveRoutes,
+		RecentRoutes:      recent,
 	}
 }
 

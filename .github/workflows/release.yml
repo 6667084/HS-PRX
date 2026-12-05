@@ -18,6 +18,9 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Manual runs must build exactly the tagged commit, not the branch they were started from.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
@@ -56,6 +59,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Manual runs must build exactly the tagged commit, not the branch they were started from.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
@@ -101,6 +107,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Manual runs must build exactly the tagged commit, not the branch they were started from.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
@@ -147,6 +156,9 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Manual runs must build exactly the tagged commit, not the branch they were started from.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
@@ -188,9 +200,17 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
           OWNER: ${{ github.repository_owner }}
           GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # 先推送 <version> 与 latest，再逐架构从 GHCR 拉回 docker save，保证镜像包与仓库镜像一致。
-          IMAGE="ghcr.io/${OWNER,,}/hs-prx" ARCHS="amd64 arm64" PUSH=1 SAVE=1 ./scripts/build-image.sh
+          # 只有本标签不低于所有已发布版本时才移动 latest：手动重跑旧标签不能把 latest 回退到旧版。
+          TAG="v${VERSION}"
+          published="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 200 --json tagName -q '.[].tagName')" || { echo "::error::cannot list releases to decide the latest tag" >&2; exit 1; }
+          newest="$(printf '%s\n%s\n' "$published" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          LATEST=0
+          if [ "$newest" = "$TAG" ]; then LATEST=1; fi
+          echo "move latest tag: $LATEST (newest release: $newest)"
+          # 先推送 <version>（及 latest），再逐架构从 GHCR 拉回 docker save，保证镜像包与仓库镜像一致。
+          IMAGE="ghcr.io/${OWNER,,}/hs-prx" ARCHS="amd64 arm64" PUSH=1 SAVE=1 LATEST="$LATEST" ./scripts/build-image.sh
           ls -l dist/hs-prx-image_*.tar.gz
       - uses: actions/upload-artifact@v4
         with:
@@ -206,6 +226,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
           sparse-checkout: |
             compose.yml
             compose.bridge.yml
@@ -249,8 +270,52 @@ jobs:
             v[0-9]*.[0-9]*.[0-9]*) ;;
             *) echo "invalid release tag: $TAG" >&2; exit 1 ;;
           esac
-          gh release create "$TAG" release-assets/* \
-            -R "$GITHUB_REPOSITORY" \
-            --title "HS-PRX ${TAG}" \
-            --generate-notes \
-            --latest || gh release upload "$TAG" release-assets/* -R "$GITHUB_REPOSITORY" --clobber
+          published="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 200 --json tagName -q '.[].tagName')" || { echo "::error::cannot list releases to decide the latest tag" >&2; exit 1; }
+          newest="$(printf '%s\n%s\n' "$published" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          latest_flag="--latest=false"
+          if [ "$newest" = "$TAG" ]; then latest_flag="--latest"; fi
+          rel_id="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json databaseId -q .databaseId 2>/dev/null || true)"
+          if [ -z "$rel_id" ]; then
+            gh release create "$TAG" release-assets/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "HS-PRX ${TAG}" \
+              --generate-notes \
+              "$latest_flag"
+            exit 0
+          fi
+          # Re-run after an interrupted upload (the release may still be a draft). Every asset that is
+          # already there must be byte-identical to this build (GitHub reports its sha256 digest), so
+          # that SHA256SUMS.txt stays valid for the whole set. Check everything before uploading
+          # anything; on a mismatch, delete the release and re-run to publish one consistent build.
+          rel="$(gh api "repos/$GITHUB_REPOSITORY/releases/$rel_id")"
+          existing="$(printf '%s' "$rel" | jq -r '.assets[] | "\(.name) \(if (.digest // "") == "" then "-" else .digest end)"')"
+          missing=()
+          conflict=0
+          for f in release-assets/*; do
+            name="$(basename "$f")"
+            digest="$(printf '%s\n' "$existing" | awk -v n="$name" '$1 == n { print $2; found = 1; exit } END { if (!found) print "" }')"
+            if [ -z "$digest" ]; then
+              missing+=("$f")
+            elif [ "$digest" != "sha256:$(sha256sum "$f" | cut -d' ' -f1)" ]; then
+              echo "::error::$name already exists in release $TAG but differs from this build (or has no digest to compare)" >&2
+              conflict=1
+            fi
+          done
+          # Assets in the release that this build does not produce cannot be covered by SHA256SUMS.txt.
+          while read -r rname _; do
+            [ -n "$rname" ] || continue
+            if [ ! -e "release-assets/$rname" ]; then
+              echo "::error::release $TAG has an asset this build does not produce: $rname" >&2
+              conflict=1
+            fi
+          done <<< "$existing"
+          if [ "$conflict" != 0 ]; then
+            echo "::error::release $TAG holds assets from another build; nothing was uploaded. Check the release by hand (a draft can be deleted and this workflow re-run)" >&2
+            exit 1
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            gh release upload "$TAG" "${missing[@]}" -R "$GITHUB_REPOSITORY"
+          fi
+          if [ "$(printf '%s' "$rel" | jq -r .draft)" = "true" ]; then
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false "$latest_flag"
+          fi

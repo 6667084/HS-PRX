@@ -62,8 +62,9 @@ if [ "$SINGBOX_VERSION" = "latest" ]; then
   if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
     auth_args=(-H "Authorization: Bearer ${GITHUB_TOKEN:-$GH_TOKEN}")
   fi
-  SINGBOX_VERSION="$(curl -fsSL "${auth_args[@]}" "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\?\([^"]*\)".*/\1/p' | head -n 1)"
+  SINGBOX_VERSION="$(curl -fsSL ${auth_args[@]+"${auth_args[@]}"} "https://api.github.com/repos/SagerNet/sing-box/releases/latest" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  SINGBOX_VERSION="${SINGBOX_VERSION#v}"
   if [ -z "$SINGBOX_VERSION" ]; then
     echo "Error: failed to resolve latest sing-box release version" >&2
     exit 1

@@ -151,7 +151,7 @@ HS-PRX 一键安装与升级脚本（支持 macOS 与 Linux 桌面/纯终端无�
   --with-web / --web      开启 Web 管理界面（默认仅本机 127.0.0.1 监听，经 SSH 隧道或 HTTPS 反向代理远程访问）
   --no-web                不开启 Web 管理界面（仅命令行 / 本机 API）
   --web-listen <地址>     Web 管理监听地址（默认 127.0.0.1；0.0.0.0 表示所有网卡，明文 HTTP，有被窃听风险）
-  --web-port <端口>       Web 管理端口（默认：仅本机监听时 23330，对外监听时随机分配；0 表示随机）
+  --web-port <端口>       Web 管理端口（默认或 0：仅本机监听时沿用当前端口或 23330，对外监听时随机分配）
   --web-domain <域名>     经 HTTPS 反向代理访问的域名，安装结束时输出 Nginx / Caddy 配置片段
   --web-user <账号>       Web 登录账号（默认：交互式询问，回车或非交互式时随机生成）
   --web-pass-file <路径>  从文件第一行读取 Web 登录密码（推荐；也可用环境变量 HS_PRX_WEB_PASS，
@@ -657,7 +657,7 @@ fi
 
 WANT_DESKTOP=0
 if [ "$FORCE_HEADLESS" -eq 0 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
-  if ldconfig -p 2>/dev/null | grep -q "libwebkit2gtk-4.1"; then
+  if PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null | grep -q "libwebkit2gtk-4.1"; then
     WANT_DESKTOP=1
   fi
 fi
@@ -938,7 +938,8 @@ if [ "$AUTO_SERVICE" -eq 1 ]; then
     elif [ -n "$SUDO" ]; then
       CUR_USER="$(id -un)"
       CFG_DIR="${HS_PRX_CONFIG_DIR:-$HOME/.config/hs-prx}"
-      DATA_DIR="${HS_PRX_DATA_DIR:-$HOME/.local/share/hs-prx}"
+      DATA_DIR="${HS_PRX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/hs-prx}"
+      mkdir -p "$CFG_DIR" "$DATA_DIR" 2>/dev/null || true
       if $SUDO "$BIN_DIR/hs-prx" daemon install --mode serve --system --user "$CUR_USER" --config-dir "$CFG_DIR" --data-dir "$DATA_DIR" </dev/null >/dev/null 2>&1; then
         SERVICE_NOTE="systemd 系统级后台服务已启动并设为开机自启（运行用户：${CUR_USER}）"
         SERVICE_STARTED=1

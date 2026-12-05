@@ -44,12 +44,67 @@ func (e *apiHTTPError) Error() string {
 	return e.Message
 }
 
+// explicitAPIError is any failure talking to a service the user named with --api (unreachable,
+// unreadable or undecodable response). Unlike an auto-discovered local service that is simply
+// not running, it must never be answered by editing the local configuration instead.
+type explicitAPIError struct {
+	URL string
+	Err error
+}
+
+func (e *explicitAPIError) Error() string {
+	return fmt.Sprintf("--api 指定的服务 %s 请求失败：%s（未改动本地配置）", redactedAPITarget(e.URL), scrubAPIError(e.URL, e.Err))
+}
+
+func (e *explicitAPIError) Unwrap() error { return e.Err }
+
+// redactedAPITarget shows only scheme://host of an --api value, so credentials embedded in it
+// (user:pass@host) never reach stderr or logs.
+func redactedAPITarget(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "（地址无法解析）"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// scrubAPIError renders err without the password embedded in the --api value.
+func scrubAPIError(raw string, err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Op == "parse" {
+		// A parse error quotes the whole raw URL; keep only the reason.
+		err = urlErr.Err
+	}
+	msg := err.Error()
+	if u, perr := url.Parse(strings.TrimSpace(raw)); perr == nil && u.User != nil {
+		// Drop the whole user-info part ("user:pass@", Go's redacted "user:***@", "user@").
+		forms := []string{u.User.String() + "@"}
+		if name := u.User.Username(); name != "" {
+			forms = append(forms, name+":***@", url.PathEscape(name)+":***@", name+"@", url.PathEscape(name)+"@")
+		}
+		for _, form := range forms {
+			msg = strings.ReplaceAll(msg, form, "")
+		}
+		if pass, ok := u.User.Password(); ok && pass != "" {
+			for _, form := range []string{pass, url.PathEscape(pass), url.QueryEscape(pass)} {
+				msg = strings.ReplaceAll(msg, form, "xxxxx")
+			}
+		}
+	}
+	return msg
+}
+
 type cliContext struct {
 	jsonOut bool
 	apiURL  string
-	token   string
-	paths   config.Paths
-	store   *config.Store
+	// apiExplicit is set when --api was given: that target must answer, no offline fallback.
+	apiExplicit bool
+	token       string
+	paths       config.Paths
+	store       *config.Store
 }
 
 func main() {
@@ -189,8 +244,10 @@ func extractGlobalFlags(raw []string, ctx *cliContext) ([]string, error) {
 			}
 			i++
 			ctx.apiURL = normalizeAPIURL(raw[i])
+			ctx.apiExplicit = ctx.apiURL != ""
 		case strings.HasPrefix(a, "--api="):
 			ctx.apiURL = normalizeAPIURL(strings.TrimPrefix(a, "--api="))
+			ctx.apiExplicit = ctx.apiURL != ""
 		case a == "--token":
 			if i+1 >= len(raw) || strings.HasPrefix(raw[i+1], "-") {
 				return nil, errors.New("--token requires a value")
@@ -345,24 +402,24 @@ func cmdApp(ctx *cliContext, args []string) int {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	go func() {
-		<-sigCh
-		desktop.Quit()
-	}()
+	// The signal is consumed exactly once; both the desktop loop (via desktop.Quit) and the
+	// service fallback below (via stopCtx) observe it.
+	stopCtx := watchStopSignal(sigCh, desktop.Quit)
 
+	var attachTarget *desktop.AttachTarget
+	if attached {
+		// The daemon may restart on a new port while we stay attached: the event stream and the
+		// tray's management requests look its address and desktop key up again every time.
+		attachTarget = desktop.NewAttachTarget(func() (string, string) { return attachedDaemonTarget(ctx.paths) }, apiBase, deskKey)
+	}
 	freshDesktopURL := func() string {
 		if !attached && srv != nil {
 			liveTok := strings.TrimSpace(eng.Config().API.Token)
 			return buildDesktopUIURL(srv.URL(), liveTok, srv.DesktopKey())
 		}
-		rtListen, rtKey := readRuntimeAPIInfo(ctx.paths)
-		liveBase := apiBase
-		if rtListen != "" {
-			liveBase = clientAPIURL(rtListen)
-		}
-		liveKey := rtKey
-		if liveKey == "" {
-			liveKey = deskKey
+		liveBase, liveKey := apiBase, deskKey
+		if attachTarget != nil {
+			liveBase, liveKey = attachTarget.Current()
 		}
 		if liveBase != "" {
 			return buildDesktopUIURL(liveBase, apiTok, liveKey)
@@ -375,6 +432,7 @@ func cmdApp(ctx *cliContext, args []string) int {
 		APIURL:       apiBase,
 		APIToken:     apiTok,
 		DesktopKey:   deskKey,
+		AttachTarget: attachTarget,
 		URL:          uiURL,
 		FreshURL:     freshDesktopURL,
 		Title:        "HS-PRX",
@@ -397,7 +455,7 @@ func cmdApp(ctx *cliContext, args []string) int {
 			return 0
 		}
 		fmt.Printf("HS-PRX v%s 已启动，管理界面与 API 地址：%s\n", app.Version, srv.URL())
-		<-sigCh
+		<-stopCtx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
@@ -405,6 +463,32 @@ func cmdApp(ctx *cliContext, args []string) int {
 		lock.Release()
 	}
 	return 0
+}
+
+// attachedDaemonTarget reads the attached daemon's current API base URL and desktop key from its
+// runtime files. Whatever cannot be read (daemon down, file missing or malformed) is returned
+// empty so the caller keeps its previous value; it never guesses the default 127.0.0.1:23330.
+func attachedDaemonTarget(paths config.Paths) (apiURL, desktopKey string) {
+	rtListen, rtKey := readRuntimeAPIInfo(paths)
+	if _, port, err := net.SplitHostPort(rtListen); err == nil && port != "" {
+		apiURL = clientAPIURL(rtListen)
+	}
+	return apiURL, rtKey
+}
+
+// watchStopSignal waits for the first value on sigCh, then cancels the returned context and
+// runs onStop. Only this goroutine receives from sigCh, so a single Ctrl-C / SIGTERM reaches
+// every waiter instead of being swallowed by whichever receiver happened to read it first.
+func watchStopSignal(sigCh <-chan os.Signal, onStop func()) context.Context {
+	stopCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-sigCh
+		cancel()
+		if onStop != nil {
+			onStop()
+		}
+	}()
+	return stopCtx
 }
 
 func cmdServe(ctx *cliContext, args []string) int {
@@ -800,6 +884,9 @@ func cmdNode(ctx *cliContext, args []string) int {
 				found := false
 				for i := range c.Endpoints {
 					if c.Endpoints[i].ID == *bind {
+						if err := c.BindGroupConflict(c.Endpoints[i], node.GroupID); err != nil {
+							return err
+						}
 						if c.Endpoints[i].GroupID != "" {
 							if node.GroupID == "" {
 								node.GroupID = c.Endpoints[i].GroupID
@@ -876,6 +963,9 @@ func cmdNode(ctx *cliContext, args []string) int {
 				found := false
 				for i := range c.Endpoints {
 					if c.Endpoints[i].ID == *bind {
+						if err := c.BindGroupConflict(c.Endpoints[i], gid); err != nil {
+							return err
+						}
 						if c.Endpoints[i].GroupID != "" {
 							if gid == "" {
 								for j := range nodes {
@@ -1172,12 +1262,17 @@ func cmdGroup(ctx *cliContext, args []string) int {
 			return 2
 		}
 		gid := args[1]
-		var nids []string
+		// Always send a JSON array: the API treats a missing / null node_ids as "leave the
+		// members unchanged", so --clear must send [] to really empty the group.
+		nids := []string{}
 		if args[2] != "--clear" {
 			for _, s := range strings.Split(args[2], ",") {
 				if t := strings.TrimSpace(s); t != "" {
 					nids = append(nids, t)
 				}
+			}
+			if len(nids) == 0 {
+				return fail(errors.New("未指定任何节点；如需清空分组请使用 --clear"))
 			}
 		}
 		var updated map[string]any
@@ -2498,6 +2593,14 @@ func cmdVersion(ctx *cliContext) int {
 }
 
 func (c *cliContext) apiDo(method, path string, body any, out any) error {
+	// With an explicit --api every failure (including an unreadable or undecodable response, e.g.
+	// a proxy's HTML error page with status 200) must stop the command: never go offline.
+	explicitErr := func(err error) error {
+		if c.apiExplicit {
+			return &explicitAPIError{URL: c.apiURL, Err: err}
+		}
+		return err
+	}
 	if strings.TrimSpace(c.apiURL) == "" {
 		return errors.New("no running daemon in isolated environment")
 	}
@@ -2505,7 +2608,7 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return explicitErr(err)
 		}
 		r = bytes.NewReader(b)
 	}
@@ -2517,7 +2620,7 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	}
 	req, err := http.NewRequest(method, c.apiURL+path, r)
 	if err != nil {
-		return err
+		return explicitErr(err)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -2536,12 +2639,12 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return explicitErr(err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return err
+		return explicitErr(err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errBody map[string]string
@@ -2551,19 +2654,26 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 		return &apiHTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))}
 	}
 	if out != nil && len(data) > 0 {
-		return json.Unmarshal(data, out)
+		if err := json.Unmarshal(data, out); err != nil {
+			return explicitErr(err)
+		}
 	}
 	return nil
 }
 
 // isDaemonUnreachable returns true ONLY for transport/dial errors when the daemon is not running,
-// never for HTTP 4xx/5xx API responses (e.g. 401 unauthorized or 400 validation errors).
+// never for HTTP 4xx/5xx API responses (e.g. 401 unauthorized or 400 validation errors), and
+// never for a service named explicitly with --api (callers then fail instead of going offline).
 func isDaemonUnreachable(err error) bool {
 	if err == nil {
 		return false
 	}
 	var httpErr *apiHTTPError
 	if errors.As(err, &httpErr) {
+		return false
+	}
+	var explicitErr *explicitAPIError
+	if errors.As(err, &explicitErr) {
 		return false
 	}
 	var urlErr *url.Error
@@ -2582,6 +2692,43 @@ func (c *cliContext) mutateOffline(fn func(*config.Config) error) error {
 		return err
 	}
 	return c.store.Save(cfg)
+}
+
+// writePrivateFileAtomic writes data to path with mode 0600 even when path already exists with
+// wider permissions (os.WriteFile keeps an existing file's mode): the data goes to a 0600
+// temporary file in the same directory, which then atomically replaces path.
+func writePrivateFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".hs-prx-export-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func parseStrictBool(raw string) (bool, error) {
@@ -2917,7 +3064,7 @@ func cmdConfig(ctx *cliContext, args []string) int {
 			if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 				return fail(err)
 			}
-			if err := os.WriteFile(outPath, content, 0o600); err != nil {
+			if err := writePrivateFileAtomic(outPath, content); err != nil {
 				return fail(err)
 			}
 			meta["file"] = outPath

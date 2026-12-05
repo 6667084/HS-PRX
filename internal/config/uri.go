@@ -301,31 +301,134 @@ func parseClashAnyTLSYAML(text string) []Node {
 		cur = nil
 	}
 
+	// Node boundaries follow indentation. dashIndent is the column of the "- " that opened the
+	// current node and keyIndent the column of its keys: first taken from the key on the dash line,
+	// then from the first plain key line (which also copes with a pasted fragment whose first line
+	// lost its indentation). A "- item" indented at least to keyIndent is a block list under the
+	// node's last key (e.g. multi-line alpn), not a new node; deeper plain lines are nested options.
+	dashIndent, keyIndent, learned, listKey := -1, -1, false, ""
+	endNode := func() {
+		flush()
+		dashIndent, keyIndent, learned, listKey = -1, -1, false, ""
+	}
 	for _, rawLine := range lines {
-		trimmed := strings.TrimSpace(rawLine)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		trimmed := strings.TrimSpace(stripYAMLComment(rawLine))
+		if trimmed == "" {
+			continue
+		}
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+		isDash := trimmed == "-" || strings.HasPrefix(trimmed, "- ")
+		if isDash && cur != nil && keyIndent >= 0 && indent >= keyIndent {
+			if listKey != "" {
+				if item := yamlScalar(strings.TrimPrefix(trimmed, "-")); item != "" {
+					if cur[listKey] != "" {
+						cur[listKey] += "," + item
+					} else {
+						cur[listKey] = item
+					}
+				}
+			}
 			continue
 		}
 		if strings.HasPrefix(trimmed, "- {") && strings.HasSuffix(trimmed, "}") {
-			flush()
+			endNode()
 			inner := strings.TrimSuffix(strings.TrimPrefix(trimmed, "- {"), "}")
 			cur = parseInlineKV(inner)
-			flush()
+			endNode()
 			continue
 		}
-		if strings.HasPrefix(trimmed, "- ") {
-			flush()
+		if isDash {
+			endNode()
 			cur = map[string]string{}
-			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+			rest := strings.TrimPrefix(trimmed, "-")
+			dashIndent = indent
+			keyIndent = indent + 1 + len(rest) - len(strings.TrimLeft(rest, " \t"))
+			trimmed = strings.TrimSpace(rest)
+		} else if cur != nil {
+			switch {
+			case indent <= dashIndent:
+				// A line at or left of the node's dash closes the node (e.g. "proxy-groups:").
+				endNode()
+				continue
+			case !learned:
+				keyIndent, learned = indent, true
+			case indent > keyIndent:
+				// Nested mapping below a node key (e.g. smux options): not a node field.
+				continue
+			case indent < keyIndent:
+				endNode()
+				continue
+			}
 		}
 		if cur != nil {
 			if k, v, ok := splitYAMLKV(trimmed); ok {
-				cur[strings.ToLower(k)] = v
+				k = strings.ToLower(k)
+				cur[k] = v
+				listKey = ""
+				if v == "" {
+					listKey = k
+				}
 			}
 		}
 	}
 	flush()
 	return nodes
+}
+
+// stripYAMLComment removes a YAML comment from line: a "#" at the start or after whitespace,
+// outside quoted scalars (a#b, or "pass # x" in quotes, are values, not comments). A quote only
+// opens a quoted scalar where one can start, so the apostrophe in  name: Bob's  is plain text.
+// Inside double quotes a backslash escapes the next character; inside single quotes a doubled
+// single quote is a literal quote. The scan is byte-wise: every byte it looks at is ASCII, and UTF-8 continuation
+// bytes never collide with them.
+func stripYAMLComment(line string) string {
+	var quote byte
+	prev := byte(' ')
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote == '"':
+			if c == '\\' {
+				i++ // the escaped character cannot close the scalar
+				prev = 'x'
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+		case quote == '\'':
+			if c == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					prev = 'x'
+					continue
+				}
+				quote = 0
+			}
+		case (c == '"' || c == '\'') && strings.IndexByte(" \t:,[{-", prev) >= 0:
+			quote = c
+		case c == '#' && (prev == ' ' || prev == '\t'):
+			return line[:i]
+		}
+		prev = c
+	}
+	return line
+}
+
+// yamlScalar returns the value of a YAML scalar: double-quoted scalars have their escapes
+// resolved, single-quoted ones their doubled single quotes; anything else only loses stray
+// surrounding quotes.
+func yamlScalar(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		if u, err := strconv.Unquote(v); err == nil {
+			return u
+		}
+	}
+	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
+		return strings.ReplaceAll(v[1:len(v)-1], "''", "'")
+	}
+	return strings.Trim(v, `"'`)
 }
 
 func parseInlineKV(inner string) map[string]string {
@@ -377,7 +480,5 @@ func splitYAMLKV(s string) (string, string, bool) {
 		return "", "", false
 	}
 	k := strings.TrimSpace(s[:idx])
-	v := strings.TrimSpace(s[idx+1:])
-	v = strings.Trim(v, `"'`)
-	return k, v, true
+	return k, yamlScalar(s[idx+1:]), true
 }

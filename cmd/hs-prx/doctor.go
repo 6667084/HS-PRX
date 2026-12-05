@@ -303,9 +303,9 @@ func runDoctor(c *cliContext, d doctorDeps) doctor.Report {
 	items = append(items, doctor.CheckService(doctor.ServiceFacts{
 		RuntimeFound: rtListen != "",
 		PID:          rtPID,
-		APIURL:       apiBase,
+		APIURL:       displayAPIURL(apiBase),
 		HealthzOK:    running,
-		HealthzErr:   rt.healthzErr,
+		HealthzErr:   scrubAPIErrorText(apiBase, rt.healthzErr),
 	}, env))
 	items = append(items, doctor.CheckAutostart(env, autostartErr))
 
@@ -638,4 +638,25 @@ func (c *cliContext) apiGetCtx(ctx context.Context, path string, out any) error 
 		return &apiHTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("API HTTP %d", resp.StatusCode)}
 	}
 	return json.Unmarshal(data, out)
+}
+
+// displayAPIURL drops any user:password@ part of an API address before it is shown in a report.
+func displayAPIURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	if u.User == nil {
+		return raw
+	}
+	u.User = nil
+	return u.String()
+}
+
+// scrubAPIErrorText removes the credentials of raw (if any) from an error message.
+func scrubAPIErrorText(raw, msg string) string {
+	if msg == "" {
+		return ""
+	}
+	return scrubAPIError(raw, errors.New(msg))
 }

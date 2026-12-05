@@ -1099,7 +1099,12 @@ func cmdWebToken(ctx *cliContext, args []string) int {
 			Token string `json:"token"`
 		}
 		apiErr := ctx.apiDo(http.MethodPost, "/api/web/token/rotate", nil, &res)
-		live := apiErr == nil && res.Token != ""
+		if apiErr == nil && strings.TrimSpace(res.Token) == "" {
+			// The service answered but returned no token: never fall back to rewriting the local
+			// config behind a running service.
+			return fail(errors.New("服务已处理请求但没有返回新令牌，本地配置未改动；请用 hs-prx web token --show 查看当前令牌"))
+		}
+		live := apiErr == nil
 		newTok := res.Token
 		if !live {
 			if apiErr != nil && !isDaemonUnreachable(apiErr) {

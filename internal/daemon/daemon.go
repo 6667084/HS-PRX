@@ -448,13 +448,9 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 			}
 		}
 		if opts.System {
-			if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
-				return Info{}, fmt.Errorf("重载 systemd 失败：%w（%s）", err, strings.TrimSpace(string(out)))
+			if err := enableAndRestartLinuxUnit(true); err != nil {
+				return Info{}, err
 			}
-			if out, err := exec.Command("systemctl", "enable", "--now", linuxUnit).CombinedOutput(); err != nil {
-				return Info{}, fmt.Errorf("启用系统自启服务失败：%w（%s）", err, strings.TrimSpace(string(out)))
-			}
-			_ = exec.Command("systemctl", "restart", linuxUnit).Run()
 			return Status(true)
 		}
 
@@ -462,18 +458,40 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 		if u, err := user.Current(); err == nil && u.Username != "" {
 			_ = exec.Command("loginctl", "enable-linger", u.Username).Run()
 		}
-		if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
-			return Info{}, fmt.Errorf("重载用户 systemd 失败：%w（%s）", err, strings.TrimSpace(string(out)))
+		if err := enableAndRestartLinuxUnit(false); err != nil {
+			return Info{}, err
 		}
-		if out, err := exec.Command("systemctl", "--user", "enable", "--now", linuxUnit).CombinedOutput(); err != nil {
-			return Info{}, fmt.Errorf("启用用户自启服务失败：%w（%s）", err, strings.TrimSpace(string(out)))
-		}
-		_ = exec.Command("systemctl", "--user", "restart", linuxUnit).Run()
 		return Status(false)
 
 	default:
 		return Info{}, fmt.Errorf("当前操作系统 %s 不支持开机自启管理", runtime.GOOS)
 	}
+}
+
+// enableAndRestartLinuxUnit reloads systemd, enables the unit for boot and then (re)starts it
+// exactly once, so a unit that was already running picks up the new unit file and binary. Every
+// step's failure is returned: the caller must never report a service as started when it is not.
+func enableAndRestartLinuxUnit(system bool) error {
+	var scope []string
+	what, reloadWhat := "系统", ""
+	if !system {
+		scope = []string{"--user"}
+		what, reloadWhat = "用户", "用户"
+	}
+	run := func(args ...string) ([]byte, error) {
+		return systemctlRun(append(append([]string(nil), scope...), args...)...)
+	}
+	if out, err := run("daemon-reload"); err != nil {
+		return fmt.Errorf("重载%s systemd 失败：%w（%s）", reloadWhat, err, strings.TrimSpace(string(out)))
+	}
+	if out, err := run("enable", linuxUnit); err != nil {
+		return fmt.Errorf("启用%s自启服务失败：%w（%s）", what, err, strings.TrimSpace(string(out)))
+	}
+	// restart also starts a stopped unit; `enable --now` followed by restart would start it twice.
+	if out, err := run("restart", linuxUnit); err != nil {
+		return fmt.Errorf("启动%s自启服务失败：%w（%s）", what, err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 func resolveTargetUserHome(opts InstallOptions) (string, string) {

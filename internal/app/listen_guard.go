@@ -120,11 +120,20 @@ func missingListenEndpoints(cfg config.Config, local map[netip.Addr]struct{}) ma
 }
 
 // filter returns cfg with every port whose listen address is missing disabled (so the core
-// neither binds it nor routes for it) together with those ports. When local addresses cannot
-// be read the configuration is returned unchanged, exactly as before this guard existed.
+// neither binds it nor routes for it) together with those ports. A port that is already waiting
+// keeps waiting until its address exists AND can be bound: when several waiting addresses show
+// up at once, one that is still occupied must not be handed back to the core, where its bind
+// failure would stop every other port. Ports the running core already serves are never
+// bind-checked (the core itself holds them). When local addresses cannot be read the
+// configuration is returned unchanged, exactly as before this guard existed.
 func (g *listenGuard) filter(cfg config.Config) (config.Config, map[string]skippedListen) {
 	g.mu.Lock()
 	lister := g.localAddrs
+	bind := g.bindCheck
+	waiting := make(map[string]struct{}, len(g.skipped))
+	for id := range g.skipped {
+		waiting[id] = struct{}{}
+	}
 	g.mu.Unlock()
 	if lister == nil {
 		return cfg, nil
@@ -134,6 +143,23 @@ func (g *listenGuard) filter(cfg config.Config) (config.Config, map[string]skipp
 		return cfg, nil
 	}
 	missing := missingListenEndpoints(cfg, local)
+	if bind != nil && len(waiting) > 0 {
+		for _, ep := range cfg.Endpoints {
+			if _, wasWaiting := waiting[ep.ID]; !wasWaiting || !ep.Enabled {
+				continue
+			}
+			if _, stillMissing := missing[ep.ID]; stillMissing {
+				continue
+			}
+			addr, ok := specificListenAddr(ep.Listen)
+			if !ok {
+				continue
+			}
+			if bind(addr, ep.Port) != nil {
+				missing[ep.ID] = skippedListen{Addr: addr, Port: ep.Port, Name: ep.Name}
+			}
+		}
+	}
 	if len(missing) == 0 {
 		return cfg, nil
 	}

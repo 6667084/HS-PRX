@@ -1056,9 +1056,21 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	var next config.Config
-	if err := decodeJSON(r, &next); err != nil {
+	// This endpoint replaces the whole configuration: a body of null, [] or {} would decode to
+	// an empty Config and wipe every node and port, so only a non-empty JSON object is accepted.
+	var raw json.RawMessage
+	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
+		writeError(w, http.StatusBadRequest, "请求体必须是非空的 JSON 对象（完整配置）")
+		return
+	}
+	var next config.Config
+	if err := json.Unmarshal(raw, &next); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
 		return
 	}
 	isExtWeb := s.isExternalWebRequest(r)
@@ -1806,6 +1818,9 @@ func (s *Server) handleAddNode(w http.ResponseWriter, r *http.Request) {
 			found := false
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == req.BindEndpointID {
+					if err := c.BindGroupConflict(c.Endpoints[i], node.GroupID); err != nil {
+						return err
+					}
 					if c.Endpoints[i].GroupID != "" {
 						if node.GroupID == "" {
 							node.GroupID = c.Endpoints[i].GroupID
@@ -2106,6 +2121,9 @@ func (s *Server) handleImportNodes(w http.ResponseWriter, r *http.Request) {
 			found := false
 			for i := range c.Endpoints {
 				if c.Endpoints[i].ID == req.BindEndpointID {
+					if err := c.BindGroupConflict(c.Endpoints[i], groupID); err != nil {
+						return err
+					}
 					if c.Endpoints[i].GroupID != "" {
 						if groupID == "" {
 							for j := range parsed {
@@ -2897,6 +2915,26 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// sseAlert is an alert as sent on the event stream: the event plus the alert settings in force
+// when it is written. An attached desktop decides on notification / popup from these instead of
+// the last status snapshot, which may still predate a switch the user just flipped (both share
+// one stream, and the snapshot of that change can be sent after the alert).
+type sseAlert struct {
+	notify.Event
+	AlertConfig sseAlertConfig `json:"alert_config"`
+}
+
+// sseAlertConfig carries only the desktop switches (never the webhook URL).
+type sseAlertConfig struct {
+	DesktopNotify bool `json:"desktop_notify"`
+	CriticalPopup bool `json:"critical_popup"`
+}
+
+func (s *Server) sseAlertSettings() sseAlertConfig {
+	a := s.engine.Config().Alerts
+	return sseAlertConfig{DesktopNotify: a.DesktopNotify, CriticalPopup: a.CriticalPopup}
+}
+
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") || r.URL.Query().Get("stream") == "1" {
 		flusher, ok := w.(http.Flusher)
@@ -2957,7 +2995,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				if !open {
 					return
 				}
-				if b, err := json.Marshal(ev); err == nil {
+				if b, err := json.Marshal(sseAlert{Event: ev, AlertConfig: s.sseAlertSettings()}); err == nil {
 					if !writeSSE("alert", b) {
 						return
 					}

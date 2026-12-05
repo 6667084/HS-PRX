@@ -611,23 +611,26 @@ func (m *Manager) UpdateRules(ctx context.Context) (RulesResult, error) {
 		})
 	}
 
-	// Stage 2: Commit changed files atomically.
+	// Stage 2: Commit the changed files as one batch: all of them are replaced or none is.
 	var changed []string
 	var installed []string
+	var updates []ruleFileUpdate
 	newHashes := make(map[string]string, len(staged))
 	for _, item := range staged {
 		if fileSHA256(item.dest) != item.hash {
-			if err := writeAtomicBytes(item.dest, item.data, 0o644); err != nil {
-				m.setRulesErr(err)
-				return RulesResult{}, err
-			}
+			updates = append(updates, ruleFileUpdate{dest: item.dest, data: item.data})
 			changed = append(changed, item.name)
 		}
 		newHashes[item.name] = item.hash
 		installed = append(installed, item.name)
 	}
-	if len(changed) > 0 {
+	if len(updates) > 0 {
+		err := commitRuleFiles(updates)
 		syncDir(m.paths.RulesDir)
+		if err != nil {
+			m.setRulesErr(err)
+			return RulesResult{}, err
+		}
 	}
 
 	m.mu.Lock()
@@ -972,37 +975,159 @@ func fileSHA256(path string) string {
 }
 
 func writeAtomicBytes(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".upd-tmp-*")
+	tmpName, err := writeTempBytes(filepath.Dir(path), data, perm)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		return err
+	}
+	return nil
+}
+
+// writeTempBytes writes data to a new, synced temporary file in dir and returns its path.
+func writeTempBytes(dir string, data []byte, perm os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(dir, ".upd-tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return fail(err)
 	}
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+		return fail(err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+		return fail(err)
 	}
 	if err := tmp.Close(); err != nil {
-		return err
+		_ = os.Remove(tmpName)
+		return "", err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
+	return tmpName, nil
+}
+
+// ruleFileUpdate is one rule-set file replaced as part of a batch.
+type ruleFileUpdate struct {
+	dest string
+	data []byte
+}
+
+// Hooks for tests: renameRuleFile moves a staged rule file into place, writeRuleTemp stages new
+// contents (or a copy of the old ones), linkRuleBackup keeps the old file under a second name.
+var (
+	renameRuleFile = os.Rename
+	writeRuleTemp  = writeTempBytes
+	linkRuleBackup = os.Link
+)
+
+// reserveTempName returns an unused name for a hidden file in dir.
+func reserveTempName(dir, pattern string) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
 	}
-	cleanup = false
+	name := f.Name()
+	_ = f.Close()
+	if err := os.Remove(name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// commitRuleFiles replaces every file in updates or none of them. Before anything is replaced,
+// the new contents are written to temporary files next to their destinations and each existing
+// file gets a backup in the same directory (a hard link, which needs no space; a copy only when
+// linking is not possible). Only then are the files renamed into place. When a rename fails, the
+// files already replaced are restored by renaming their backups back (or removed if they did not
+// exist before): the rollback itself never has to write file contents, so it also works when
+// the disk is full.
+func commitRuleFiles(updates []ruleFileUpdate) error {
+	type preparedRule struct {
+		dest   string
+		tmp    string
+		backup string // "" when dest did not exist before
+	}
+	prepared := make([]preparedRule, 0, len(updates))
+	keepBackups := map[string]bool{}
+	defer func() {
+		for _, p := range prepared {
+			if p.tmp != "" {
+				_ = os.Remove(p.tmp)
+			}
+			if p.backup != "" && !keepBackups[p.backup] {
+				_ = os.Remove(p.backup)
+			}
+		}
+	}()
+
+	for _, u := range updates {
+		dir, name := filepath.Dir(u.dest), filepath.Base(u.dest)
+		p := preparedRule{dest: u.dest}
+		info, err := os.Stat(u.dest)
+		switch {
+		case err == nil && info.IsDir():
+			return fmt.Errorf("规则文件 %s 的位置被目录占用，已取消本次更新", name)
+		case err == nil:
+			backup, rerr := reserveTempName(dir, ".upd-bak-*")
+			if rerr == nil {
+				rerr = linkRuleBackup(u.dest, backup)
+			}
+			if rerr != nil {
+				// No hard links here: keep a copy instead (this one needs space, but it is made
+				// before anything is replaced, so running out of space just cancels the update).
+				old, readErr := os.ReadFile(u.dest)
+				if readErr != nil {
+					return fmt.Errorf("读取现有规则文件 %s 失败，已取消本次更新：%w", name, readErr)
+				}
+				if backup, rerr = writeRuleTemp(dir, old, info.Mode().Perm()); rerr != nil {
+					return fmt.Errorf("备份现有规则文件 %s 失败，已取消本次更新：%w", name, rerr)
+				}
+			}
+			p.backup = backup
+		case !errors.Is(err, os.ErrNotExist):
+			return fmt.Errorf("检查规则文件 %s 失败，已取消本次更新：%w", name, err)
+		}
+		// Record the backup before staging, so the deferred cleanup removes it on failure.
+		prepared = append(prepared, p)
+		tmp, err := writeRuleTemp(dir, u.data, 0o644)
+		if err != nil {
+			return fmt.Errorf("写入规则文件 %s 失败，已取消本次更新：%w", name, err)
+		}
+		prepared[len(prepared)-1].tmp = tmp
+	}
+
+	for i := range prepared {
+		err := renameRuleFile(prepared[i].tmp, prepared[i].dest)
+		if err == nil {
+			prepared[i].tmp = ""
+			continue
+		}
+		var rollbackErrs []error
+		for j := i - 1; j >= 0; j-- {
+			p := prepared[j]
+			if p.backup != "" {
+				if rerr := os.Rename(p.backup, p.dest); rerr != nil {
+					keepBackups[p.backup] = true
+					rollbackErrs = append(rollbackErrs, fmt.Errorf("恢复 %s 失败（旧文件保留在 %s）：%w", filepath.Base(p.dest), p.backup, rerr))
+				}
+			} else if rerr := os.Remove(p.dest); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				rollbackErrs = append(rollbackErrs, fmt.Errorf("移除 %s 失败：%w", filepath.Base(p.dest), rerr))
+			}
+		}
+		if len(rollbackErrs) > 0 {
+			return fmt.Errorf("替换规则文件 %s 失败：%w；且恢复本批次已替换的文件时出错：%w",
+				filepath.Base(prepared[i].dest), err, errors.Join(rollbackErrs...))
+		}
+		return fmt.Errorf("替换规则文件 %s 失败，本批次已替换的文件已恢复：%w", filepath.Base(prepared[i].dest), err)
+	}
 	return nil
 }
 

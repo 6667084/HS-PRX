@@ -841,6 +841,24 @@ func (c Config) EffectiveEndpointNodeIDs(ep Endpoint) []string {
 	return out
 }
 
+// BindGroupConflict reports whether new nodes placed in groupID can be bound to ep. A port that
+// follows a group only routes that group's members, so binding nodes of another group to it would
+// look successful while the port never gets them.
+func (c Config) BindGroupConflict(ep Endpoint, groupID string) error {
+	groupID = strings.TrimSpace(groupID)
+	if ep.GroupID == "" || groupID == "" || groupID == ep.GroupID {
+		return nil
+	}
+	groupLabel := func(id string) string {
+		if g, ok := c.FindGroup(id); ok && strings.TrimSpace(g.Name) != "" {
+			return fmt.Sprintf("「%s」（%s）", g.Name, id)
+		}
+		return fmt.Sprintf("「%s」", id)
+	}
+	return fmt.Errorf("端口 %s 跟随分组%s，节点却被指定到分组%s，该端口不会使用这些节点；请不指定分组、改选分组%s，或绑定到其他端口",
+		ep.ID, groupLabel(ep.GroupID), groupLabel(groupID), groupLabel(ep.GroupID))
+}
+
 func (c Config) FindNode(id string) (Node, bool) {
 	for _, n := range c.Nodes {
 		if n.ID == id {

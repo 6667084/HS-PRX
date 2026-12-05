@@ -140,6 +140,8 @@ func TestListenGuardSkipsMissingAddressAndWarnsOnce(t *testing.T) {
 	eng := newGuardTestEngine(t, cfg)
 	addrs := newFakeAddrs("127.0.0.1", "10.20.30.40")
 	eng.listen.localAddrs = addrs.list
+	// The fake addresses are not really on this host: treat a reappeared address as bindable.
+	eng.listen.bindCheck = func(netip.Addr, int) error { return nil }
 	eng.listen.interval = time.Hour // the poller must not fire in this test
 
 	view := eng.coreConfigLocked(eng.Config())
@@ -276,6 +278,70 @@ func TestListenGuardPollerWaitsUntilBindable(t *testing.T) {
 	bindable = true
 	if ids := g.appeared(); len(ids) != 1 {
 		t.Fatalf("bindable address must be reported, got %v", ids)
+	}
+}
+
+// Two waiting ports whose addresses show up together: only the one that can really be bound
+// goes back to the core; the occupied one keeps waiting (and keeps the poller running) instead
+// of being compiled in, where its bind failure would take every other port down with it.
+func TestListenGuardRecoveryKeepsBusyPortWaiting(t *testing.T) {
+	cfg := listenGuardTestConfig()
+	eng := newGuardTestEngine(t, cfg)
+	addrs := newFakeAddrs("127.0.0.1")
+	eng.listen.localAddrs = addrs.list
+	eng.listen.interval = time.Hour
+	busy := map[int]bool{41003: true}
+	var bindMu sync.Mutex
+	eng.listen.bindCheck = func(_ netip.Addr, port int) error {
+		bindMu.Lock()
+		defer bindMu.Unlock()
+		if busy[port] {
+			return errTestBind
+		}
+		return nil
+	}
+	t.Cleanup(func() { eng.armListenPoller(false) })
+
+	initial := compiledInboundTags(t, eng.coreConfigLocked(eng.Config()))
+	if initial[singbox.EndpointInboundTag("ep-lan")] || initial[singbox.EndpointInboundTag("ep-docker")] {
+		t.Fatal("both ports must wait while their addresses are missing")
+	}
+
+	addrs.add("10.20.30.40")
+	addrs.add("172.17.0.1")
+	if got := eng.listen.appeared(); len(got) != 1 || got[0] != "ep-docker" {
+		t.Fatalf("only the bindable port may trigger a recovery, got %v", got)
+	}
+	tags := compiledInboundTags(t, eng.coreConfigLocked(eng.Config()))
+	if !tags[singbox.EndpointInboundTag("ep-docker")] {
+		t.Fatal("the bindable port must be compiled again")
+	}
+	if tags[singbox.EndpointInboundTag("ep-lan")] {
+		t.Fatal("the occupied port must not be handed back to the core")
+	}
+	if !eng.listen.isSkipped("ep-lan") || eng.listen.isSkipped("ep-docker") {
+		t.Fatalf("waiting state wrong: ep-lan=%v ep-docker=%v", eng.listen.isSkipped("ep-lan"), eng.listen.isSkipped("ep-docker"))
+	}
+	eng.listen.mu.Lock()
+	polling := eng.listen.pollCancel != nil
+	eng.listen.mu.Unlock()
+	if !polling {
+		t.Fatal("the poller must keep running while the occupied port waits")
+	}
+	if got := listenWarnings(eng, "ep-lan"); got != 1 {
+		t.Fatalf("the still-waiting port must not be announced again, got %d warnings", got)
+	}
+
+	// Once the port is free it is recovered like any other waiting port.
+	bindMu.Lock()
+	busy[41003] = false
+	bindMu.Unlock()
+	if got := eng.listen.appeared(); len(got) != 1 || got[0] != "ep-lan" {
+		t.Fatalf("freed port must be reported, got %v", got)
+	}
+	tags = compiledInboundTags(t, eng.coreConfigLocked(eng.Config()))
+	if !tags[singbox.EndpointInboundTag("ep-lan")] || eng.listen.isSkipped("ep-lan") {
+		t.Fatal("freed port must be compiled again and stop waiting")
 	}
 }
 

@@ -13,7 +13,7 @@
 | 代码中的版本号 | `Makefile` `VERSION ?= 1.12.0`，`internal/app/engine.go` `Version = "1.12.0"` |
 | 最近一次 CI / Release | CI 与 Release 工作流均成功（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.12.0` 与 `latest`，amd64 + arm64 多架构，**公开** |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.12.0` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开**（2026-12-05 实测可匿名拉取清单） |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
 | 开放议题 | 无（`gh issue list`） |
 
@@ -132,7 +132,13 @@
   - macOS：通知权限查询的跨线程读写；
   - 后端 12 条：配置接口、显式 `--api`、导出权限、监听守卫、信号、附着告警与重连、`daemon` 启动错误、分组冲突、Clash `alpn`、规则回滚、`group assign --clear`；
   - 脚本与发布工作流。
-- **没做**：第五节第 8、9 条与第三节新增的未验证项；Actions Node 20 升级（第 6 条）。
+- **发布**：
+  - CI（运行 47461718913）与 Release 工作流（运行 47462118723）全部成功；
+  - 23 个附件下载后，对照 `SHA256SUMS.txt` 全部通过；
+  - GHCR 上 `1.12.0` 与 `latest` 为同一个多架构摘要；
+  - arm64 离线镜像包 `docker load` 后运行 `--version` 正常；
+  - Release 说明已改为中文。
+- **没做**：第五节第 8–11 条与第三节新增的未验证项；Actions Node 20 升级（第 6 条）。
 - **事故记录**：Codex 全项目审查（非只读模式，在仓库副本里跑）时执行过宿主 `launchctl bootout`，作用于用户 GUI 域的 `io.hsprx.daemon`，并启动过未记录 PID 的子进程。事后只读核对：
   - 本机正在运行的 HS-PRX 应用与内核进程未受影响；
   - `system/io.hsprx.daemon` 仍已加载；

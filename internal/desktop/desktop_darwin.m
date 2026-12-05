@@ -1714,14 +1714,14 @@ int hs_prx_darwin_notification_status(int refresh) {
     @autoreleasepool {
         @try {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block int result = atomic_load(&gNotifyAuthStatus);
             UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
             [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
-                result = hsPrxMapAuthStatus(settings.authorizationStatus);
-                atomic_store(&gNotifyAuthStatus, result);
+                atomic_store(&gNotifyAuthStatus, hsPrxMapAuthStatus(settings.authorizationStatus));
                 dispatch_semaphore_signal(sem);
             }];
             dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)));
+            // Read through the atomic: on timeout the callback may still be writing concurrently.
+            int result = atomic_load(&gNotifyAuthStatus);
             return result < 0 ? 0 : result;
         } @catch (NSException *ex) {
             return -1;

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/app"
@@ -28,6 +29,43 @@ type Options struct {
 	Minimized    bool
 	OnQuit       func()
 	OnAppRestart func(targetKind, targetPath, version string, serverPID int)
+	AttachTarget *AttachTarget // attached mode only: where the daemon is now (see AttachTarget)
+}
+
+// AttachTarget tracks where an attached desktop reaches its daemon. The daemon may restart on
+// another port or with a new desktop key while the desktop stays attached, so Current looks
+// both up again every time; whatever cannot be read right now keeps the last known value, and
+// a default address such as 127.0.0.1:23330 is never guessed.
+type AttachTarget struct {
+	resolve func() (apiURL, desktopKey string)
+
+	mu         sync.Mutex
+	apiURL     string
+	desktopKey string
+}
+
+// NewAttachTarget starts from the address and desktop key used to attach; resolve returns the
+// daemon's current ones, or "" for what it cannot read.
+func NewAttachTarget(resolve func() (apiURL, desktopKey string), apiURL, desktopKey string) *AttachTarget {
+	return &AttachTarget{resolve: resolve, apiURL: apiURL, desktopKey: desktopKey}
+}
+
+// Current returns the daemon's current API address and desktop key.
+func (t *AttachTarget) Current() (apiURL, desktopKey string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.apiURL, t.desktopKey = resolveAttachTarget(t.resolve, t.apiURL, t.desktopKey)
+	return t.apiURL, t.desktopKey
+}
+
+// daemonAPIDo sends a tray management request to the daemon. When attached, the daemon's
+// current address and desktop key are looked up first instead of using the ones from startup.
+func (o Options) daemonAPIDo(method, path string, body any, out any) error {
+	baseURL, desktopKey := o.APIURL, o.DesktopKey
+	if o.AttachTarget != nil {
+		baseURL, desktopKey = o.AttachTarget.Current()
+	}
+	return desktopAPIDo(baseURL, o.APIToken, desktopKey, method, path, body, out)
 }
 
 type TrayModel struct {
@@ -134,11 +172,28 @@ func resolveInitialDesktopConfig(opts Options) config.DesktopConfig {
 	}
 	if opts.APIURL != "" {
 		var snap app.StatusSnapshot
-		if err := desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodGet, "/api/status", nil, &snap); err == nil {
+		if err := opts.daemonAPIDo(http.MethodGet, "/api/status", nil, &snap); err == nil {
 			return snap.Desktop
 		}
 	}
 	return config.DefaultConfig().Desktop
+}
+
+// resolveAttachTarget asks resolve for the attached daemon's current address and desktop key.
+// Whatever it cannot find (no resolver, empty address or key) keeps the previous value, so a
+// daemon that is momentarily down never sends the desktop to some default address.
+func resolveAttachTarget(resolve func() (string, string), baseURL, desktopKey string) (string, string) {
+	if resolve == nil {
+		return baseURL, desktopKey
+	}
+	liveURL, liveKey := resolve()
+	if strings.TrimSpace(liveURL) == "" {
+		return baseURL, desktopKey
+	}
+	if strings.TrimSpace(liveKey) == "" {
+		liveKey = desktopKey
+	}
+	return liveURL, liveKey
 }
 
 func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out any) error {
@@ -189,18 +244,47 @@ func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out
 	return nil
 }
 
+// dispatchAttachedAlert shows a daemon alert on this desktop exactly like the in-process
+// notifier would (notify.Dispatcher.Emit): native notifications only when desktop_notify is on,
+// the modal popup only when critical_popup is on.
+func dispatchAttachedAlert(ev notify.Event, alerts config.AlertConfig, onCritical func(title, message string), onNotify func(title, message string, urgent bool)) {
+	switch ev.Severity {
+	case notify.SeverityCritical:
+		if alerts.DesktopNotify && onNotify != nil {
+			onNotify(ev.Title, ev.Message, true)
+		}
+		if alerts.CriticalPopup && onCritical != nil {
+			onCritical(ev.Title, ev.Message)
+		}
+	case notify.SeverityWarning, notify.SeverityInfo:
+		if alerts.DesktopNotify && onNotify != nil &&
+			(ev.Type == notify.TypeFailover || ev.Type == notify.TypeRecovered || ev.Type == notify.TypeTest) {
+			onNotify(ev.Title, ev.Message, false)
+		}
+	}
+}
+
 // watchAttachedDaemon subscribes to an already-running HS-PRX daemon's SSE stream so that
 // attached desktop instances still get real-time tray updates, desktop visibility sync, native notifications, critical popups, and coordinated self-update restarts.
-func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool), onAppRestart func(targetKind, targetPath, version string, serverPID int)) {
+// target (Options.AttachTarget, may be nil) is asked for the daemon's address and desktop key
+// before every (re)connect, because a restarted daemon may listen on another port.
+func watchAttachedDaemon(ctx context.Context, target *AttachTarget, baseURL, token, desktopKey string, onStatus func(app.StatusSnapshot), onCritical func(title, message string), onNotify func(title, message string, urgent bool), onAppRestart func(targetKind, targetPath, version string, serverPID int)) {
 	if strings.TrimSpace(baseURL) == "" {
 		return
 	}
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: nil},
 	}
+	// Alert settings of the attached daemon, refreshed from every status snapshot. Until the
+	// first snapshot arrives the defaults apply (the daemon sends one as soon as the stream opens).
+	alerts := config.DefaultConfig().Alerts
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		// Re-resolve on every (re)connect: a restarted daemon may listen on a new port.
+		if target != nil {
+			baseURL, desktopKey = target.Current()
 		}
 		streamURL := strings.TrimRight(baseURL, "/") + "/api/events?stream=1"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
@@ -228,8 +312,13 @@ func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string,
 				switch eventName {
 				case "status":
 					var snap app.StatusSnapshot
-					if json.Unmarshal([]byte(payload), &snap) == nil && onStatus != nil {
-						onStatus(snap)
+					if json.Unmarshal([]byte(payload), &snap) == nil {
+						// The daemon sends a snapshot when the stream opens and after every config
+						// change, so this always reflects the user's current alert settings.
+						alerts = snap.AlertConfig
+						if onStatus != nil {
+							onStatus(snap)
+						}
 					}
 				case "app_restarting":
 					var info struct {
@@ -242,18 +331,17 @@ func watchAttachedDaemon(ctx context.Context, baseURL, token, desktopKey string,
 						go onAppRestart(info.TargetKind, info.TargetPath, info.Version, info.ServerPID)
 					}
 				case "alert":
-					var ev notify.Event
-					if json.Unmarshal([]byte(payload), &ev) == nil {
-						if ev.Severity == notify.SeverityCritical {
-							if onNotify != nil {
-								onNotify(ev.Title, ev.Message, true)
-							}
-							if onCritical != nil {
-								onCritical(ev.Title, ev.Message)
-							}
-						} else if onNotify != nil && (ev.Type == notify.TypeFailover || ev.Type == notify.TypeRecovered || ev.Type == notify.TypeTest) {
-							onNotify(ev.Title, ev.Message, false)
+					var msg struct {
+						notify.Event
+						// Settings in force when the daemon sent the alert (newer daemons); they
+						// win over the last snapshot, which may predate a switch just flipped.
+						AlertConfig *config.AlertConfig `json:"alert_config"`
+					}
+					if json.Unmarshal([]byte(payload), &msg) == nil {
+						if msg.AlertConfig != nil {
+							alerts = *msg.AlertConfig
 						}
+						dispatchAttachedAlert(msg.Event, alerts, onCritical, onNotify)
 					}
 				}
 				eventName = ""

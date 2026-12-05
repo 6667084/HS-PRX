@@ -10,6 +10,7 @@ int hs_prx_linux_run(const char *url, const char *title, int minimized, int hide
 void hs_prx_linux_update_tray(const char *tooltip, const char *app_update_latest, int hide_taskbar, int hide_tray);
 void hs_prx_linux_show_critical(const char *title, const char *message);
 void hs_prx_linux_quit(void);
+void hs_prx_linux_activate(void);
 */
 import "C"
 
@@ -20,14 +21,17 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/6667084/HS-PRX/internal/app"
+	"github.com/6667084/HS-PRX/internal/config"
 )
 
 var (
-	linuxMu   sync.RWMutex
-	linuxOpts Options
+	linuxMu       sync.RWMutex
+	linuxOpts     Options
+	linuxActivate *activateListener
 )
 
 func init() {
@@ -62,6 +66,15 @@ func Run(opts Options) error {
 	watchCtx, watchCancel := context.WithCancel(context.Background())
 	defer watchCancel()
 
+	// A second launch (app menu, autostart while running) asks this instance to show its window
+	// through ActivateExisting (see activate_socket.go).
+	if l := listenActivate(activateSocketPath(), func() { C.hs_prx_linux_activate() }); l != nil {
+		linuxMu.Lock()
+		linuxActivate = l
+		linuxMu.Unlock()
+		defer l.Close()
+	}
+
 	if opts.Engine != nil {
 		opts.Engine.Notifier().SetCriticalDialogHook(func(title, message string) {
 			showLinuxCritical(title, message)
@@ -71,7 +84,7 @@ func Run(opts Options) error {
 		})
 		go pushLinuxSnapshot(opts.Engine.Status())
 	} else if opts.APIURL != "" {
-		go watchAttachedDaemon(watchCtx, opts.APIURL, opts.APIToken, opts.DesktopKey,
+		go watchAttachedDaemon(watchCtx, opts.AttachTarget, opts.APIURL, opts.APIToken, opts.DesktopKey,
 			func(snap app.StatusSnapshot) {
 				pushLinuxSnapshot(snap)
 			},
@@ -108,7 +121,22 @@ func Quit() {
 	C.hs_prx_linux_quit()
 }
 
-func ActivateExisting(pid int) {}
+// activateSocketPath is the per-user socket a running desktop instance listens on.
+func activateSocketPath() string {
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		return ""
+	}
+	return activateSocketPathFor(paths.RuntimeDir, os.Getenv("XDG_RUNTIME_DIR"))
+}
+
+// ActivateExisting asks the already running desktop instance (holder of the desktop lock) to
+// bring its window forward. pid is unused on Linux: the request goes through the instance's
+// per-user socket, so nothing can ever be delivered to an unrelated process.
+func ActivateExisting(pid int) {
+	_ = pid
+	requestActivate(activateSocketPath(), 5*time.Second)
+}
 
 func showLinuxCritical(title, message string) {
 	cTitle := C.CString(title)
@@ -145,7 +173,7 @@ func hsPrxLinuxProbeNow() {
 	}
 	if opts.APIURL != "" {
 		go func() {
-			_ = desktopAPIDo(opts.APIURL, opts.APIToken, opts.DesktopKey, http.MethodPost, "/api/nodes/probe", map[string]string{}, nil)
+			_ = opts.daemonAPIDo(http.MethodPost, "/api/nodes/probe", map[string]string{}, nil)
 		}()
 	}
 }
@@ -154,7 +182,11 @@ func hsPrxLinuxProbeNow() {
 func hsPrxLinuxOnQuit() {
 	linuxMu.RLock()
 	fn := linuxOpts.OnQuit
+	activate := linuxActivate
 	linuxMu.RUnlock()
+	// Stop answering activation requests before OnQuit releases the desktop lock, so the socket
+	// file is gone before a new instance can take over and bind the same path.
+	activate.Close()
 	if fn != nil {
 		fn()
 	}

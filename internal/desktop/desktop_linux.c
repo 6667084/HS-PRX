@@ -18,6 +18,7 @@ static GtkStatusIcon *g_tray = NULL;
 G_GNUC_END_IGNORE_DEPRECATIONS
 static gboolean g_quitting = FALSE;
 static gboolean g_dialog_open = FALSE;
+static GtkWidget *g_active_dialog = NULL;
 static gboolean g_hide_tray = FALSE;
 static gboolean g_hide_taskbar = FALSE;
 
@@ -62,8 +63,20 @@ static void on_quit(GtkWidget *w, gpointer data) {
     (void)w; (void)data;
     if (g_quitting) return;
     g_quitting = TRUE;
+    // gtk_dialog_run() spins its own nested loop that gtk_main_quit() does not end; close an
+    // open alert first so quitting (signal, self-upgrade, tray menu) never waits for a click.
+    if (g_active_dialog) {
+        gtk_dialog_response(GTK_DIALOG(g_active_dialog), GTK_RESPONSE_DELETE_EVENT);
+    }
     hsPrxLinuxOnQuit();
     gtk_main_quit();
+}
+
+static void on_window_destroy(GtkWidget *w, gpointer data) {
+    (void)w; (void)data;
+    // The window (and the web view inside it) is gone; later idle callbacks must not touch it.
+    g_window = NULL;
+    g_web_view = NULL;
 }
 
 static gboolean on_delete_event(GtkWidget *widget, GdkEvent *event, gpointer data) {
@@ -169,7 +182,9 @@ static gboolean idle_show_critical(gpointer user_data) {
         gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", args->message);
     }
     gtk_window_set_keep_above(GTK_WINDOW(dialog), TRUE);
+    g_active_dialog = dialog;
     gtk_dialog_run(GTK_DIALOG(dialog));
+    g_active_dialog = NULL;
     gtk_widget_destroy(dialog);
     g_dialog_open = FALSE;
     return G_SOURCE_REMOVE;
@@ -177,7 +192,7 @@ static gboolean idle_show_critical(gpointer user_data) {
 
 static gboolean idle_update_tray(gpointer user_data) {
     TrayUpdateArgs *args = (TrayUpdateArgs *)user_data;
-    if (!args) return G_SOURCE_REMOVE;
+    if (!args || g_quitting) return G_SOURCE_REMOVE;
 
     g_hide_tray = (args->hide_tray != 0);
     g_hide_taskbar = (args->hide_taskbar != 0 && !g_hide_tray);
@@ -209,6 +224,26 @@ G_GNUC_END_IGNORE_DEPRECATIONS
 static gboolean idle_quit(gpointer user_data) {
     (void)user_data;
     on_quit(NULL, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean idle_activate(gpointer user_data) {
+    (void)user_data;
+    if (!g_quitting) show_window(NULL, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+// Started minimized (login autostart) but no tray icon got embedded — e.g. GNOME / Wayland
+// without an AppIndicator extension: show the window, otherwise the app would be unreachable.
+static gboolean check_tray_after_start(gpointer user_data) {
+    (void)user_data;
+    if (g_quitting || !g_window) return G_SOURCE_REMOVE;
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gboolean embedded = g_tray && gtk_status_icon_is_embedded(g_tray);
+G_GNUC_END_IGNORE_DEPRECATIONS
+    if (!embedded && !gtk_widget_get_visible(g_window)) {
+        show_window(NULL, NULL);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -255,6 +290,7 @@ int hs_prx_linux_run(const char *url, const char *title, int minimized, int hide
         : "network-transmit-receive";
     gtk_window_set_icon_name(GTK_WINDOW(g_window), icon_name);
     g_signal_connect(g_window, "delete-event", G_CALLBACK(on_delete_event), NULL);
+    g_signal_connect(g_window, "destroy", G_CALLBACK(on_window_destroy), NULL);
 
     GtkWidget *web = webkit_web_view_new();
     g_web_view = web;
@@ -282,6 +318,8 @@ G_GNUC_END_IGNORE_DEPRECATIONS
 
     if (!minimized || g_hide_tray) {
         gtk_widget_show_all(g_window);
+    } else {
+        g_timeout_add_seconds(5, check_tray_after_start, NULL);
     }
     gtk_main();
     return 0;
@@ -307,4 +345,9 @@ void hs_prx_linux_show_critical(const char *title, const char *message) {
 
 void hs_prx_linux_quit(void) {
     g_idle_add(idle_quit, NULL);
+}
+
+// Called (from any thread) when a second launch asks this running instance to come forward.
+void hs_prx_linux_activate(void) {
+    g_idle_add(idle_activate, NULL);
 }

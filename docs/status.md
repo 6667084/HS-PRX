@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-05**（1.11.0 发布后整理文档与智能体规范）。
+> **最后更新：2026-12-05**（v1.12.0：流量动效只显示正在使用的线路，并修复多平台问题）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,23 +9,31 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.11.0 · 服务器部署优化**（2026-12-04）：<https://github.com/6667084/HS-PRX/releases/tag/v1.11.0> |
-| 代码中的版本号 | `Makefile` `VERSION ?= 1.11.0`，`internal/app/engine.go` `Version = "1.11.0"` |
+| 最新发布 | **v1.12.0 · 流量动效只显示正在使用的线路**（2026-12-05）：<https://github.com/6667084/HS-PRX/releases/tag/v1.12.0>；上一版 v1.11.0 · 服务器部署优化（2026-12-04） |
+| 代码中的版本号 | `Makefile` `VERSION ?= 1.12.0`，`internal/app/engine.go` `Version = "1.12.0"` |
 | 最近一次 CI / Release | CI 与 Release 工作流均成功（`gh run list --limit 5` 查看最新状态） |
-| Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_1.11.0_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.11.0` 与 `latest`，amd64 + arm64 多架构，**公开**（2026-12-04 实测可匿名拉取清单） |
+| Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.12.0` 与 `latest`，amd64 + arm64 多架构，**公开** |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
 | 开放议题 | 无（`gh issue list`） |
 
 ## 二、三种使用方式
 
-| 方式 | 交付物 | 入口文档 | 1.11.0 验证情况 |
+| 方式 | 交付物 | 入口文档 | 验证情况（1.11.0 起，1.12.0 补充） |
 |---|---|---|---|
-| 桌面版 | macOS `.dmg` / `.pkg`；Linux `hs-prx-desktop` deb / rpm | [install.md](install.md)、[desktop.md](desktop.md)、[user-guide.md](user-guide.md) | macOS：隔离目录 + 随机端口启动，按桌面窗口的方式在浏览器里访问界面，读写配置、内核更新正常。原生菜单栏外观与 Linux GTK 桌面未在真实桌面上复测 |
+| 桌面版 | macOS `.dmg` / `.pkg`；Linux `hs-prx-desktop` deb / rpm | [install.md](install.md)、[desktop.md](desktop.md)、[user-guide.md](user-guide.md) | macOS：隔离目录 + 随机端口启动，按桌面窗口与弹出卡片（`?view=popover`）的方式在浏览器里访问界面。Linux GTK：1.12.0 在 Debian 13 容器 + Xvfb（无窗口管理器、无托盘）里实测单实例唤起、无托盘最小化启动、强提醒对话框打开时退出、关闭窗口退出。原生菜单栏外观、真实 GNOME / KDE 托盘未复测 |
 | 纯终端 | Linux `hs-prx` deb / rpm；`scripts/install.sh` | [server.md](server.md)、[install.md](install.md) | Debian 13 + systemd 容器内：全新安装、从 1.10.2 升级（含迁移）、回滚到 1.10.2 均通过；安装脚本在 Debian 13、Ubuntu 24.04 实测 |
 | Docker 容器 | `ghcr.io/6667084/hs-prx`、`compose.yml`（host 网络）、`compose.bridge.yml` | [server.md](server.md) 第二、四、七、八节 | 在 Docker-in-Docker 里原样运行 `compose.yml`：加固参数、健康检查、`docker exec` 命令行、重建后配置保留、deb → 容器迁移均通过 |
 
 ## 三、验证覆盖
+
+### 已验证（1.12.0）
+
+- 单元测试：`go vet`（两种构建标签）、`go test -race ./...`、`go test -tags desktop -race ./...`、`make build`、`CGO_ENABLED=0 go build ./...` 全部通过；Linux 桌面构建标签的 `go vet` 与 `go test` 在 Debian 13 容器里通过。
+- 流量动效：隔离实例 + 真实内核端到端验证 `live_routes` 与 `recent_routes`（重启后仍保留）；浏览器里用模拟状态覆盖实时 / 最近 / 无记录、单端口视图、分组自动展开到在用节点、手动折叠保持、共享节点、停用端口、全部节点故障但走直连、被删节点、特殊 ID（`__proto__`、`constructor`、含冒号的分组 ID），控制台无报错。
+- Linux 桌面（容器 + Xvfb）：第二次启动经 `runtime/desktop-activate.sock` 唤起已运行实例；无托盘时最小化启动约 5 秒后显示窗口；强提醒对话框打开时 SIGTERM 正常退出并清理套接字；关闭窗口退出码 0。
+- 显式 `--api` 连不上时退出码 1，且不在隔离目录里创建或修改配置。
+- 独立评审：Codex 评审前端 / 统计 / 桌面改动（16 条，修 14 条，2 条判定为原有设计）与整体改动；Antigravity CLI 与 Codex 各做一次全项目审查，确认的问题已修复（见第八节）。
 
 ### 已验证（1.11.0）
 
@@ -41,8 +49,9 @@
 
 - RHEL 系（Fedora / Rocky / Alma）上真实安装 rpm 并运行 systemd 服务（只验证了 rpm 能构建）。
 - amd64 架构的 deb 在真实机器上运行（端到端测试在 arm64 容器里做）。
-- 真实的「1.11.0 → 下一版本」包管理器升级：`sudo hs-prx update app` 只在模拟的发布源上走通过，下次发版时用真实 Release 实测。
-- macOS 原生菜单栏 / 弹出面板的外观与交互、Linux GTK 托盘窗口。
+- 真实的「1.11.0 → 1.12.0」包管理器升级：`sudo hs-prx update app` 只在模拟的发布源上走通过，可用本次 Release 实测。
+- macOS 原生菜单栏 / 弹出面板的外观与交互（界面逻辑只在浏览器里验证）、真实 GNOME / KDE 上的 GTK 托盘窗口。
+- Alpine（musl）上运行 glibc 版内核、Linux WebKitGTK 里的文件下载与 `FreshURL` 刷新：审查中提出，未复现也未修改。
 
 ## 四、已知限制与取舍
 
@@ -52,6 +61,8 @@
 - **`PATH` 里的 `sing-box` 仍作最低优先级兜底**：此时 `hs-prx doctor` 会告警。
 - **容器默认不生成密码**：`serve --daemon` 不在日志里输出凭据，首次使用需 `docker exec -it hs-prx hs-prx web passwd`。
 - **Docker 网桥端口可能延迟监听**：开机时 docker0 可能还不存在，该端口先跳过并告警，地址出现后自动开始监听（每 15 秒检查一次），避免整个内核起不来。
+- **「最近使用」只看真实字节**：只靠估算归属（端口唯一时的突发流量）的线路不写入 `recent_routes`；零字节的新连接仍算「正在使用」，会短暂触发动效。
+- **Linux 唤起依赖套接字路径长度**：`runtime/desktop-activate.sock` 超过约 100 字节（很长的自定义 `HS_PRX_DATA_DIR`）时改用 `XDG_RUNTIME_DIR`；两者都不可用时第二次启动只会静默退出。
 - **对抗测试中保留的 7 个边界行为**：
   - `localhost.` 和展开写法的 IPv6 回环地址被当作非本机拒绝；
   - 声明了域名但没设密码时，403 页面带修复命令；
@@ -66,12 +77,18 @@
    - 目前只有 `hs-prx doctor` 会提示：普通安装报 error，容器内只报 warn（因为容器内看不到端口映射）；`port add --docker` 已强制认证；
    - 在公网服务器上，这样的端口就是开放代理。建议非回环监听且未开认证时拒绝保存，或至少在保存时明确告警。
 2. **凭据设置前的本机 Web 无认证**：执行 `hs-prx web passwd` 之前，本机回环上的 Web 管理不需要任何认证（原生安装与 host 网络容器都是如此）。建议无头模式下强制先设凭据或要求桌面密钥。
-2. **GitHub 镜像源下的校验**：配置第三方 GitHub 镜像时，安装包与 `SHA256SUMS.txt` 来自同一镜像，校验无法证明来源。可考虑校验文件始终从 GitHub 直连获取，或给 Release 加签名。
-3. **bridge 网络下的登录限流**：桥接模式里所有外部请求都来自 Docker 网关 IP，按来源锁定会变成「所有人共用一个计数」。
-4. **迁移目标文件加锁**：`daemon migrate` 与 postinst 并发执行时没有文件锁（目前靠 dpkg 自身的串行）。
-5. **GitHub Actions 版本**：Actions 提示 Node.js 20 将弃用，需升级 `actions/checkout@v4`、`setup-go@v5` 等。
-6. **端到端脚本入库**：1.11.0 的端到端测试脚本是临时写的，没有进仓库；做法已整理到 [development.md](development.md) 第五节，可以考虑固化到 `scripts/e2e/`。
-7. 补测第三节「未验证」各项。
+3. **GitHub 镜像源下的校验**：配置第三方 GitHub 镜像时，安装包与 `SHA256SUMS.txt` 来自同一镜像，校验无法证明来源。可考虑校验文件始终从 GitHub 直连获取，或给 Release 加签名。
+4. **bridge 网络下的登录限流**：桥接模式里所有外部请求都来自 Docker 网关 IP，按来源锁定会变成「所有人共用一个计数」。
+5. **迁移目标文件加锁**：`daemon migrate` 与 postinst 并发执行时没有文件锁（目前靠 dpkg 自身的串行）。
+6. **GitHub Actions 版本**：Actions 提示 Node.js 20 将弃用，需升级 `actions/checkout@v4`、`setup-go@v5` 等。
+7. **端到端脚本入库**：1.11.0 的端到端测试脚本是临时写的，没有进仓库；做法已整理到 [development.md](development.md) 第五节，可以考虑固化到 `scripts/e2e/`。1.12.0 的 Linux 桌面 Xvfb 测试（单实例唤起、无托盘、强提醒退出）同样可以入库。
+8. **附着模式的桌面端**：macOS 附着到已运行服务时未申请通知权限；对外监听（`0.0.0.0`）时桌面窗口地址的处理；Linux 附着模式的系统通知。均为审查提出、未修改。
+9. **命令行重复写入**：`apiDo` 收到 2xx 但 JSON 解析失败时会被当作「连不上」再离线改一次本地配置（原有问题）。等待监听的端口改了端口号且新端口被占用时，提示文案仍写「地址不在任何网卡上」。
+10. **发布重跑**：构建产物不是逐字节可复现的（tar 包里有构建时间），所以上传中断后重跑，会因已有附件摘要不同而在上传前失败。这是有意的，防止 `SHA256SUMS.txt` 和附件不一致；处理办法是删掉草稿再重跑。复用原运行的构建产物可以彻底解决。
+11. **附着桌面的小竞态**（审查提出，未修改）：
+    - macOS 托盘切换分流时，GET 与 PUT 之间服务恰好重启，可能用旧配置覆盖新配置；
+    - SSE 告警携带的开关取的是发送时刻的配置，不是告警产生时刻的。
+12. 补测第三节「未验证」各项。
 
 ## 六、关键设计决定
 
@@ -101,6 +118,28 @@
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
+
+### 2026-12-05 · v1.12.0 流量动效只显示正在使用的线路（Claude Code）
+
+- **需求**：菜单栏状态卡与状态页只显示正在使用的端口和线路；无流量时停止动画、保留最近使用的线路；在用节点属于分组时展开分组，动效线指到组内实际在用的节点。
+- **实现**：
+  - 后端 `stats.recent_routes`（持久化，`stats reset` 清空，只记真实字节）；
+  - 前端统一由 `computeFlowFocus` 决定实时 / 最近 / 无记录三种状态，弹出卡片与状态页共用；
+  - 分组自动展开，手动折叠后保持。
+- **多平台检查**：先后由 Antigravity CLI（16 条）、Codex（全项目审查）、Codex（功能改动评审 16 条）、Codex（发布前最终评审）检查。修复内容：
+  - 前端：SSE 401 循环、编辑中被覆盖、拖动、IPv6、主题等；
+  - Linux 桌面：悬空指针、对话框退出、无托盘、单实例唤起（WebKitGTK 占用 SIGUSR1，改用 Unix 套接字）；
+  - macOS：通知权限查询的跨线程读写；
+  - 后端 12 条：配置接口、显式 `--api`、导出权限、监听守卫、信号、附着告警与重连、`daemon` 启动错误、分组冲突、Clash `alpn`、规则回滚、`group assign --clear`；
+  - 脚本与发布工作流。
+- **没做**：第五节第 8、9 条与第三节新增的未验证项；Actions Node 20 升级（第 6 条）。
+- **事故记录**：Codex 全项目审查（非只读模式，在仓库副本里跑）时执行过宿主 `launchctl bootout`，作用于用户 GUI 域的 `io.hsprx.daemon`，并启动过未记录 PID 的子进程。事后只读核对：
+  - 本机正在运行的 HS-PRX 应用与内核进程未受影响；
+  - `system/io.hsprx.daemon` 仍已加载；
+  - 用户域的 LaunchAgent plist 文件完好，下次登录会重新加载，但当时是否已加载无法确认；
+  - 没有残留的审查进程。
+
+  以后派审查一律用 `--ro`，或在提示词里明确禁止 `daemon install/uninstall`、`launchctl`、`systemctl`、`app` 等会碰宿主服务的命令（见 [development.md](development.md)）。
 
 ### 2026-12-05 · 文档与智能体规范整理（Claude Code）
 

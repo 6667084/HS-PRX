@@ -37,10 +37,10 @@
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # Debian / Ubuntu
-sudo apt install ./hs-prx_1.11.0_amd64.deb        # ARM64 换成 arm64.deb
+sudo apt install ./hs-prx_1.12.0_amd64.deb        # ARM64 换成 arm64.deb
 
 # Fedora / RHEL / Rocky / Alma
-sudo dnf install ./hs-prx-1.11.0-1.x86_64.rpm     # ARM64 换成 aarch64.rpm
+sudo dnf install ./hs-prx-1.12.0-1.x86_64.rpm     # ARM64 换成 aarch64.rpm
 
 # 启动并设置开机自启
 sudo systemctl enable --now hs-prx
@@ -84,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 |---|---|
 | `--with-web` / `--no-web` | 开启 / 不开启 Web 管理界面（仅命令行时用 `--no-web`） |
 | `--web-listen <地址>` | Web 管理监听地址，默认仅本机 `127.0.0.1`；对外监听（如 `0.0.0.0`）是明文 HTTP，会给出风险提示 |
-| `--web-port <端口>` | 仅本机监听时默认 23330，对外监听时随机分配；`0` 表示随机 |
+| `--web-port <端口>` | 不填或填 `0`：仅本机监听时沿用当前端口（新装为 23330），对外监听时随机分配 |
 | `--web-domain <域名>` | 声明经 HTTPS 反向代理访问的域名，安装结束时输出 Nginx / Caddy 片段；检测到 1Panel 时附面板操作说明 |
 | `--web-user <账号>` | 登录账号；交互时可输入（回车随机），非交互时随机生成 |
 | `--web-pass-file <路径>` | 从文件第一行读取密码（推荐）；也可用环境变量 `HS_PRX_WEB_PASS`（脚本读取后立即 unset，但仍会短暂存在于安装进程的初始环境里） |
@@ -94,11 +94,11 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 | `--non-interactive` | 不询问任何问题（也可设 `HS_PRX_NONINTERACTIVE=1`） |
 | `--no-service`、`--mirror <URL>`、`--headless` | 只装文件不注册服务 / 指定 GitHub 镜像前缀 / 强制按无头模式安装 |
 
-交互模式下，密码输入不回显且需确认，防火墙操作会先询问；非交互模式下随机账号、密码只在结尾汇总显示一次。脚本**不再静默修改防火墙**，结束时自动运行 `hs-prx doctor`（失败不影响安装）。安装脚本需与 1.11.0 一起使用；完整参数以 `sh install.sh --help` 为准。
+交互模式下，密码输入不回显且需确认，防火墙操作会先询问；非交互模式下随机账号、密码只在结尾汇总显示一次。脚本**不再静默修改防火墙**，结束时自动运行 `hs-prx doctor`（失败不影响安装）。安装脚本需与 1.11.0 或更新的版本一起使用；完整参数以 `sh install.sh --help` 为准。
 
 ### 方式 C：Docker 容器
 
-官方镜像 `ghcr.io/6667084/hs-prx:1.11.0`（公开可拉）：
+官方镜像 `ghcr.io/6667084/hs-prx:1.12.0`（公开可拉）：
 
 - scratch 基础镜像，约 35 MB（压缩），常驻内存约 20 MB；内含 `/usr/bin/hs-prx`、`/usr/lib/hs-prx/hs-prx-core`（官方 musl 静态版内核）、规则集、CA 证书，以及 `/usr/share/doc/hs-prx/` 下的 LICENSE 与第三方声明。
 - 非 root 用户 `65532:65532`，只读根文件系统，所有可写内容都在卷 `/data`；环境变量 `HS_PRX_CONFIG_DIR=/data/config`、`HS_PRX_DATA_DIR=/data/state`、`HS_PRX_CONTAINER=1`。
@@ -150,15 +150,15 @@ docker compose -f compose.bridge.yml restart
 #### C3. 升级、离线导入与本地构建
 
 - **升级**：修改 `.env` 里的 `HS_PRX_VERSION`，或 `pull` / `load` 新镜像后执行 `docker compose up -d`。容器内应用自升级被禁用；内核与规则集的自动更新写入数据卷（容器里自动选用 musl 版内核）。
-- **无法拉取 GHCR 的服务器（如中国大陆）**：在开发机从 Release 下载 `hs-prx-image_1.11.0_linux_<amd64|arm64>.tar.gz`、`SHA256SUMS.txt` 与 `compose.yml`（或 `compose.bridge.yml`）：
+- **无法拉取 GHCR 的服务器（如中国大陆）**：在开发机从 Release 下载 `hs-prx-image_1.12.0_linux_<amd64|arm64>.tar.gz`、`SHA256SUMS.txt` 与 `compose.yml`（或 `compose.bridge.yml`）：
 
   ```bash
   sha256sum -c SHA256SUMS.txt --ignore-missing
-  scp hs-prx-image_1.11.0_linux_amd64.tar.gz compose.yml <用户>@<服务器地址>:~
-  ssh <用户>@<服务器地址> 'docker load -i hs-prx-image_1.11.0_linux_amd64.tar.gz && docker compose up -d'
+  scp hs-prx-image_1.12.0_linux_amd64.tar.gz compose.yml <用户>@<服务器地址>:~
+  ssh <用户>@<服务器地址> 'docker load -i hs-prx-image_1.12.0_linux_amd64.tar.gz && docker compose up -d'
   ```
 
-  `docker load` 能直接读 gzip；导入后的标签就是 `ghcr.io/6667084/hs-prx:1.11.0`。
+  `docker load` 能直接读 gzip；导入后的标签就是 `ghcr.io/6667084/hs-prx:1.12.0`。
 - **本地构建镜像（开发者）**：`make image` 或 `./scripts/build-image.sh`，设置 `SAVE=1` 可导出镜像包。
 - 在容器里执行命令：`docker exec hs-prx hs-prx <子命令>`；需要输入密码的命令加 `-it`。
 
@@ -518,7 +518,7 @@ docker run --rm -v hs-prx_data:/data -v "$PWD":/backup alpine \
 
 ## 九、从 1.10.x 升级
 
-1. **deb / rpm**：`sudo apt install ./hs-prx_1.11.0_amd64.deb`（或 `dnf install`）。postinst 会自动把 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到 `/etc/hs-prx`、`/var/lib/hs-prx`（服务在运行则先停、迁移、再自动重启）。旧目录保留作回滚用，并写入 `MIGRATED.txt`。也可手动执行：
+1. **deb / rpm**：`sudo apt install ./hs-prx_1.12.0_amd64.deb`（或 `dnf install`）。postinst 会自动把 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到 `/etc/hs-prx`、`/var/lib/hs-prx`（服务在运行则先停、迁移、再自动重启）。旧目录保留作回滚用，并写入 `MIGRATED.txt`。也可手动执行：
 
    ```bash
    sudo hs-prx daemon migrate --dry-run   # 只检查

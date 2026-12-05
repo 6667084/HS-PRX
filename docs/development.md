@@ -209,3 +209,6 @@ docker exec hsprx-e2e sh -c 'systemctl is-system-running --wait; dpkg -i /pkgs/h
 | macOS 12–15 打不开（v1.2.1 修复） | 在新 SDK 上构建未设最低系统版本；必须设 `MACOSX_DEPLOYMENT_TARGET=12.0` |
 | macOS 应用无响应（v1.2.2 修复） | AppKit 必须跑在主线程，`runtime.LockOSThread()` 要在 `init` 阶段调用 |
 | 降级到 1.10.x 后服务起不来 | 旧版读不了密码哈希；见 [server.md](server.md) 第九节「降级注意」 |
+| Linux 桌面第二次启动后，已运行的实例崩溃（1.12.0 开发中发现） | WebKitGTK 的 JavaScriptCore 用 `SIGUSR1` 暂停 GC 线程，不能再用这个信号做单实例唤起；改用数据目录 `runtime/desktop-activate.sock` |
+| 让其他模型 / 智能体审查时动到了宿主的系统服务 | 非只读模式的审查会运行 `daemon install/uninstall`、`app` 等代码路径，曾对用户域 `io.hsprx.daemon` 执行 `launchctl bootout`。审查一律用只读模式，或在提示词里禁止这些命令并要求记录 PID；系统级行为放进容器里测 |
+| 在无窗口管理器的 Xvfb 里用 `xdotool windowclose` 测关闭窗口，程序报 `BadDrawable` 退出码 1 | 该命令直接销毁 X 窗口，不是真实的关闭操作；测试要发送 `WM_DELETE_WINDOW` 客户端消息 |

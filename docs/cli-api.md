@@ -9,10 +9,10 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 全局参数可放在命令任意位置：
 
 - `--json`：输出结构化 JSON；
-- `--api <地址>`：指定控制面地址。默认先读数据目录 `runtime/api-listen.json` 里记录的实际监听地址，再读配置里的 `api.listen`，最后用 `http://127.0.0.1:23330`；
+- `--api <地址>`：指定控制面地址。默认先读数据目录 `runtime/api-listen.json` 里记录的实际监听地址，再读配置里的 `api.listen`，最后用 `http://127.0.0.1:23330`。显式指定的地址连不上时命令以退出码 `1` 失败，**不会**改去读写本地配置文件（自 1.12.0 起）；
 - `--token <令牌>`：指定 Bearer 令牌，默认读取本地配置里的令牌。
 
-若后台服务尚未启动，配置类命令会自动原子读写本地配置文件：
+若后台服务尚未启动（且没有显式指定 `--api`），配置类命令会自动原子读写本地配置文件：
 
 - 默认 `~/.config/hs-prx/config.json`；
 - deb/rpm 系统服务使用 `/etc/hs-prx/config.json`；Linux 上 root 用户在 `/etc/hs-prx` 已存在时（deb/rpm 或 `daemon install --system` 会创建）也用这份配置，否则沿用 `~/.config/hs-prx`；
@@ -32,7 +32,7 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx healthcheck` | 容器健康检查专用：检查本机 `GET /healthz`，健康时静默退出 `0`，否则输出原因并退出 `1` |
 | `hs-prx status [--json]` | 查看内核状态、端口激活节点、国旗与真实延迟、今日流量汇总、分流模式、窗口配置与更新状态 |
 | `hs-prx stats [reset] [--json]` | 查看流量统计、实时速率、近一年 52 周用量热力图与节点/端口排行（`reset` 清空统计） |
-| `hs-prx group <ls\|add\|rename\|assign\|reorder\|rm>` | 管理节点分组：创建/重命名/删除分组、设置分组内节点归类与排序、调整分组排列顺序。`group add <名称> [--nodes 节点1,节点2]` 可在创建时直接归入节点 |
+| `hs-prx group <ls\|add\|rename\|assign\|reorder\|rm>` | 管理节点分组：创建/重命名/删除分组、设置分组内节点归类与排序、调整分组排列顺序。`group add <名称> [--nodes 节点1,节点2]` 可在创建时直接归入节点；`group assign <分组ID> --clear` 清空分组成员，节点列表解析为空时报错 |
 | `hs-prx node ls [--json]` | 列出所有 AnyTLS 节点、所属分组、国旗、健康状态、真实延迟、TCP Ping 与真实下载速度 |
 | `hs-prx node add --name 香港 --server 主机 --port 443 --password <密码> [--group 分组ID] [--country HK] [--sni ...] [--alpn h2,http/1.1] [--fp 指纹] [--insecure] [--bind 端口ID]` | 手动添加 AnyTLS 节点（`--fp` 为 uTLS 指纹，`--bind` 同时绑定到端口）。注意 `--password` 会留在 shell 历史中，可把链接写进文件后用 `node import <文件>` 导入 |
 | `hs-prx node import <链接\|文件\|订阅URL> [--group 分组ID] [--bind ep-default]` | 导入 `anytls://` 链接、多行文本、Clash YAML 或在线订阅 |
@@ -101,8 +101,8 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `GET /api/web/domains` / `PUT /api/web/domains` | 读取或整体替换经 HTTPS 反向代理访问的对外域名（`{"public_hosts":["prx.example.com"]}`） |
 | `POST /api/web/token/rotate` | 轮换 API 令牌并仅返回一次新令牌；只允许本机（命令行等非外部 Web 客户端）调用，浏览器会话会被拒绝 |
 | `PUT /api/web` | 实时开关外部浏览器 Web 管理界面（`{"enabled":true\|false}`；关闭时自动吊销外部浏览器登录会话，不影响原生桌面端与命令行） |
-| `GET /api/status` | 聚合运行快照（内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、窗口配置、更新状态与告警事件） |
-| `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效） |
+| `GET /api/status` | 聚合运行快照（内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、窗口配置、更新状态与告警事件）。其中 `stats.live_routes` 是正在传输的「端口 → 出口节点 / 直连」路径；`stats.recent_routes` 是最近一次有流量时使用的路径（`endpoint_id`、`node_id`、`is_direct`、`last_active_at`），流量停止和重启后仍保留（存于数据目录的 `stats.json`），`hs-prx stats reset` 时清空 |
+| `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效）。请求体必须是非空的 JSON 对象，`null`、`[]`、`{}` 等返回 400 且不改动配置 |
 | `GET /api/config/export?scope=all\|nodes&format=json\|uris` | 导出配置备份：`all` 只支持 `json`，会清除 Web 密码哈希、令牌与对外域名；`nodes` 支持 `json` 或 `uris`（`anytls://` 链接列表） |
 | `POST /api/config/import` | 导入备份（`{"scope":"all\|nodes","mode":"merge\|replace","raw":"<文本>"}` 或用 `data` 传 JSON 对象），返回导入摘要与脱敏后的配置 |
 | `PUT /api/language` | 切换界面语言（`{"language":"zh\|en"}`） |
@@ -111,13 +111,13 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `GET /api/geo/countries` | 获取完整 ISO 3166-1 alpha-2 国家/地区代码目录（含国旗、中英文名与常用地区标识） |
 | `GET /api/groups` / `POST /api/groups` / `PUT /api/groups/{id}` / `DELETE /api/groups/{id}` | 节点分组增删改查（删除分组仅移回未分组并无缝保留端口路由） |
 | `POST /api/groups/reorder` | 原子调整节点分组排列顺序（`{"group_ids":["grp-2","grp-1"]}`） |
-| `GET /api/nodes` / `POST /api/nodes` / `PUT /api/nodes/{id}` / `DELETE /api/nodes/{id}` | 节点增删改查 |
+| `GET /api/nodes` / `POST /api/nodes` / `PUT /api/nodes/{id}` / `DELETE /api/nodes/{id}` | 节点增删改查。新增节点时若同时绑定的端口跟随另一个分组（与节点所属分组不同），返回 400 并说明原因 |
 | `PUT /api/nodes/{id}/country` | 手动指定节点 2 位国家代码（`{"country_code":"US"}`）或传空串恢复自动识别（不中断内核） |
 | `POST /api/nodes/reorder` | 原子重排节点顺序及跨分组归类（`{"nodes":[{"id":"...","group_id":"..."}]}`） |
 | `POST /api/nodes/batch-delete` | 批量删除节点并从所有端口队列移除（`{"node_ids":["..."]}`） |
 | `POST /api/nodes/batch-move` | 批量移动节点到分组，`group_id` 为空表示移回未分组（`{"node_ids":["..."],"group_id":"..."}`） |
 | `GET /api/nodes/{id}/uri` | 导出指定节点的标准 `anytls://` 分享链接 |
-| `POST /api/nodes/import` | 批量导入节点或在线订阅（`{"input":"...","bind_endpoint_id":"..."}`） |
+| `POST /api/nodes/import` | 批量导入节点或在线订阅（`{"input":"...","bind_endpoint_id":"..."}`）；绑定端口与分组冲突时同样返回 400 |
 | `POST /api/nodes/probe` / `POST /api/nodes/probe/cancel` | 触发指定模式测速（`{"node_id":"...","mode":"real\|tcp\|speed\|all","async":true}`）或取消批量测速 |
 | `GET /api/stats` / `POST /api/stats/reset` | 查询完整流量统计报告（52 周用量热力图、实时速率曲线、24 小时柱状分布、节点与端口排行）或清空统计 |
 | `GET /api/endpoints` / `POST /api/endpoints` / `PUT /api/endpoints/{id}` / `DELETE /api/endpoints/{id}` | 代理端口增删改查 |

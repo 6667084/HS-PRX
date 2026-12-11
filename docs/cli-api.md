@@ -60,6 +60,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx update app [--check]` | 检查或一键在线升级 HS-PRX 应用本体。tarball / 脚本安装：SHA-256 校验后原地替换并自动重启；**deb / rpm 安装请用 `sudo hs-prx update app`**：下载对应 deb/rpm、按 `SHA256SUMS.txt` 校验并由 dpkg/rpm 安装；容器内禁用（更换镜像） |
 | `hs-prx update core [--auto on\|off] [--interval 24]` | 立即更新内核（`hs-prx-core`）或配置独立自动更新 |
 | `hs-prx update rules [--auto on\|off] [--interval 24]` | 立即更新 `.srs` 规则集或配置独立自动更新 |
+| `hs-prx alerts get [--json]` | 查看当前系统通知、强提醒弹窗、Webhook 与各分类通知开关状态（服务未运行时直接读取本地配置） |
+| `hs-prx alerts set [--desktop on\|off] [--critical on\|off] [--webhook <地址\|clear>] [--event-all-down on\|off] [--event-failover on\|off] [--event-recovered on\|off] [--event-fastest on\|off] [--event-dns on\|off] [--event-updates on\|off] [--event-system on\|off] [--json]` | 局部更新系统通知总开关、强弹窗、Webhook 或各分类通知开关（支持在线与离线原子修改；连接旧版本服务端时自动兼容或拒绝不支持的分类字段，避免误清空配置） |
 | `hs-prx alerts test [--critical]` | 发送测试提醒（普通系统通知或全节点故障置顶强弹窗） |
 | `hs-prx alerts events [--limit 30] [--json]` | 查看最近故障转移、恢复与更新事件 |
 | `hs-prx daemon install\|uninstall\|status [--mode serve\|app] [--system] [--user 用户] [--config-dir 目录] [--data-dir 目录] [--memory-max 512M]` | 管理开机自启（桌面环境下 `--system` 自动弹出原生系统管理员授权窗口；`--user` 指定系统级服务的运行用户；`--memory-max` 写入 systemd `MemoryMax=`，仅 Linux）。Linux root 使用 `/etc/hs-prx` 与 `/var/lib/hs-prx` |
@@ -130,9 +132,9 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `POST /api/endpoints/{id}/select` | 手动热切端口当前活跃节点（`{"node_id":"..."}`） |
 | `GET /api/routing` / `PUT /api/routing` | 读写分流模式、IPv6 处理策略（`ipv6_mode`）、广告/UDP 443 拦截开关（`block_ads`、`block_udp_443`）与规则列表 |
 | `GET /api/dns` / `PUT /api/dns` | 读写多厂商加密 DNS、缓存容量、乐观缓存与自动故障切换配置 |
-| `POST /api/dns/probe` / `POST /api/dns/select-fastest` | 经当前代理出口并发测试全部候选远端 DNS 延迟，或自动切换至最快可用厂商 |
+| `POST /api/dns/probe` / `POST /api/dns/select-fastest` | 经当前代理出口预热多采样测速全部候选远端 DNS 稳态延迟与抖动（`jitter_ms`），或自动切换至有效延迟最低的可用厂商（当前健康 DNS 与最快候选差距 < 10 ms 时返回 `kept_current: true` 保持不重载） |
 | `GET /api/health-config` / `PUT /api/health-config` | 读写健康检测与故障转移阈值参数 |
-| `GET /api/alerts` / `PUT /api/alerts` / `POST /api/alerts/test` | 读写告警配置或触发测试通知/弹窗 |
+| `GET /api/alerts` / `PUT /api/alerts` / `POST /api/alerts/test` | 读写告警配置（含 `notify_events` 分类开关：`all_down`、`failover`、`recovered`、`fastest_switch`、`dns_switch`、`updates`、`system`；`PUT` 支持指针部分更新，外部 Web 会话仅可修改 `webhook_url` 而不可改宿主机通知与分类开关）或触发测试通知/弹窗 |
 | `GET /api/alerts/permission` / `POST /api/alerts/request-permission` | 查询原生系统通知权限状态，或弹出 macOS 授权请求 / 直达系统通知设置 |
 | `GET /api/updates` / `PUT /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期（返回 `{"config":…,"state":…}`）。`state` 中的 `app_update_mode`（`self` 就地升级 / `package` deb·rpm 请在终端执行 `sudo hs-prx update app` / `container` 更换镜像）与 `app_update_hint`（非 `self` 时给出的升级提示文案） |
 | `GET` 或 `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用。不能就地升级时 `POST /api/updates/app` 返回错误：<br>• deb / rpm 安装返回 HTTP 409，`error` 字段即 `app_update_hint` 那句提示，含命令 `sudo hs-prx update app`；<br>• 容器及其他不支持应用内升级的部署环境返回 HTTP 400，提示访问 `/update-guide` 查看升级步骤（容器请更换镜像）。 |
@@ -141,7 +143,7 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `POST /api/daemon/install` / `POST /api/daemon/uninstall` | 安装或卸载开机自启（系统级操作自动弹出原生管理员授权窗口） |
 | `POST /api/core/start` / `POST /api/core/stop` / `POST /api/core/restart` | 控制代理核心启动、停止与重启 |
 | `GET /api/logs` | 读取代理核心最近运行日志 |
-| `GET /api/events` | 查询事件历史；携带 `Accept: text/event-stream` 或 `?stream=1` 时建立 SSE 实时状态推送流 |
+| `GET /api/events` | 查询事件历史（事件类型含 `failover`、`recovered`、`fastest_switch`、`dns_switch`、`all_down`、`core_updated`、`rules_updated`、`app_update`、`system`、`test`）；携带 `Accept: text/event-stream` 或 `?stream=1` 时建立 SSE 实时状态推送流（`alert` 事件附带事件产生时刻的脱敏 `alert_config` 与 `muted` 标记） |
 | `GET /update-guide` | 升级指引网页（按部署环境给出 Docker、无头服务器或桌面版的升级方法）；未登录时跳转到登录页 |
 
 ---

@@ -37,10 +37,10 @@
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
 # Debian / Ubuntu
-sudo apt install ./hs-prx_1.13.0_amd64.deb        # ARM64 换成 arm64.deb
+sudo apt install ./hs-prx_1.14.0_amd64.deb        # ARM64 换成 arm64.deb
 
 # Fedora / RHEL / Rocky / Alma
-sudo dnf install ./hs-prx-1.13.0-1.x86_64.rpm     # ARM64 换成 aarch64.rpm
+sudo dnf install ./hs-prx-1.14.0-1.x86_64.rpm     # ARM64 换成 aarch64.rpm
 
 # 启动并设置开机自启
 sudo systemctl enable --now hs-prx
@@ -98,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 
 ### 方式 C：Docker 容器
 
-官方镜像 `ghcr.io/6667084/hs-prx:1.13.0`（公开可拉）：
+官方镜像 `ghcr.io/6667084/hs-prx:1.14.0`（公开可拉）：
 
 - scratch 基础镜像，约 35 MB（压缩），常驻内存约 20 MB；内含 `/usr/bin/hs-prx`、`/usr/lib/hs-prx/hs-prx-core`（官方 musl 静态版内核）、规则集、CA 证书，以及 `/usr/share/doc/hs-prx/` 下的 LICENSE 与第三方声明。
 - 非 root 用户 `65532:65532`，只读根文件系统，所有可写内容都在卷 `/data`；环境变量 `HS_PRX_CONFIG_DIR=/data/config`、`HS_PRX_DATA_DIR=/data/state`、`HS_PRX_CONTAINER=1`。
@@ -150,15 +150,15 @@ docker compose -f compose.bridge.yml restart
 #### C3. 升级、离线导入与本地构建
 
 - **升级**：修改 `.env` 里的 `HS_PRX_VERSION`，或 `pull` / `load` 新镜像后执行 `docker compose up -d`。容器内应用自升级被禁用；内核与规则集的自动更新写入数据卷（容器里自动选用 musl 版内核）。
-- **无法拉取 GHCR 的服务器（如中国大陆）**：在开发机从 Release 下载 `hs-prx-image_1.13.0_linux_<amd64|arm64>.tar.gz`、`SHA256SUMS.txt` 与 `compose.yml`（或 `compose.bridge.yml`）：
+- **无法拉取 GHCR 的服务器（如中国大陆）**：在开发机从 Release 下载 `hs-prx-image_1.14.0_linux_<amd64|arm64>.tar.gz`、`SHA256SUMS.txt` 与 `compose.yml`（或 `compose.bridge.yml`）：
 
   ```bash
   sha256sum -c SHA256SUMS.txt --ignore-missing
-  scp hs-prx-image_1.13.0_linux_amd64.tar.gz compose.yml <用户>@<服务器地址>:~
-  ssh <用户>@<服务器地址> 'docker load -i hs-prx-image_1.13.0_linux_amd64.tar.gz && docker compose up -d'
+  scp hs-prx-image_1.14.0_linux_amd64.tar.gz compose.yml <用户>@<服务器地址>:~
+  ssh <用户>@<服务器地址> 'docker load -i hs-prx-image_1.14.0_linux_amd64.tar.gz && docker compose up -d'
   ```
 
-  `docker load` 能直接读 gzip；导入后的标签就是 `ghcr.io/6667084/hs-prx:1.13.0`。
+  `docker load` 能直接读 gzip；导入后的标签就是 `ghcr.io/6667084/hs-prx:1.14.0`。
 - **本地构建镜像（开发者）**：`make image` 或 `./scripts/build-image.sh`，设置 `SAVE=1` 可导出镜像包。
 - 在容器里执行命令：`docker exec hs-prx hs-prx <子命令>`；需要输入密码的命令加 `-it`。
 
@@ -518,7 +518,7 @@ docker run --rm -v hs-prx_data:/data -v "$PWD":/backup alpine \
 
 ## 九、从 1.10.x 升级
 
-1. **deb / rpm**：`sudo apt install ./hs-prx_1.13.0_amd64.deb`（或 `dnf install`）。postinst 会自动把 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到 `/etc/hs-prx`、`/var/lib/hs-prx`（服务在运行则先停、迁移、再自动重启）。旧目录保留作回滚用，并写入 `MIGRATED.txt`。也可手动执行：
+1. **deb / rpm**：`sudo apt install ./hs-prx_1.14.0_amd64.deb`（或 `dnf install`）。postinst 会自动把 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到 `/etc/hs-prx`、`/var/lib/hs-prx`（服务在运行则先停、迁移、再自动重启）。旧目录保留作回滚用，并写入 `MIGRATED.txt`。也可手动执行：
 
    ```bash
    sudo hs-prx daemon migrate --dry-run   # 只检查

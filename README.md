@@ -74,17 +74,17 @@ Linux 与 macOS 都有三种体验方式，按使用场景选一种即可：
 
 前往 **[GitHub Releases 最新版本](https://github.com/6667084/HS-PRX/releases/latest)** 下载对应系统的原生安装包（所有安装包均附带 `SHA256SUMS.txt` 校验文件，并内置内核与默认规则集）：
 
-> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.13.0-macos-arm64.dmg`** —— 主程序与内置内核均为纯原生 `arm64` 单架构二进制，不含 x86_64 冗余切片、零 Rosetta 2、体积减半，冷启动与常驻运行效率最高。
+> **Apple Silicon（M1 / M2 / M3 / M4 等 M 系列芯片）Mac 用户**：请直接单独安装 **`HS-PRX-1.14.0-macos-arm64.dmg`** —— 主程序与内置内核均为纯原生 `arm64` 单架构二进制，不含 x86_64 冗余切片、零 Rosetta 2、体积减半，冷启动与常驻运行效率最高。
 
 | 系统与硬件 | 推荐安装包 | 说明 |
 |---|---|---|
-| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.13.0-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，内置内核与规则集，拖入「应用程序」即用 |
-| **macOS · Intel 芯片** | `HS-PRX-1.13.0-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，内置内核与规则集，拖入「应用程序」即用 |
-| **macOS · 通用版 / 一键含命令行** | `HS-PRX-1.13.0-macos-universal.dmg` / `.pkg` | 跨架构分发用通用包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
-| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.13.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 内置内核与规则 + 桌面图标 + 命令行 + systemd 服务 |
-| **Debian / Ubuntu 服务器版** | `hs-prx_1.13.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖 + 内置内核与规则 + systemd 服务，适合云服务器与无头环境 |
-| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.13.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含内置内核与规则、应用菜单入口、图标与 systemd 服务） |
-| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.13.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，含内置内核与规则，零图形库依赖 |
+| **macOS · Apple Silicon M 系列（首选 · 最高效率）** | **`HS-PRX-1.14.0-macos-arm64.dmg`** | M1 / M2 / M3 / M4+ 专属纯原生 `arm64` 磁盘映像，内置内核与规则集，拖入「应用程序」即用 |
+| **macOS · Intel 芯片** | `HS-PRX-1.14.0-macos-amd64.dmg` | Intel `x86_64` 专属纯原生磁盘映像，内置内核与规则集，拖入「应用程序」即用 |
+| **macOS · 通用版 / 一键含命令行** | `HS-PRX-1.14.0-macos-universal.dmg` / `.pkg` | 跨架构分发用通用包；`.pkg` 向导同步创建 `/usr/local/bin/hs-prx` 命令 |
+| **Debian / Ubuntu 桌面版** | `hs-prx-desktop_1.14.0_amd64.deb` / `arm64.deb` | 原生 GTK3 + WebKitGTK 托盘窗口应用 + 内置内核与规则 + 桌面图标 + 命令行 + systemd 服务 |
+| **Debian / Ubuntu 服务器版** | `hs-prx_1.14.0_amd64.deb` / `arm64.deb` | 纯静态零图形依赖 + 内置内核与规则 + systemd 服务，适合云服务器与无头环境 |
+| **Fedora / RHEL / openSUSE 桌面版** | `hs-prx-desktop-1.14.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 原生桌面安装包（含内置内核与规则、应用菜单入口、图标与 systemd 服务） |
+| **Fedora / RHEL / openSUSE 服务器版** | `hs-prx-1.14.0-1.x86_64.rpm` / `aarch64.rpm` | RPM 无头服务器与命令行安装包，含内置内核与规则，零图形库依赖 |
 
 > 详细安装步骤、旧版本升级方式、macOS 首次放行说明、校验与卸载方法请参阅 **[安装与卸载指南](docs/install.md)**。
 
@@ -161,7 +161,7 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 ### 方式一：图形桌面端（推荐）
 
 1. **安装并启动（开箱即用）**：
-   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.13.0-macos-arm64.dmg`**，拖入「应用程序」打开（Intel Mac 下载 `amd64.dmg`）。
+   - **macOS（M1/M2/M3/M4 等 M 系列芯片）**：下载 **`HS-PRX-1.14.0-macos-arm64.dmg`**，拖入「应用程序」打开（Intel Mac 下载 `amd64.dmg`）。
    - **Linux**：安装 `.deb` 或 `.rpm` 桌面包，从应用菜单启动 **HS-PRX**（或终端执行 `hs-prx`）。
    - 启动后图标吸附在顶部菜单栏，**点击顶部图标即可直接展开完整界面**；程序已内置内核与 3 套 `.srs` 规则集，无需先下载即可直接运行。
 2. **导入节点并测速**：切到 **节点** 页 → 点击 **导入链接 / 订阅** → 粘贴一个或多个 `anytls://...` 链接 → 选择绑定到 `默认端口 (:23333)` → 点击 **立即导入** → 点击 **全部测速** 同时查看每个节点的**真实延迟**与 **TCP Ping**。节点连通后会自动检查并保持内核与规则集最新。

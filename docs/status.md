@@ -11,7 +11,7 @@
 |---|---|
 | 最新发布 | **v1.14.0 · 状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构**（2026-12-11）：<https://github.com/6667084/HS-PRX/releases/tag/v1.14.0>；上一版 v1.13.0 · IPv6 速拒与增强分流、分组自动最快与状态卡自定义（2026-12-11） |
 | 代码中的版本号 | `Makefile` `VERSION ?= 1.14.0`，`internal/app/engine.go` `Version = "1.14.0"` |
-| 最近一次 CI / Release | CI 与 Release 工作流均成功（`gh run list --limit 5` 查看最新状态） |
+| 最近一次 CI / Release | CI（运行 `48821452117`）与 Release 工作流（运行 `48828114239`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
 | 容器镜像 | `ghcr.io/6667084/hs-prx:1.14.0` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
@@ -137,6 +137,11 @@
   - `node --check`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`（248 项）、`go test -tags desktop -race ./...`（249 项）、`make build`、`make build-desktop`、`CGO_ENABLED=0 go build ./...` 全部通过；`go.mod` 仍零第三方依赖；
   - 隔离环境 + Playwright（Google Chrome for Testing）端到端验证主窗口与弹出状态卡（全显 544px → 隐藏模块后紧缩 281px、底部间隙 8px，设置页双列 959px vs 953px，控制台 0 报错）；
   - Codex（`--sandbox read-only`，xhigh）深度对抗审计提出 22 项，逐条核实并修复确认的 18 项高/中/低优先级问题（其余为既有协议限制或已同步文档说明），修复后全量竞态测试复测全绿。
+- **发布与校验**：
+  - CI（运行 `48821452117`：`test-macos`、`test-linux`、`container`）与 Release 工作流（运行 `48828114239`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部通过；
+  - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.0}`；
+  - `hs-prx-image_1.14.0_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]`；
+  - GitHub Release 标题与正文已更新为简体中文。
 - **没做 / 待验证**：
   - 真实 macOS 原生 `NSPopover` 动态收缩动画外观未在真实桌面 GUI 上手工目视复测（已编译验证并通过浏览器弹出视图与尺寸计算逻辑核对）。
 
@@ -165,6 +170,11 @@
   - `go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`、`go test -tags desktop -race ./...`、`make build`、`make build-desktop`、`CGO_ENABLED=0 go build ./...` 全部通过，`go.mod` 仍零第三方依赖；
   - 用真实 `sing-box 1.14.6` 二进制验证新路由规则语法；用 Apple Vision 验证二维码扫码解码；在隔离目录 + 随机端口启动服务并用 Chrome for Testing（Playwright MCP）端到端验证主窗口与弹出状态卡，控制台 0 报错；
   - Codex 只读独立审查（xhigh）发现的高/中/低优先级确凿问题已逐项核对并修复（含旧 IPv6 升级兼容、空端口迁移安全隔离、自定义 IP 拦截优先级、按需加载规则集、自动最快并发锁与故障阈值、5 秒撤回期间拖动与页面关闭、`PUT /api/desktop` / `PUT /api/routing` 部分更新保护、Linux 托盘开关竞态等）。
+- **发布与校验**：
+  - CI（运行 `48821452117`：`test-macos`、`test-linux`、`container`）与 Release 工作流（运行 `48828114239`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部通过；
+  - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.0}`；
+  - `hs-prx-image_1.14.0_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]`；
+  - GitHub Release 标题与正文已更新为简体中文。
 - **没做 / 待验证**：
   - 真实 macOS 原生菜单栏外观与 Linux GTK 桌面托盘右键菜单未在真实桌面 GUI 上手工点击复测（已编译验证并通过单元测试与浏览器弹出视图验证）。
 

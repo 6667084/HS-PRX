@@ -55,8 +55,12 @@ func TestCompileModesAndUnmatchedDefaultProxy(t *testing.T) {
 		if strings.Contains(string(raw), "tcp_fast_open") {
 			t.Fatalf("Compile(%s) must never emit tcp_fast_open on anytls", mode)
 		}
-		if len(meta.LoadedRuleSets) != 3 {
-			t.Fatalf("expected 3 rule-sets loaded, got %v", meta.LoadedRuleSets)
+		wantRuleCount := 1 // geosite-private only when bypass_private=true outside bypass_cn
+		if mode == config.RouteBypassCN {
+			wantRuleCount = 3
+		}
+		if len(meta.LoadedRuleSets) != wantRuleCount {
+			t.Fatalf("Compile(%s): expected %d rule-sets loaded, got %v", mode, wantRuleCount, meta.LoadedRuleSets)
 		}
 
 		var doc map[string]any
@@ -259,5 +263,164 @@ func TestCompileEndpointBoundToNodeGroupFollowsGroupOrder(t *testing.T) {
 	}
 	if !foundPool {
 		t.Fatalf("pool-ep-us not found")
+	}
+}
+
+func TestCompileIPv6RejectAndEnhancedRuleSets(t *testing.T) {
+	rulesDir := t.TempDir()
+	for _, f := range BundledRuleFilenames {
+		if err := os.WriteFile(filepath.Join(rulesDir, f), []byte("SRS-dummy-binary-payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "N1", Server: "n1.example.com", Port: 443, Password: "p1", Enabled: true},
+	}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-default", Name: "Mixed", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: 23333, NodeIDs: []string{"n1"}, Enabled: true},
+	}
+	cfg.Routing.Mode = config.RouteBypassCN
+	cfg.Routing.IPv6Mode = config.IPv6ModeReject
+	cfg.Routing.BypassPrivate = true
+	cfg.Routing.BlockAds = true
+	cfg.Routing.BlockUDP443 = true
+	cfg.Routing.Whitelist = []string{"allow.ads.example"}
+
+	raw, meta, err := Compile(CompileOptions{
+		Config:      cfg,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+		ProbeAddr:   "127.0.0.1:19091",
+		ProbeSecret: "psec",
+	})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if len(meta.LoadedRuleSets) != len(BundledRuleFilenames) {
+		t.Fatalf("expected %d rule-sets loaded, got %v", len(BundledRuleFilenames), meta.LoadedRuleSets)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct outbound should use ipv4_only domain_resolver when ipv6_mode=reject.
+	foundDirectV4 := false
+	for _, item := range doc["outbounds"].([]any) {
+		ob := item.(map[string]any)
+		if ob["tag"] == TagDirect {
+			dr, _ := ob["domain_resolver"].(map[string]any)
+			if dr != nil && dr["server"] == TagDNSDirect && dr["strategy"] == "ipv4_only" {
+				foundDirectV4 = true
+			}
+		}
+	}
+	if !foundDirectV4 {
+		t.Fatalf("expected direct outbound to have ipv4_only domain_resolver in ipv6 reject mode")
+	}
+
+	// DNS rules must answer AAAA with empty NOERROR for proxy inbound and route Google before CN.
+	dnsRules := doc["dns"].(map[string]any)["rules"].([]any)
+	firstDNS := dnsRules[0].(map[string]any)
+	if firstDNS["action"] != "predefined" || firstDNS["rcode"] != "NOERROR" {
+		t.Fatalf("expected first DNS rule to be AAAA predefined NOERROR, got %v", firstDNS)
+	}
+	idxDNSGoogle, idxDNSCN, idxDNSAds, idxDNSWL := -1, -1, -1, -1
+	for i, item := range dnsRules {
+		r := item.(map[string]any)
+		if ds, ok := r["domain_suffix"].([]any); ok && len(ds) == 1 && ds[0] == "allow.ads.example" {
+			idxDNSWL = i
+		}
+		if rs, ok := r["rule_set"].([]any); ok {
+			for _, s := range rs {
+				switch s {
+				case RuleGeositeAds:
+					idxDNSAds = i
+				case RuleGeositeGgl:
+					idxDNSGoogle = i
+				case RuleGeositeCN:
+					idxDNSCN = i
+				}
+			}
+		}
+	}
+	if idxDNSWL < 0 || idxDNSAds < 0 || idxDNSWL >= idxDNSAds {
+		t.Fatalf("expected user whitelist before ad-block in DNS rules: wl=%d ads=%d", idxDNSWL, idxDNSAds)
+	}
+	if idxDNSGoogle < 0 || idxDNSCN < 0 || idxDNSGoogle >= idxDNSCN {
+		t.Fatalf("expected geosite-google before geosite-cn in DNS rules: google=%d cn=%d", idxDNSGoogle, idxDNSCN)
+	}
+
+	// Route rules: logical IPv6 reject BEFORE sniff, UDP/443 reject, whitelist before ads, google before cn before !cn before resolve(ipv4_only).
+	routeRules := doc["route"].(map[string]any)["rules"].([]any)
+	idxIPv6, idxSniff, idxUDP443, idxWL, idxAds, idxGoogle, idxCN, idxNotCN, idxResolve := -1, -1, -1, -1, -1, -1, -1, -1, -1
+	for i, item := range routeRules {
+		r := item.(map[string]any)
+		if r["type"] == "logical" && r["action"] == "reject" && r["no_drop"] == true {
+			idxIPv6 = i
+		}
+		if r["action"] == "sniff" {
+			idxSniff = i
+		}
+		if r["action"] == "reject" && r["port"] != nil {
+			idxUDP443 = i
+		}
+		if ds, ok := r["domain_suffix"].([]any); ok && len(ds) == 1 && ds[0] == "allow.ads.example" {
+			idxWL = i
+		}
+		if rs, ok := r["rule_set"].([]any); ok {
+			for _, s := range rs {
+				switch s {
+				case RuleGeositeAds:
+					idxAds = i
+				case RuleGeositeGgl:
+					idxGoogle = i
+				case RuleGeositeCN:
+					idxCN = i
+				case RuleGeositeNotCN:
+					idxNotCN = i
+				}
+			}
+		}
+		if r["action"] == "resolve" {
+			idxResolve = i
+			if r["strategy"] != "ipv4_only" {
+				t.Fatalf("expected resolve strategy=ipv4_only in ipv6 reject mode, got %v", r["strategy"])
+			}
+		}
+	}
+	if idxIPv6 < 0 || idxSniff < 0 || idxIPv6 >= idxSniff {
+		t.Fatalf("expected IPv6 reject rule before sniff: ipv6=%d sniff=%d", idxIPv6, idxSniff)
+	}
+	if idxUDP443 < 0 || idxWL < 0 || idxAds < 0 || idxWL >= idxAds {
+		t.Fatalf("expected udp/443 and whitelist before ads: udp=%d wl=%d ads=%d", idxUDP443, idxWL, idxAds)
+	}
+	if idxGoogle < 0 || idxCN < 0 || idxNotCN < 0 || idxResolve < 0 {
+		t.Fatalf("missing enhanced route rules: google=%d cn=%d !cn=%d resolve=%d", idxGoogle, idxCN, idxNotCN, idxResolve)
+	}
+	if !(idxGoogle < idxCN && idxCN < idxNotCN && idxNotCN < idxResolve) {
+		t.Fatalf("unexpected rule order: google=%d cn=%d !cn=%d resolve=%d", idxGoogle, idxCN, idxNotCN, idxResolve)
+	}
+
+	// Negative case: ipv6_mode=allow must omit AAAA block, direct ipv4_only resolver, and IPv6 reject rule.
+	cfgAllow := cfg.Clone()
+	cfgAllow.Routing.IPv6Mode = config.IPv6ModeAllow
+	cfgAllow.Routing.BlockAds = false
+	cfgAllow.Routing.BlockUDP443 = false
+	rawAllow, _, err := Compile(CompileOptions{
+		Config:      cfgAllow,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile(allow) failed: %v", err)
+	}
+	if strings.Contains(string(rawAllow), `"query_type"`) || strings.Contains(string(rawAllow), `"ip_version"`) {
+		t.Fatalf("ipv6_mode=allow must not emit AAAA or ip_version reject rules: %s", string(rawAllow))
 	}
 }

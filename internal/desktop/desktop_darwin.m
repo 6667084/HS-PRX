@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 extern void hsPrxDarwinSetRoutingMode(char *mode);
+extern void hsPrxDarwinToggleCore(int wantRunning);
 extern void hsPrxDarwinProbeNow(void);
 extern void hsPrxDarwinUpdateDesktop(int popoverMode, int hideDockIcon, int hideMenuBarIcon);
 extern void hsPrxDarwinOnNotifyPermChanged(void);
@@ -259,6 +260,7 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @property (assign, nonatomic) BOOL popoverMode;
 @property (assign, nonatomic) BOOL hideDockIcon;
 @property (assign, nonatomic) BOOL hideMenuBarIcon;
+@property (assign, nonatomic) BOOL trayCoreRunning;
 @property (assign, nonatomic) BOOL quitting;
 @property (assign, nonatomic) BOOL alertOpen;
 @property (assign, nonatomic) NSInteger windowReloadAttempts;
@@ -273,6 +275,7 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 - (void)showStandaloneWindowWithTab:(NSString *)tab focus:(NSString *)focus;
 - (void)applyThemeMode:(NSString *)theme;
 - (void)updateTrayWithBadge:(NSString *)badge
+                coreRunning:(BOOL)coreRunning
                       lines:(NSString *)lines
                   routeMode:(NSString *)mode
             appUpdateLatest:(NSString *)appUpdateLatest
@@ -1066,6 +1069,13 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
+    NSString *coreTitle = self.trayCoreRunning ? @"停止代理内核" : @"启动代理内核";
+    NSMenuItem *coreToggleItem = [[NSMenuItem alloc] initWithTitle:coreTitle
+                                                            action:@selector(toggleCoreFromMenu:)
+                                                     keyEquivalent:@""];
+    coreToggleItem.target = self;
+    [menu addItem:coreToggleItem];
+
     NSMenuItem *probeItem = [[NSMenuItem alloc] initWithTitle:@"立即检测节点（真实延迟）"
                                                        action:@selector(probeNow:)
                                                 keyEquivalent:@""];
@@ -1384,6 +1394,10 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     }
 }
 
+- (void)toggleCoreFromMenu:(id)sender {
+    hsPrxDarwinToggleCore(self.trayCoreRunning ? 0 : 1);
+}
+
 - (void)probeNow:(id)sender {
     hsPrxDarwinProbeNow();
 }
@@ -1457,6 +1471,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 }
 
 - (void)updateTrayWithBadge:(NSString *)badge
+                coreRunning:(BOOL)coreRunning
                       lines:(NSString *)lines
                   routeMode:(NSString *)mode
             appUpdateLatest:(NSString *)appUpdateLatest
@@ -1470,6 +1485,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     }
 
     self.trayBadge = badge ?: @"stopped";
+    self.trayCoreRunning = coreRunning;
     self.trayLines = lines ?: @"HS-PRX";
     self.trayRouteMode = mode ?: @"bypass_cn";
     self.trayUpdateLatest = appUpdateLatest ?: @"";
@@ -1611,7 +1627,7 @@ int hs_prx_darwin_run(const char *url, const char *title, int minimized, int pop
     return 0;
 }
 
-void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *appUpdateLatest, int popoverMode, int hideDockIcon, int hideMenuBarIcon) {
+void hs_prx_darwin_update_tray(const char *badge, int coreRunning, const char *lines, const char *routeMode, const char *appUpdateLatest, int popoverMode, int hideDockIcon, int hideMenuBarIcon) {
     @autoreleasepool {
         NSString *sBadge = badge ? [NSString stringWithUTF8String:badge] : @"stopped";
         NSString *sLines = lines ? [NSString stringWithUTF8String:lines] : @"HS-PRX";
@@ -1620,6 +1636,7 @@ void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char 
         CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
             if (gDelegate && !gDelegate.quitting) {
                 [gDelegate updateTrayWithBadge:sBadge
+                                   coreRunning:(coreRunning != 0)
                                          lines:sLines
                                      routeMode:sMode
                                appUpdateLatest:sUpd

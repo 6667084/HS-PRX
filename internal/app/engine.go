@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.12.0"
+	Version   = "1.13.0"
 	BuildMode = "cli"
 )
 
@@ -83,6 +83,7 @@ type EndpointRuntime struct {
 	Endpoint         config.Endpoint `json:"endpoint"`
 	GroupID          string          `json:"group_id,omitempty"`
 	GroupName        string          `json:"group_name,omitempty"`
+	GroupStrategy    string          `json:"group_strategy,omitempty"`
 	EffectiveNodeIDs []string        `json:"effective_node_ids"`
 	ActiveNodeID     string          `json:"active_node_id,omitempty"`
 	ActiveNodeName   string          `json:"active_node_name,omitempty"`
@@ -727,9 +728,24 @@ func (e *Engine) UpdateConfigSmart(_ context.Context, mutate func(*config.Config
 		if _, binErr := e.core.ResolveBinary(next.Updates.CoreBinaryPath); binErr == nil {
 			_ = e.startCoreLocked()
 		}
+	} else if !reloadCore && wasRunning && groupStrategiesChanged(prev, next) {
+		go e.monitor.EvaluateNow(e.baseContext())
 	}
 	e.notifyChange()
 	return next, nil
+}
+
+func groupStrategiesChanged(prev, next config.Config) bool {
+	prevMap := make(map[string]string, len(prev.Groups))
+	for _, g := range prev.Groups {
+		prevMap[g.ID] = g.Strategy
+	}
+	for _, g := range next.Groups {
+		if prevMap[g.ID] != g.Strategy {
+			return true
+		}
+	}
+	return false
 }
 
 // ProbeAll runs an on-demand probe using the Engine's long-lived context so a client HTTP disconnect
@@ -739,10 +755,18 @@ func (e *Engine) ProbeAll() map[string]health.NodeStatus {
 }
 
 func (e *Engine) ProbeAllWithMode(mode string) map[string]health.NodeStatus {
+	return e.ProbeNodesWithMode(nil, mode)
+}
+
+// ProbeNodesWithMode probes the requested subset of node IDs (or all enabled nodes when nodeIDs is empty).
+func (e *Engine) ProbeNodesWithMode(nodeIDs []string, mode string) map[string]health.NodeStatus {
 	timeout := 30 * time.Second
 	norm, err := health.NormalizeProbeMode(mode)
 	if err == nil && (norm == health.ProbeModeSpeed || norm == health.ProbeModeAll) {
-		nodeCount := len(e.Config().Nodes)
+		nodeCount := len(nodeIDs)
+		if nodeCount == 0 {
+			nodeCount = len(e.Config().Nodes)
+		}
 		if nodeCount < 1 {
 			nodeCount = 1
 		}
@@ -750,7 +774,7 @@ func (e *Engine) ProbeAllWithMode(mode string) map[string]health.NodeStatus {
 	}
 	ctx, cancel := context.WithTimeout(e.baseContext(), timeout)
 	defer cancel()
-	return e.monitor.ProbeAllWithMode(ctx, mode)
+	return e.monitor.ProbeNodesWithMode(ctx, nodeIDs, mode)
 }
 
 func (e *Engine) ProbeNode(nodeID string) (health.NodeStatus, error) {
@@ -890,8 +914,14 @@ func (e *Engine) Status() StatusSnapshot {
 	}
 
 	groupNames := make(map[string]string, len(cfg.Groups))
+	groupStrategies := make(map[string]string, len(cfg.Groups))
 	for _, g := range cfg.Groups {
 		groupNames[g.ID] = g.Name
+		st := g.Strategy
+		if st == "" {
+			st = config.GroupStrategyOrder
+		}
+		groupStrategies[g.ID] = st
 	}
 
 	hostNet := e.monitor.NetworkState()
@@ -917,6 +947,7 @@ func (e *Engine) Status() StatusSnapshot {
 			Endpoint:         redactedEP,
 			GroupID:          ep.GroupID,
 			GroupName:        groupNames[ep.GroupID],
+			GroupStrategy:    groupStrategies[ep.GroupID],
 			EffectiveNodeIDs: effectiveIDs,
 			ActiveNodeID:     st.ActiveNodeID,
 			ActiveNodeName:   activeName,

@@ -30,8 +30,13 @@ const (
 
 // BundledRuleFilenames lists the default .srs rule-sets pre-packaged in installers.
 var BundledRuleFilenames = []string{
-	RuleGeositeCN + ".srs",
 	RuleGeositePvt + ".srs",
+	RuleGeositeGgl + ".srs",
+	RuleGeositeCN + ".srs",
+	RuleGeositeTLDCN + ".srs",
+	RuleGeositeApple + ".srs",
+	RuleGeositeNotCN + ".srs",
+	RuleGeositeAds + ".srs",
 	RuleGeoIPCN + ".srs",
 }
 

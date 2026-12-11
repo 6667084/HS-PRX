@@ -30,6 +30,7 @@ func TestConfigValidationCollisions(t *testing.T) {
 		Protocol: ProtocolHTTP,
 		Listen:   "0.0.0.0",
 		Port:     23333,
+		GroupID:  DefaultGroupID,
 		Enabled:  true,
 	})
 	if err := cfg.Validate(); err == nil {
@@ -180,5 +181,111 @@ func TestStoreAtomicSaveAndPerms(t *testing.T) {
 	reloaded, err := store.Load()
 	if err != nil || reloaded.Language != "en" {
 		t.Fatalf("reloaded mismatch: %+v err=%v", reloaded, err)
+	}
+}
+
+func TestLegacyNodeIDsAndUngroupedMigration(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Groups = nil
+	cfg.Nodes = []Node{
+		{ID: "n1", Name: "N1", Server: "1.1.1.1", Port: 443, Password: "p1", Enabled: true},
+		{ID: "n2", Name: "N2", Server: "2.2.2.2", Port: 443, Password: "p2", Enabled: true},
+		{ID: "n3", Name: "N3", Server: "3.3.3.3", Port: 443, Password: "p3", Enabled: true},
+	}
+	cfg.Endpoints = []Endpoint{
+		{ID: "ep-default", Name: "主力口", Protocol: ProtocolMixed, Listen: "127.0.0.1", Port: 23333, NodeIDs: []string{"n2", "n1"}, Enabled: true},
+		{ID: "ep-extra", Name: "备用口", Protocol: ProtocolHTTP, Listen: "127.0.0.1", Port: 23334, NodeIDs: []string{"n3"}, Enabled: true},
+	}
+	cfg.Normalize()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("migrated config invalid: %v", err)
+	}
+	if cfg.Endpoints[0].GroupID != DefaultGroupID || len(cfg.Endpoints[0].NodeIDs) != 0 {
+		t.Fatalf("expected ep-default migrated to default group, got %+v", cfg.Endpoints[0])
+	}
+	gotDef := cfg.EffectiveEndpointNodeIDs(cfg.Endpoints[0])
+	if len(gotDef) != 2 || gotDef[0] != "n2" || gotDef[1] != "n1" {
+		t.Fatalf("expected ep-default to preserve legacy order [n2 n1], got %v", gotDef)
+	}
+	if cfg.Endpoints[1].GroupID == "" || cfg.Endpoints[1].GroupID == DefaultGroupID {
+		t.Fatalf("expected ep-extra migrated to its own group, got %+v", cfg.Endpoints[1])
+	}
+	gotExtra := cfg.EffectiveEndpointNodeIDs(cfg.Endpoints[1])
+	if len(gotExtra) != 1 || gotExtra[0] != "n3" {
+		t.Fatalf("expected ep-extra queue [n3], got %v", gotExtra)
+	}
+}
+
+func TestDesktopPopoverConfigNormalization(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Desktop.PopoverShowSwitch = nil
+	cfg.Desktop.PopoverShowRouting = nil
+	cfg.Desktop.PopoverUsageDays = 99
+	cfg.Desktop.PopoverOrder = []string{"usage", "unknown", "usage", "ports"}
+	cfg.Desktop.PopoverHidden = []string{"flow", "bogus", "flow"}
+
+	cfg.Normalize()
+	if cfg.Desktop.PopoverShowSwitch == nil || !*cfg.Desktop.PopoverShowSwitch {
+		t.Fatalf("expected PopoverShowSwitch default true")
+	}
+	if cfg.Desktop.PopoverShowRouting == nil || !*cfg.Desktop.PopoverShowRouting {
+		t.Fatalf("expected PopoverShowRouting default true")
+	}
+	if cfg.Desktop.PopoverUsageDays != 14 {
+		t.Fatalf("expected invalid usage days normalized to 14, got %d", cfg.Desktop.PopoverUsageDays)
+	}
+	wantOrder := []string{"usage", "ports", "control", "flow"}
+	if len(cfg.Desktop.PopoverOrder) != len(wantOrder) {
+		t.Fatalf("unexpected order: %v", cfg.Desktop.PopoverOrder)
+	}
+	for i, w := range wantOrder {
+		if cfg.Desktop.PopoverOrder[i] != w {
+			t.Fatalf("order[%d]: want %q, got %q (full=%v)", i, w, cfg.Desktop.PopoverOrder[i], cfg.Desktop.PopoverOrder)
+		}
+	}
+	if len(cfg.Desktop.PopoverHidden) != 1 || cfg.Desktop.PopoverHidden[0] != "flow" {
+		t.Fatalf("unexpected hidden list: %v", cfg.Desktop.PopoverHidden)
+	}
+}
+
+func TestLegacyIPv6UpgradeAndUnboundEndpointIsolation(t *testing.T) {
+	dir := t.TempDir()
+	paths := Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+	}
+	// Simulate a v1.12.0 config with prefer_ipv6 (no ipv6_mode key) and an intentionally unbound port alongside ungrouped nodes.
+	raw := `{
+  "version": 1,
+  "language": "zh",
+  "api": {"listen": "127.0.0.1:23330"},
+  "dns": {"remote_dns": "https://1.1.1.1/dns-query", "direct_dns": "local", "strategy": "prefer_ipv6"},
+  "nodes": [
+    {"id": "n1", "name": "N1", "server": "198.51.100.1", "port": 443, "password": "p", "enabled": true}
+  ],
+  "endpoints": [
+    {"id": "ep-empty", "name": "空端口", "protocol": "mixed", "listen": "127.0.0.1", "port": 23339, "node_ids": [], "enabled": true}
+  ]
+}`
+	if err := os.WriteFile(paths.ConfigFile, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := NewStore(paths).Load()
+	if err != nil {
+		t.Fatalf("Store.Load failed: %v", err)
+	}
+	if cfg.Routing.IPv6Mode != IPv6ModeAllow {
+		t.Fatalf("expected legacy prefer_ipv6 config to preserve ipv6_mode=allow, got %q", cfg.Routing.IPv6Mode)
+	}
+	ep, ok := cfg.FindEndpoint("ep-empty")
+	if !ok {
+		t.Fatalf("ep-empty missing")
+	}
+	if got := cfg.EffectiveEndpointNodeIDs(ep); len(got) != 0 {
+		t.Fatalf("intentionally unbound legacy endpoint must stay empty (fail-closed), got %v", got)
 	}
 }

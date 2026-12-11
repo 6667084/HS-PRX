@@ -149,7 +149,8 @@ func TestExportAndImportNodesOnlyBackup(t *testing.T) {
 	}
 
 	nodesEnv := ExportNodesBackup(src, "1.9.0")
-	if nodesEnv.Scope != BackupScopeNodes || len(nodesEnv.Nodes) != 2 || len(nodesEnv.Groups) != 1 || len(nodesEnv.URIs) != 2 {
+	// n-us-1 had empty GroupID so Normalize assigns it to grp-default alongside grp-hk.
+	if nodesEnv.Scope != BackupScopeNodes || len(nodesEnv.Nodes) != 2 || len(nodesEnv.Groups) != 2 || len(nodesEnv.URIs) != 2 {
 		t.Fatalf("unexpected nodes backup: %+v", nodesEnv)
 	}
 	rawNodes, _ := json.Marshal(nodesEnv)
@@ -171,8 +172,9 @@ func TestExportAndImportNodesOnlyBackup(t *testing.T) {
 	if sumMerge.ImportedNodes != 1 || sumMerge.SkippedDuplicates != 1 || sumMerge.TotalNodes != 3 {
 		t.Fatalf("unexpected merge summary: %+v", sumMerge)
 	}
-	if len(merged.Endpoints[0].NodeIDs) != 1 || merged.Endpoints[0].NodeIDs[0] != "local-sg" {
-		t.Fatalf("merge must preserve existing endpoint bindings: %+v", merged.Endpoints[0].NodeIDs)
+	gotQueue := merged.EffectiveEndpointNodeIDs(merged.Endpoints[0])
+	if len(gotQueue) == 0 || gotQueue[0] != "local-sg" {
+		t.Fatalf("merge must preserve existing endpoint primary node local-sg: %+v", gotQueue)
 	}
 
 	// 2. Replace mode: replaces all nodes & groups and reconciles dangling endpoint bindings cleanly.
@@ -180,7 +182,7 @@ func TestExportAndImportNodesOnlyBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nodes replace import failed: %v", err)
 	}
-	if sumRep.ImportedNodes != 2 || sumRep.TotalNodes != 2 || sumRep.TotalGroups != 1 {
+	if sumRep.ImportedNodes != 2 || sumRep.TotalNodes != 2 || sumRep.TotalGroups != 2 {
 		t.Fatalf("unexpected replace summary: %+v", sumRep)
 	}
 	if len(replaced.Endpoints[0].NodeIDs) != 0 {

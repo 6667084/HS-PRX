@@ -7,7 +7,7 @@ package desktop
 #include <stdlib.h>
 
 int hs_prx_linux_run(const char *url, const char *title, int minimized, int hide_taskbar, int hide_tray);
-void hs_prx_linux_update_tray(const char *tooltip, const char *app_update_latest, int hide_taskbar, int hide_tray);
+void hs_prx_linux_update_tray(const char *tooltip, const char *route_mode, int core_running, const char *app_update_latest, int hide_taskbar, int hide_tray);
 void hs_prx_linux_show_critical(const char *title, const char *message);
 void hs_prx_linux_quit(void);
 void hs_prx_linux_activate(void);
@@ -149,15 +149,78 @@ func showLinuxCritical(title, message string) {
 func pushLinuxSnapshot(snap app.StatusSnapshot) {
 	model := BuildTrayModel(snap)
 	cTip := C.CString(model.LinesJoined())
+	cMode := C.CString(model.RoutingMode)
 	cUpd := C.CString(model.AppUpdateLatest)
 	defer C.free(unsafe.Pointer(cTip))
+	defer C.free(unsafe.Pointer(cMode))
 	defer C.free(unsafe.Pointer(cUpd))
 	C.hs_prx_linux_update_tray(
 		cTip,
+		cMode,
+		boolToCInt(model.CoreRunning),
 		cUpd,
 		boolToCInt(model.Desktop.HideDockIcon),
 		boolToCInt(model.Desktop.HideMenuBarIcon),
 	)
+}
+
+//export hsPrxLinuxToggleCore
+func hsPrxLinuxToggleCore(wantRunning C.int) {
+	linuxMu.RLock()
+	opts := linuxOpts
+	linuxMu.RUnlock()
+	start := wantRunning != 0
+	if opts.Engine != nil {
+		go func() {
+			if start {
+				_ = opts.Engine.StartCore(context.Background())
+			} else {
+				_ = opts.Engine.StopCore()
+			}
+		}()
+		return
+	}
+	if opts.APIURL != "" {
+		go func() {
+			path := "/api/core/stop"
+			if start {
+				path = "/api/core/start"
+			}
+			_ = opts.daemonAPIDo(http.MethodPost, path, map[string]any{}, nil)
+		}()
+	}
+}
+
+//export hsPrxLinuxSetRoutingMode
+func hsPrxLinuxSetRoutingMode(cMode *C.char) {
+	mode := C.GoString(cMode)
+	linuxMu.RLock()
+	opts := linuxOpts
+	linuxMu.RUnlock()
+	if opts.Engine != nil {
+		go func() {
+			if opts.Engine.Config().Routing.Mode == mode {
+				return
+			}
+			_, _ = opts.Engine.UpdateConfig(context.Background(), func(c *config.Config) error {
+				c.Routing.Mode = mode
+				return nil
+			}, true)
+		}()
+		return
+	}
+	if opts.APIURL != "" {
+		go func() {
+			var rt config.RoutingConfig
+			if err := opts.daemonAPIDo(http.MethodGet, "/api/routing", nil, &rt); err == nil {
+				if rt.Mode == mode {
+					return
+				}
+				rt.Mode = mode
+				_ = opts.daemonAPIDo(http.MethodPut, "/api/routing", rt, nil)
+			}
+		}()
+	}
 }
 
 //export hsPrxLinuxProbeNow

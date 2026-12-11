@@ -70,6 +70,7 @@ func (o Options) daemonAPIDo(method, path string, body any, out any) error {
 
 type TrayModel struct {
 	Badge           string // "ok" | "down" | "stopped"
+	CoreRunning     bool
 	StatusLine      string
 	Endpoints       []string
 	RoutingMode     string
@@ -80,6 +81,7 @@ type TrayModel struct {
 func BuildTrayModel(snap app.StatusSnapshot) TrayModel {
 	m := TrayModel{
 		Badge:       "stopped",
+		CoreRunning: snap.Core.Running,
 		RoutingMode: snap.Routing.Mode,
 		Desktop:     snap.Desktop,
 	}

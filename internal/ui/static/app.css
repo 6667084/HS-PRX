@@ -1768,15 +1768,169 @@ body.ui-ready .pop-heat-card {
   font-size: 11px;
   color: var(--muted);
 }
+.pop-heat-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.pop-range-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1.5px;
+  border-radius: 6px;
+  background: var(--pill-bg);
+}
+.pop-range-pill {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: 540 10px/1 inherit;
+  padding: 3px 5.5px;
+  border-radius: 4.5px;
+  cursor: pointer;
+}
+.pop-range-pill:hover { color: var(--ink); }
+.pop-range-pill.active {
+  background: var(--pill-active);
+  color: var(--ink);
+  box-shadow: var(--pill-shadow);
+}
 .pop-mini-heat {
   display: grid;
   grid-template-columns: repeat(14, 1fr);
   gap: 3.5px;
 }
+.pop-mini-heat.is-7d {
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+}
+.pop-mini-heat.is-30d {
+  grid-template-columns: repeat(15, 1fr);
+  gap: 3px;
+}
+.pop-mini-heat.is-30d .pop-mini-cell {
+  height: 11px;
+  border-radius: 2.5px;
+}
 .pop-mini-cell {
   height: 15px;
   border-radius: 3.5px;
   background: var(--heat-0);
+}
+
+/* Popover Organize Mode & Reorderable Blocks */
+.pop-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.pop-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pop-org-bar,
+.pop-org-subtoggles {
+  display: none;
+}
+.popover-shell.is-organizing .pop-org-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.pop-org-drag {
+  cursor: grab;
+  color: var(--muted);
+  font-size: 13px;
+  letter-spacing: -1px;
+  user-select: none;
+  padding: 0 2px;
+}
+.pop-org-drag:active { cursor: grabbing; }
+.pop-org-title {
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.pop-org-switch {
+  transform: scale(0.84);
+  transform-origin: right center;
+}
+.popover-shell.is-organizing .pop-org-subtoggles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 2px 6px 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+.pop-org-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--ink);
+}
+.pop-org-chip input {
+  accent-color: var(--ink);
+  margin: 0;
+}
+.pop-org-tip {
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-left: auto;
+}
+.popover-shell.is-organizing .pop-block.is-pop-hidden > :not(.pop-org-bar):not(.pop-org-subtoggles) {
+  opacity: 0.42;
+  filter: grayscale(0.5);
+  pointer-events: none;
+}
+.popover-shell.is-organizing .pop-block {
+  padding: 5px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
+}
+.pop-card.is-single-row .pop-route-row {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.pop-body-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 2px 2px 4px;
+}
+.pop-organize-btn,
+.pop-organize-reset {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 5px;
+  font: 500 11px/1.2 inherit;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.pop-organize-btn:hover,
+.pop-organize-reset:hover {
+  color: var(--ink);
+  background: var(--pill-bg);
+}
+.popover-shell.is-organizing .pop-organize-btn {
+  color: var(--ink);
+  font-weight: 600;
+  background: var(--pill-bg);
+  padding: 3px 8px;
 }
 body.ui-ready .pop-mini-cell {
   transition: transform 130ms ease;
@@ -3861,6 +4015,131 @@ body.ui-ready .node-group-body {
 }
 @media (max-width: 520px) {
   .backup-mode-grid { grid-template-columns: 1fr; }
+}
+
+/* Modal split footer (left danger action, right cancel/save) */
+.modal-foot.modal-foot-split {
+  justify-content: space-between;
+  align-items: center;
+}
+.modal-foot-right {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Node Share QR Code Modal */
+.share-qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 0 2px;
+  text-align: center;
+}
+.share-qr-card {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+  background: #ffffff;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+}
+.share-qr-card .qr-svg {
+  display: block;
+  width: 212px;
+  height: 212px;
+  border-radius: 4px;
+}
+.share-uri-box {
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-all;
+  max-height: 92px;
+  overflow-y: auto;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.share-uri-box:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.share-uri-box:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+/* 5-Second Undo Delete Floating Bar */
+.undo-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 95;
+  min-width: 280px;
+  max-width: min(460px, calc(100vw - 32px));
+  background: var(--ink);
+  color: var(--bg);
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  overflow: hidden;
+}
+.undo-bar-content {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px 10px 14px;
+  font-size: 12.5px;
+}
+.undo-bar-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.undo-bar-countdown {
+  font-size: 11.5px;
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+.undo-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.14);
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, transform 90ms ease;
+}
+.undo-bar-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+.undo-bar-btn:active {
+  transform: scale(0.96);
+}
+.undo-bar-track {
+  height: 3px;
+  background: rgba(255, 255, 255, 0.14);
+}
+.undo-bar-fill {
+  height: 100%;
+  width: 100%;
+  background: #22c55e;
+  transition: width 100ms linear;
 }
 
 @media (prefers-reduced-motion: reduce) {

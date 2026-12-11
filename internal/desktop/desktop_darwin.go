@@ -9,7 +9,7 @@ package desktop
 
 int hs_prx_darwin_is_main_thread(void);
 int hs_prx_darwin_run(const char *url, const char *title, int minimized, int popoverMode, int hideDockIcon, int hideMenuBarIcon);
-void hs_prx_darwin_update_tray(const char *badge, const char *lines, const char *routeMode, const char *appUpdateLatest, int popoverMode, int hideDockIcon, int hideMenuBarIcon);
+void hs_prx_darwin_update_tray(const char *badge, int coreRunning, const char *lines, const char *routeMode, const char *appUpdateLatest, int popoverMode, int hideDockIcon, int hideMenuBarIcon);
 void hs_prx_darwin_show_critical(const char *title, const char *message);
 int hs_prx_darwin_send_notification(const char *title, const char *message, int urgent);
 int hs_prx_darwin_notification_status(int refresh);
@@ -217,6 +217,7 @@ func pushTraySnapshot(snap app.StatusSnapshot) {
 	defer C.free(unsafe.Pointer(cUpdate))
 	C.hs_prx_darwin_update_tray(
 		cBadge,
+		boolToCInt(model.CoreRunning),
 		cLines,
 		cMode,
 		cUpdate,
@@ -248,6 +249,9 @@ func hsPrxDarwinSetRoutingMode(cMode *C.char) {
 	activeMu.RUnlock()
 	if opts.Engine != nil {
 		go func() {
+			if opts.Engine.Config().Routing.Mode == mode {
+				return
+			}
 			_, _ = opts.Engine.UpdateConfig(context.Background(), func(c *config.Config) error {
 				c.Routing.Mode = mode
 				return nil
@@ -259,9 +263,39 @@ func hsPrxDarwinSetRoutingMode(cMode *C.char) {
 		go func() {
 			var rt config.RoutingConfig
 			if err := opts.daemonAPIDo(http.MethodGet, "/api/routing", nil, &rt); err == nil {
+				if rt.Mode == mode {
+					return
+				}
 				rt.Mode = mode
 				_ = opts.daemonAPIDo(http.MethodPut, "/api/routing", rt, nil)
 			}
+		}()
+	}
+}
+
+//export hsPrxDarwinToggleCore
+func hsPrxDarwinToggleCore(wantRunning C.int) {
+	activeMu.RLock()
+	opts := activeOpts
+	activeMu.RUnlock()
+	start := wantRunning != 0
+	if opts.Engine != nil {
+		go func() {
+			if start {
+				_ = opts.Engine.StartCore(context.Background())
+			} else {
+				_ = opts.Engine.StopCore()
+			}
+		}()
+		return
+	}
+	if opts.APIURL != "" {
+		go func() {
+			path := "/api/core/stop"
+			if start {
+				path = "/api/core/start"
+			}
+			_ = opts.daemonAPIDo(http.MethodPost, path, map[string]any{}, nil)
 		}()
 	}
 }

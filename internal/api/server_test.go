@@ -710,7 +710,7 @@ func TestNodeCountryGroupsDragReorderAndEndpointGroupBinding(t *testing.T) {
 	_ = json.Unmarshal(body, &grpJP)
 	jpID := grpJP["id"].(string)
 
-	code, body = doJSON(http.MethodPost, "/api/groups/reorder", fmt.Sprintf(`{"group_ids":[%q,%q]}`, jpID, usID))
+	code, body = doJSON(http.MethodPost, "/api/groups/reorder", fmt.Sprintf(`{"group_ids":[%q,%q,%q]}`, jpID, usID, config.DefaultGroupID))
 	if code != http.StatusOK {
 		t.Fatalf("reorder groups failed: %d %s", code, body)
 	}
@@ -731,7 +731,7 @@ func TestNodeCountryGroupsDragReorderAndEndpointGroupBinding(t *testing.T) {
 	if err := json.Unmarshal(body, &snap); err != nil {
 		t.Fatal(err)
 	}
-	if len(snap.Groups) != 2 || snap.Groups[0].ID != jpID || snap.Groups[1].ID != usID {
+	if len(snap.Groups) != 3 || snap.Groups[0].ID != jpID || snap.Groups[1].ID != usID || snap.Groups[2].ID != config.DefaultGroupID {
 		t.Fatalf("unexpected group order in snapshot: %+v", snap.Groups)
 	}
 	epRT := snap.Endpoints[0]
@@ -756,7 +756,7 @@ func TestNodeCountryGroupsDragReorderAndEndpointGroupBinding(t *testing.T) {
 		t.Fatalf("expected active node to switch immediately to new #1 node n2, got %q", epRT.ActiveNodeID)
 	}
 
-	// 6. Deleting group US ungroups its nodes and migrates ep-default cleanly to explicit node_ids [n2, n1, n3] (zero outage!).
+	// 6. Deleting group US moves its nodes and migrates ep-default cleanly to grp-default (zero outage!).
 	code, body = doJSON(http.MethodDelete, "/api/groups/"+usID, "")
 	if code != http.StatusOK {
 		t.Fatalf("DELETE /api/groups/%s failed: %d %s", usID, code, body)
@@ -765,8 +765,13 @@ func TestNodeCountryGroupsDragReorderAndEndpointGroupBinding(t *testing.T) {
 	snap = app.StatusSnapshot{}
 	_ = json.Unmarshal(body, &snap)
 	epRT = snap.Endpoints[0]
-	if epRT.GroupID != "" || len(epRT.EffectiveNodeIDs) != 3 || epRT.EffectiveNodeIDs[0] != "n2" {
-		t.Fatalf("expected seamless endpoint migration on group deletion, got %+v", epRT)
+	if epRT.GroupID != config.DefaultGroupID || len(epRT.EffectiveNodeIDs) != 3 || epRT.EffectiveNodeIDs[0] != "n2" {
+		t.Fatalf("expected seamless endpoint migration to default group on group deletion, got %+v", epRT)
+	}
+	// Deleting the default group must be rejected with 400.
+	code, _ = doJSON(http.MethodDelete, "/api/groups/"+config.DefaultGroupID, "")
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting default group, got %d", code)
 	}
 }
 
@@ -1369,17 +1374,17 @@ func TestBatchNodesAndEndpointsAPI(t *testing.T) {
 		}
 	}
 
-	// 2. Batch move back to ungrouped (empty group_id).
+	// 2. Batch move with empty group_id falls back to the default group (grp-default).
 	resp = doAuth(http.MethodPost, "/api/nodes/batch-move", map[string]any{
 		"node_ids": []string{"n3"},
 		"group_id": "",
 	})
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("batch-move ungrouped failed: status=%d", resp.StatusCode)
+		t.Fatalf("batch-move to default group failed: status=%d", resp.StatusCode)
 	}
-	if n3, ok := eng.Config().FindNode("n3"); !ok || n3.GroupID != "" {
-		t.Fatalf("expected n3 ungrouped, got %+v", n3)
+	if n3, ok := eng.Config().FindNode("n3"); !ok || n3.GroupID != eng.Config().DefaultGroupID() {
+		t.Fatalf("expected n3 in default group, got %+v", n3)
 	}
 
 	// 3. Batch move with unknown group must fail with 400.
@@ -1413,12 +1418,8 @@ func TestBatchNodesAndEndpointsAPI(t *testing.T) {
 		"group_id":     "",
 	})
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("batch-unbind-group failed: status=%d", resp.StatusCode)
-	}
-	ep1, _ = eng.Config().FindEndpoint("ep-1")
-	if ep1.GroupID != "" || len(ep1.NodeIDs) != 1 || ep1.NodeIDs[0] != "n1" {
-		t.Fatalf("unbinding group should preserve effective group nodes [n1], got %+v", ep1)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("batch-bind-group with empty group_id must return 400, got status=%d", resp.StatusCode)
 	}
 
 	// 5. Batch delete nodes cleans up endpoint NodeIDs references atomically.
@@ -1458,5 +1459,103 @@ func TestBatchNodesAndEndpointsAPI(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("expected 400 for empty payload on %s, got %d", p, resp.StatusCode)
 		}
+	}
+}
+
+func TestAPIDesktopPopoverCustomizationAndPartialUpdate(t *testing.T) {
+	dir := t.TempDir()
+	paths := config.Paths{
+		ConfigDir:  dir,
+		ConfigFile: filepath.Join(dir, "config.json"),
+		DataDir:    dir,
+		BinDir:     filepath.Join(dir, "bin"),
+		RulesDir:   filepath.Join(dir, "rules"),
+		RuntimeDir: filepath.Join(dir, "runtime"),
+		LogFile:    filepath.Join(dir, "hs-prx.log"),
+		StateFile:  filepath.Join(dir, "updater-state.json"),
+	}
+	cfg := config.DefaultConfig()
+	cfg.API.Token = "desk-token"
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := app.NewEngine(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	defer eng.Shutdown()
+
+	srv := NewServer(eng, ui.FS())
+	addr, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown(context.Background())
+
+	base := "http://" + addr
+	client := &http.Client{Timeout: 5 * time.Second}
+	putDesk := func(payload map[string]any) config.DesktopConfig {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPut, base+"/api/desktop", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer desk-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("PUT /api/desktop failed (%d): %s", resp.StatusCode, string(body))
+		}
+		var out config.DesktopConfig
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. Update popover preferences (hide switch, 30 days, custom order, hide flow).
+	got := putDesk(map[string]any{
+		"popover_mode":         true,
+		"hide_dock_icon":       true,
+		"popover_show_switch":  false,
+		"popover_show_routing": true,
+		"popover_usage_days":   30,
+		"popover_order":        []string{"ports", "usage", "control", "flow"},
+		"popover_hidden":       []string{"flow"},
+	})
+	if got.PopoverShowSwitch == nil || *got.PopoverShowSwitch {
+		t.Fatalf("expected popover_show_switch=false, got %+v", got)
+	}
+	if got.PopoverUsageDays != 30 {
+		t.Fatalf("expected popover_usage_days=30, got %d", got.PopoverUsageDays)
+	}
+	if len(got.PopoverOrder) != 4 || got.PopoverOrder[0] != "ports" {
+		t.Fatalf("unexpected popover_order: %v", got.PopoverOrder)
+	}
+	if len(got.PopoverHidden) != 1 || got.PopoverHidden[0] != "flow" {
+		t.Fatalf("unexpected popover_hidden: %v", got.PopoverHidden)
+	}
+
+	// 2. Partial legacy payload omitting popover fields must preserve saved popover settings!
+	got2 := putDesk(map[string]any{
+		"popover_mode":    true,
+		"hide_dock_icon":  false,
+		"hide_status_bar": true,
+	})
+	if got2.PopoverShowSwitch == nil || *got2.PopoverShowSwitch {
+		t.Fatalf("partial PUT clobbered popover_show_switch: %+v", got2)
+	}
+	if got2.PopoverUsageDays != 30 {
+		t.Fatalf("partial PUT clobbered popover_usage_days: %d", got2.PopoverUsageDays)
+	}
+	if len(got2.PopoverOrder) != 4 || got2.PopoverOrder[0] != "ports" {
+		t.Fatalf("partial PUT clobbered popover_order: %v", got2.PopoverOrder)
+	}
+	if len(got2.PopoverHidden) != 1 || got2.PopoverHidden[0] != "flow" {
+		t.Fatalf("partial PUT clobbered popover_hidden: %v", got2.PopoverHidden)
 	}
 }

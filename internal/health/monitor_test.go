@@ -712,3 +712,98 @@ func TestSystemNetworkCheckerDirectProbesAndCaptivePortalRejection(t *testing.T)
 		t.Fatalf("expected OS path offline to short-circuit internet check, got ok=%v reason=%q", ok, reason)
 	}
 }
+
+func TestGroupFastestStrategyAndHysteresis(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Groups = []config.NodeGroup{
+		{ID: "grp-fast", Name: "极速组", Strategy: config.GroupStrategyFastest},
+	}
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "Node-1", GroupID: "grp-fast", Server: "1.1.1.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n2", Name: "Node-2", GroupID: "grp-fast", Server: "2.2.2.2", Port: 443, Password: "p", Enabled: true},
+		{ID: "n3", Name: "Node-3", GroupID: "grp-fast", Server: "3.3.3.3", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].GroupID = "grp-fast"
+	cfg.Health.FailThreshold = 1
+	cfg.Health.RecoverThreshold = 1
+	cfg.Normalize()
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n1": true, "n2": true, "n3": true},
+		lat: map[string]int64{"n1": 120, "n2": 45, "n3": 80},
+	}
+	switcher := &fakeSwitcher{selected: map[string]string{}}
+	disp := notify.NewDispatcher()
+	disp.SetSuppressOS(true)
+	mon := NewMonitor(cfg, prober, switcher, disp)
+	ctx := context.Background()
+
+	// 1. First probe: n2 (45ms) is much faster than initial n1 (120ms, diff 75ms >= 30ms) -> auto-switch to n2!
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n2" {
+		t.Fatalf("expected fastest node n2 (45ms) to be active, got %s", got)
+	}
+	if switcher.selected["ep-default"] != "n2" {
+		t.Fatalf("expected switcher to select n2, got %q", switcher.selected["ep-default"])
+	}
+
+	// 2. Hysteresis check: n3 becomes slightly faster (30ms vs n2 45ms, diff 15ms < 30ms) -> MUST NOT flap!
+	prober.set("n3", true, 30)
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n2" {
+		t.Fatalf("hysteresis violated: switched on 15ms diff, got %s", got)
+	}
+
+	// 3. Significant improvement: n3 drops to 10ms (diff 35ms >= 30ms) -> auto-switch to n3!
+	prober.set("n3", true, 10)
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n3" {
+		t.Fatalf("expected switch to n3 (10ms vs 45ms), got %s", got)
+	}
+
+	// 4. Manual pin to n1 stays pinned even though n3 is much faster.
+	if err := mon.ManualSelect(ctx, "ep-default", "n1"); err != nil {
+		t.Fatalf("ManualSelect n1 failed: %v", err)
+	}
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n1" {
+		t.Fatalf("manual pin violated in fastest mode: expected n1, got %s", got)
+	}
+
+	// 5. Pinned n1 goes down -> immediately fails over to the fastest healthy node (n3, 10ms), not n2!
+	prober.set("n1", false, 0)
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n3" {
+		t.Fatalf("expected failover to fastest healthy n3, got %s", got)
+	}
+}
+
+func TestProbeNodesWithModeSubset(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Groups = []config.NodeGroup{
+		{ID: "grp-a", Name: "展开组"},
+		{ID: "grp-b", Name: "折叠组"},
+	}
+	cfg.Nodes = []config.Node{
+		{ID: "n-a1", Name: "A-1", GroupID: "grp-a", Server: "1.1.1.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n-b1", Name: "B-1", GroupID: "grp-b", Server: "2.2.2.2", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].GroupID = "grp-a"
+	cfg.Normalize()
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n-a1": true, "n-b1": true},
+		lat: map[string]int64{"n-a1": 35, "n-b1": 60},
+	}
+	mon := NewMonitor(cfg, prober, &fakeSwitcher{selected: map[string]string{}}, nil)
+	ctx := context.Background()
+
+	// Probe only expanded group's node n-a1: n-b1 must stay StatusUnknown with 0 latency.
+	st := mon.ProbeNodesWithMode(ctx, []string{"n-a1"}, ProbeModeReal)
+	if st["n-a1"].Status != StatusHealthy || st["n-a1"].LatencyMS != 35 {
+		t.Fatalf("expected n-a1 probed healthy 35ms, got %+v", st["n-a1"])
+	}
+	if st["n-b1"].Status != StatusUnknown || st["n-b1"].LatencyMS != 0 {
+		t.Fatalf("collapsed group node n-b1 must not be probed, got %+v", st["n-b1"])
+	}
+}

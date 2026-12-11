@@ -102,8 +102,9 @@ func TestPortAddDockerGeneratesCredentialsAndUsage(t *testing.T) {
 	if !ep.Auth.Enabled || ep.Auth.Username != user || ep.Auth.Password != pass || ep.Port != 23336 || ep.Protocol != config.ProtocolMixed {
 		t.Fatalf("persisted endpoint mismatch: %+v", ep)
 	}
-	if len(ep.NodeIDs) != 1 || ep.NodeIDs[0] != "n1" || ep.GroupID != "" {
-		t.Fatalf("node queue must follow ep-default: %+v", ep)
+	eff := cfg.EffectiveEndpointNodeIDs(ep)
+	if ep.GroupID != config.DefaultGroupID || len(eff) != 1 || eff[0] != "n1" {
+		t.Fatalf("node queue must follow ep-default group: ep=%+v eff=%v", ep, eff)
 	}
 	if def, _ := cfg.FindEndpoint("ep-default"); def.Listen != "127.0.0.1" || def.Auth.Enabled {
 		t.Fatal("the default port must stay untouched")

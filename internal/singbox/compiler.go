@@ -15,13 +15,18 @@ import (
 )
 
 const (
-	TagDirect      = "direct"
-	TagProbeIn     = "hs-probe-in"
-	TagDNSDirect   = "dns-direct"
-	TagDNSRemote   = "dns-remote"
-	RuleGeositeCN  = "geosite-cn"
-	RuleGeoIPCN    = "geoip-cn"
-	RuleGeositePvt = "geosite-private"
+	TagDirect        = "direct"
+	TagProbeIn       = "hs-probe-in"
+	TagDNSDirect     = "dns-direct"
+	TagDNSRemote     = "dns-remote"
+	RuleGeositePvt   = "geosite-private"
+	RuleGeositeGgl   = "geosite-google"
+	RuleGeositeCN    = "geosite-cn"
+	RuleGeositeTLDCN = "geosite-tld-cn"
+	RuleGeositeApple = "geosite-apple@cn"
+	RuleGeositeNotCN = "geosite-geolocation-!cn"
+	RuleGeositeAds   = "geosite-category-ads-all"
+	RuleGeoIPCN      = "geoip-cn"
 )
 
 type CompileOptions struct {
@@ -84,12 +89,23 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		meta.NodeTags[n.ID] = NodeTag(n.ID)
 	}
 
+	rejectIPv6 := cfg.Routing.IPv6Mode == config.IPv6ModeReject
+
 	inbounds := make([]map[string]any, 0, len(cfg.Endpoints)+1)
 	outbounds := make([]map[string]any, 0, len(enabledNodeOrder)+len(cfg.Endpoints)+1)
-	outbounds = append(outbounds, map[string]any{
+	directOB := map[string]any{
 		"type": "direct",
 		"tag":  TagDirect,
-	})
+	}
+	if rejectIPv6 {
+		// Direct CN / whitelisted domains resolve IPv4-only so broken local IPv6 never stalls direct connections,
+		// while top-level default_domain_resolver stays unrestricted for IPv6-only AnyTLS node bootstrap.
+		directOB["domain_resolver"] = map[string]any{
+			"server":   TagDNSDirect,
+			"strategy": "ipv4_only",
+		}
+	}
+	outbounds = append(outbounds, directOB)
 
 	// Compile AnyTLS outbounds.
 	for _, n := range enabledNodeOrder {
@@ -227,9 +243,38 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 	}
 
 	// Detect installed local binary rule-sets (.srs regular files only).
-	ruleSets := make([]map[string]any, 0, 3)
+	allRuleTags := []string{
+		RuleGeositePvt,
+		RuleGeositeGgl,
+		RuleGeositeCN,
+		RuleGeositeTLDCN,
+		RuleGeositeApple,
+		RuleGeositeNotCN,
+		RuleGeositeAds,
+		RuleGeoIPCN,
+	}
+	// Only register local .srs rule-sets that the active routing configuration actually references,
+	// so unused or disabled optional rule-sets (such as ads) can never break compilation.
+	neededRuleTags := make([]string, 0, len(allRuleTags))
+	if cfg.Routing.BypassPrivate {
+		neededRuleTags = append(neededRuleTags, RuleGeositePvt)
+	}
+	if cfg.Routing.BlockAds {
+		neededRuleTags = append(neededRuleTags, RuleGeositeAds)
+	}
+	if cfg.Routing.Mode == config.RouteBypassCN {
+		neededRuleTags = append(neededRuleTags,
+			RuleGeositeGgl,
+			RuleGeositeCN,
+			RuleGeositeTLDCN,
+			RuleGeositeApple,
+			RuleGeositeNotCN,
+			RuleGeoIPCN,
+		)
+	}
+	ruleSets := make([]map[string]any, 0, len(neededRuleTags))
 	hasRuleSet := map[string]bool{}
-	for _, tag := range []string{RuleGeositePvt, RuleGeositeCN, RuleGeoIPCN} {
+	for _, tag := range neededRuleTags {
 		if opts.RulesDir == "" {
 			continue
 		}
@@ -243,6 +288,19 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			})
 			hasRuleSet[tag] = true
 			meta.LoadedRuleSets = append(meta.LoadedRuleSets, tag)
+		}
+	}
+
+	boundInboundTags := make([]string, 0, len(boundEndpoints))
+	for _, ep := range boundEndpoints {
+		boundInboundTags = append(boundInboundTags, EndpointInboundTag(ep.ID))
+	}
+
+	// Collect CN direct domain rule-sets present on disk (cn + .cn + apple@cn).
+	cnDirectRuleSets := make([]string, 0, 3)
+	for _, tag := range []string{RuleGeositeCN, RuleGeositeTLDCN, RuleGeositeApple} {
+		if hasRuleSet[tag] {
+			cnDirectRuleSets = append(cnDirectRuleSets, tag)
 		}
 	}
 
@@ -301,37 +359,72 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		}
 
 		// Mirror route precedence in DNS rules:
-		// 0. Blocked domains (block list, or blacklist when blacklist_action==block) reject at DNS layer too!
+		// 0. When IPv6 is rejected, answer AAAA queries from user proxy inbounds with empty NOERROR
+		//    immediately (avoids client retries and never affects AnyTLS node bootstrap resolution).
+		if rejectIPv6 && len(boundInboundTags) > 0 {
+			dnsRules = append(dnsRules, map[string]any{
+				"inbound":    boundInboundTags,
+				"query_type": []string{"AAAA"},
+				"action":     "predefined",
+				"rcode":      "NOERROR",
+			})
+		}
+		// 1. Blocked domains (custom block list, or blacklist when blacklist_action==block) reject at DNS layer too!
 		if !blockParsed.Empty() {
 			dnsRules = append(dnsRules, buildDNSRejectRules(blockParsed)...)
 		}
 		if cfg.Routing.Mode != config.RouteWhitelist && cfg.Routing.BlacklistAction == config.BlacklistActionBlock && !blacklistParsed.Empty() {
 			dnsRules = append(dnsRules, buildDNSRejectRules(blacklistParsed)...)
 		}
-		// 1. Force-proxy blacklist domains MUST resolve via remote proxy DNS (never leak to local DNS
+		// 2. Force-proxy blacklist domains MUST resolve via remote proxy DNS (never leak to local DNS
 		//    even if they also appear in whitelist/CN rules).
 		if cfg.Routing.Mode != config.RouteWhitelist && cfg.Routing.BlacklistAction == config.BlacklistActionProxy && !blacklistParsed.Empty() {
 			for _, ep := range boundEndpoints {
 				dnsRules = append(dnsRules, buildDNSDomainRulesForInbound(blacklistParsed, EndpointInboundTag(ep.ID), epRemoteTag[ep.ID])...)
 			}
 		}
-		// 2. Direct domains (whitelist, private, and CN in bypass_cn) resolve via dns-direct.
+		// 3. Explicit custom whitelist resolves via dns-direct (placed before optional ad-block so user
+		//    whitelist can override ad-block false positives).
 		if !whitelistParsed.Empty() {
 			dnsRules = append(dnsRules, buildDNSDomainRules(whitelistParsed, TagDNSDirect)...)
 		}
+		// 4. Optional ad-block rule-set rejects at DNS layer.
+		if cfg.Routing.BlockAds && hasRuleSet[RuleGeositeAds] && len(boundInboundTags) > 0 {
+			dnsRules = append(dnsRules, map[string]any{
+				"inbound":  boundInboundTags,
+				"rule_set": []string{RuleGeositeAds},
+				"action":   "reject",
+				"method":   "default",
+				"no_drop":  true,
+			})
+		}
+		// 5. Private domains resolve via dns-direct.
 		if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
 			dnsRules = append(dnsRules, map[string]any{
 				"rule_set": []string{RuleGeositePvt},
 				"server":   TagDNSDirect,
 			})
 		}
-		if cfg.Routing.Mode == config.RouteBypassCN && hasRuleSet[RuleGeositeCN] {
-			dnsRules = append(dnsRules, map[string]any{
-				"rule_set": []string{RuleGeositeCN},
-				"server":   TagDNSDirect,
-			})
+		// 6. In bypass_cn, Google domains resolve via per-endpoint remote DNS BEFORE geosite-cn
+		//    (since geosite-cn contains Google CN domains).
+		if cfg.Routing.Mode == config.RouteBypassCN {
+			if hasRuleSet[RuleGeositeGgl] {
+				for _, ep := range boundEndpoints {
+					dnsRules = append(dnsRules, map[string]any{
+						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"rule_set": []string{RuleGeositeGgl},
+						"server":   epRemoteTag[ep.ID],
+					})
+				}
+			}
+			if len(cnDirectRuleSets) > 0 {
+				dnsRules = append(dnsRules, map[string]any{
+					"rule_set": cnDirectRuleSets,
+					"server":   TagDNSDirect,
+				})
+			}
 		}
-		// 3. Per-endpoint remote DNS routing for secondary endpoints so each endpoint uses its own pool.
+		// 7. Per-endpoint remote DNS routing for secondary endpoints so each endpoint uses its own pool.
 		for idx, ep := range boundEndpoints {
 			if idx == 0 {
 				continue
@@ -360,11 +453,8 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		dnsObj["optimistic"] = true
 	}
 
-	// Build route rules (fail-closed, domain rules before resolve, IP rules after resolve).
-	routeRules := make([]map[string]any, 0, 48)
-	routeRules = append(routeRules, map[string]any{
-		"action": "sniff",
-	})
+	// Build route rules (fail-closed, literal IPv6 fast-reject before sniff, domain rules before resolve, IP rules after resolve).
+	routeRules := make([]map[string]any, 0, 64)
 
 	// 1. Probe inbound always routes strictly to the exact requested node outbound.
 	if opts.ProbeAddr != "" && opts.ProbeSecret != "" {
@@ -388,15 +478,49 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		routeRules = append(routeRules, map[string]any{
 			"inbound": unboundTags,
 			"action":  "reject",
+			"method":  "default",
+			"no_drop": true,
 		})
 	}
 
-	boundInboundTags := make([]string, 0, len(boundEndpoints))
-	for _, ep := range boundEndpoints {
-		boundInboundTags = append(boundInboundTags, EndpointInboundTag(ep.ID))
+	// 3. Fast-reject literal IPv6 targets BEFORE sniff (avoids 300ms sniff wait and prevents IPv6 timeouts).
+	//    When bypass_private is enabled, exclude private/loopback IPv6 via logical AND so local IPv6 remains
+	//    accessible while public IPv6 fails immediately without degrading to silent drop.
+	if rejectIPv6 && len(boundInboundTags) > 0 {
+		if cfg.Routing.BypassPrivate {
+			routeRules = append(routeRules, map[string]any{
+				"type": "logical",
+				"mode": "and",
+				"rules": []map[string]any{
+					{
+						"inbound":    boundInboundTags,
+						"ip_version": 6,
+					},
+					{
+						"ip_is_private": true,
+						"invert":        true,
+					},
+				},
+				"action":  "reject",
+				"method":  "default",
+				"no_drop": true,
+			})
+		} else {
+			routeRules = append(routeRules, map[string]any{
+				"inbound":    boundInboundTags,
+				"ip_version": 6,
+				"action":     "reject",
+				"method":     "default",
+				"no_drop":    true,
+			})
+		}
 	}
 
-	// 3. DNS hijack for raw DNS queries arriving on user proxy ports (prevents direct ISP DNS leaks!).
+	routeRules = append(routeRules, map[string]any{
+		"action": "sniff",
+	})
+
+	// 4. DNS hijack for raw DNS queries arriving on user proxy ports (prevents direct ISP DNS leaks!).
 	if cfg.DNS.HijackDNS && len(boundInboundTags) > 0 {
 		routeRules = append(routeRules, map[string]any{
 			"inbound":  boundInboundTags,
@@ -405,13 +529,35 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		})
 	}
 
-	// 4. Custom block rules (domains first, then IP rules below after optional resolve).
+	// 5. Custom hard block rules (domains first, then IP rules below after optional resolve) + optional UDP/443 block.
 	if len(boundInboundTags) > 0 {
 		routeRules = append(routeRules, buildDomainMatcherRules(blockParsed, boundInboundTags, "reject", "")...)
+		if cfg.Routing.BlockUDP443 {
+			routeRules = append(routeRules, map[string]any{
+				"inbound": boundInboundTags,
+				"network": []string{"udp"},
+				"port":    []int{443},
+				"action":  "reject",
+				"method":  "default",
+				"no_drop": true,
+			})
+		}
 	}
 
-	// 5. Domain-phase rules (matched BEFORE any DNS resolution -> zero unnecessary DNS lookups).
+	// 6. Domain-phase rules (matched BEFORE any DNS resolution -> zero unnecessary DNS lookups).
 	if len(boundEndpoints) > 0 {
+		appendOptionalAdBlock := func() {
+			if cfg.Routing.BlockAds && hasRuleSet[RuleGeositeAds] {
+				routeRules = append(routeRules, map[string]any{
+					"inbound":  boundInboundTags,
+					"rule_set": []string{RuleGeositeAds},
+					"action":   "reject",
+					"method":   "default",
+					"no_drop":  true,
+				})
+			}
+		}
+
 		switch cfg.Routing.Mode {
 		case config.RouteBypassCN:
 			// Custom blacklist domain rules (honors blacklist_action consistently).
@@ -422,8 +568,9 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 					routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, []string{EndpointInboundTag(ep.ID)}, "route", meta.EndpointSelectors[ep.ID])...)
 				}
 			}
-			// Custom whitelist domain rules -> direct.
+			// Custom whitelist domain rules -> direct (before optional ad-block so users can override false positives).
 			routeRules = append(routeRules, buildDomainMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
+			appendOptionalAdBlock()
 			// Private domains -> direct.
 			if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
 				routeRules = append(routeRules, map[string]any{
@@ -433,19 +580,45 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 					"outbound": TagDirect,
 				})
 			}
-			// Mainland China domains -> direct.
-			if hasRuleSet[RuleGeositeCN] {
+			// Google domains -> per-endpoint proxy pool BEFORE CN direct rules (geosite-cn contains Google CN domains).
+			if hasRuleSet[RuleGeositeGgl] {
+				for _, ep := range boundEndpoints {
+					routeRules = append(routeRules, map[string]any{
+						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"rule_set": []string{RuleGeositeGgl},
+						"action":   "route",
+						"outbound": meta.EndpointSelectors[ep.ID],
+					})
+				}
+			}
+			// Mainland China domains (cn + .cn + apple@cn) -> direct.
+			if len(cnDirectRuleSets) > 0 {
 				routeRules = append(routeRules, map[string]any{
 					"inbound":  boundInboundTags,
-					"rule_set": []string{RuleGeositeCN},
+					"rule_set": cnDirectRuleSets,
 					"action":   "route",
 					"outbound": TagDirect,
 				})
+			}
+			// Known non-CN domains -> per-endpoint proxy pool immediately when no custom IP block/whitelist/blacklist
+			// rules need resolved destination IPs checked first (skips unnecessary remote DoH resolve!).
+			hasCustomIPRules := cfg.DNS.ResolveForIPRules &&
+				(len(blockParsed.IPCIDRs) > 0 || len(whitelistParsed.IPCIDRs) > 0 || len(blacklistParsed.IPCIDRs) > 0)
+			if hasRuleSet[RuleGeositeNotCN] && !hasCustomIPRules {
+				for _, ep := range boundEndpoints {
+					routeRules = append(routeRules, map[string]any{
+						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"rule_set": []string{RuleGeositeNotCN},
+						"action":   "route",
+						"outbound": meta.EndpointSelectors[ep.ID],
+					})
+				}
 			}
 
 		case config.RouteWhitelist:
 			// Only explicit whitelist + private domains go direct.
 			routeRules = append(routeRules, buildDomainMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
+			appendOptionalAdBlock()
 			if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
 				routeRules = append(routeRules, map[string]any{
 					"inbound":  boundInboundTags,
@@ -464,8 +637,9 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 					routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, []string{EndpointInboundTag(ep.ID)}, "route", meta.EndpointSelectors[ep.ID])...)
 				}
 			}
-			// Direct exceptions + private domains.
+			// Direct exceptions + optional ad-block + private domains.
 			routeRules = append(routeRules, buildDomainMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
+			appendOptionalAdBlock()
 			if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
 				routeRules = append(routeRules, map[string]any{
 					"inbound":  boundInboundTags,
@@ -476,7 +650,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			}
 		}
 
-		// 6. Optional leak-free DNS resolution before IP rules (uses split DNS: non-CN resolves via dns-remote over proxy!).
+		// 7. Optional leak-free DNS resolution before IP rules (uses split DNS: non-CN resolves via dns-remote over proxy!).
 		needsIPRules := len(blockParsed.IPCIDRs) > 0 ||
 			len(whitelistParsed.IPCIDRs) > 0 ||
 			len(blacklistParsed.IPCIDRs) > 0 ||
@@ -487,7 +661,9 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				"inbound": boundInboundTags,
 				"action":  "resolve",
 			}
-			if cfg.DNS.Strategy != "" {
+			if rejectIPv6 {
+				resolveRule["strategy"] = "ipv4_only"
+			} else if cfg.DNS.Strategy != "" {
 				resolveRule["strategy"] = cfg.DNS.Strategy
 			}
 			routeRules = append(routeRules, resolveRule)
@@ -513,6 +689,19 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 					"action":        "route",
 					"outbound":      TagDirect,
 				})
+			}
+			// If geolocation-!cn was deferred so custom IP rules could inspect resolved IPs first,
+			// route it to proxy now (before geoip-cn) so non-CN domains on CN CDNs still go through proxy.
+			if hasRuleSet[RuleGeositeNotCN] && cfg.DNS.ResolveForIPRules &&
+				(len(blockParsed.IPCIDRs) > 0 || len(whitelistParsed.IPCIDRs) > 0 || len(blacklistParsed.IPCIDRs) > 0) {
+				for _, ep := range boundEndpoints {
+					routeRules = append(routeRules, map[string]any{
+						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"rule_set": []string{RuleGeositeNotCN},
+						"action":   "route",
+						"outbound": meta.EndpointSelectors[ep.ID],
+					})
+				}
 			}
 			if hasRuleSet[RuleGeoIPCN] {
 				routeRules = append(routeRules, map[string]any{
@@ -670,8 +859,10 @@ func buildDNSRejectRules(p config.ParsedRules) []map[string]any {
 			return
 		}
 		rules = append(rules, map[string]any{
-			field:    values,
-			"action": "reject",
+			field:     values,
+			"action":  "reject",
+			"method":  "default",
+			"no_drop": true,
 		})
 	}
 	add("domain", p.Domains)
@@ -718,6 +909,10 @@ func buildDomainMatcherRules(p config.ParsedRules, inbounds []string, action, ou
 			field:     values,
 			"action":  action,
 		}
+		if action == "reject" {
+			r["method"] = "default"
+			r["no_drop"] = true
+		}
 		if outbound != "" {
 			r["outbound"] = outbound
 		}
@@ -738,6 +933,10 @@ func buildIPMatcherRules(p config.ParsedRules, inbounds []string, action, outbou
 		"inbound": inbounds,
 		"ip_cidr": p.IPCIDRs,
 		"action":  action,
+	}
+	if action == "reject" {
+		r["method"] = "default"
+		r["no_drop"] = true
 	}
 	if outbound != "" {
 		r["outbound"] = outbound

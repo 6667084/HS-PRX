@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern void hsPrxLinuxToggleCore(int wantRunning);
+extern void hsPrxLinuxSetRoutingMode(char *mode);
 extern void hsPrxLinuxProbeNow(void);
 extern void hsPrxLinuxOnQuit(void);
 
@@ -13,6 +15,8 @@ static GtkWidget *g_window = NULL;
 static GtkWidget *g_web_view = NULL;
 static char *g_initial_url = NULL;
 static char *g_update_latest = NULL;
+static char *g_route_mode = NULL;
+static gboolean g_core_running = FALSE;
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 static GtkStatusIcon *g_tray = NULL;
 G_GNUC_END_IGNORE_DEPRECATIONS
@@ -52,6 +56,18 @@ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
         );
     }
 G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
+static void on_toggle_core(GtkWidget *w, gpointer data) {
+    (void)w;
+    hsPrxLinuxToggleCore(GPOINTER_TO_INT(data));
+}
+
+static void on_route_mode(GtkWidget *w, gpointer data) {
+    (void)w;
+    if (data) {
+        hsPrxLinuxSetRoutingMode((char *)data);
+    }
 }
 
 static void on_probe(GtkWidget *w, gpointer data) {
@@ -111,10 +127,26 @@ static void on_tray_popup(GtkStatusIcon *icon, guint button, guint activate_time
     GtkWidget *menu = gtk_menu_new();
     const char *toggle_lbl = (g_window && gtk_widget_get_visible(g_window)) ? "隐藏主界面" : "展开主界面";
     GtkWidget *openItem = gtk_menu_item_new_with_label(toggle_lbl);
+    gboolean want_run = !g_core_running;
+    GtkWidget *coreItem = gtk_menu_item_new_with_label(want_run ? "启动代理内核" : "停止代理内核");
     GtkWidget *probeItem = gtk_menu_item_new_with_label("立即检测节点（真实延迟 + TCP）");
+    GtkWidget *routeRoot = gtk_menu_item_new_with_label("分流模式");
+    GtkWidget *routeSub = gtk_menu_new();
+    const char *mode_keys[3] = {"bypass_cn", "whitelist", "blacklist"};
+    const char *mode_labels[3] = {"绕过中国大陆", "白名单模式", "黑名单模式"};
+    for (int i = 0; i < 3; i++) {
+        gboolean active = (g_route_mode && strcmp(g_route_mode, mode_keys[i]) == 0);
+        char lbl[64];
+        snprintf(lbl, sizeof(lbl), "%s%s", active ? "✓ " : "   ", mode_labels[i]);
+        GtkWidget *mi = gtk_menu_item_new_with_label(lbl);
+        g_signal_connect(mi, "activate", G_CALLBACK(on_route_mode), (gpointer)mode_keys[i]);
+        gtk_menu_shell_append(GTK_MENU_SHELL(routeSub), mi);
+    }
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(routeRoot), routeSub);
     GtkWidget *quitItem = gtk_menu_item_new_with_label("退出 HS-PRX");
 
     g_signal_connect(openItem, "activate", G_CALLBACK(toggle_window), NULL);
+    g_signal_connect(coreItem, "activate", G_CALLBACK(on_toggle_core), GINT_TO_POINTER(want_run ? 1 : 0));
     g_signal_connect(probeItem, "activate", G_CALLBACK(on_probe), NULL);
     g_signal_connect(quitItem, "activate", G_CALLBACK(on_quit), NULL);
     g_signal_connect(menu, "selection-done", G_CALLBACK(destroy_popup_menu), NULL);
@@ -127,7 +159,10 @@ static void on_tray_popup(GtkStatusIcon *icon, guint button, guint activate_time
         g_signal_connect(updItem, "activate", G_CALLBACK(open_app_update), NULL);
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), updItem);
     }
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), coreItem);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), probeItem);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), routeRoot);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), quitItem);
     gtk_widget_show_all(menu);
@@ -143,6 +178,8 @@ typedef struct {
 
 typedef struct {
     char *tooltip;
+    char *route_mode;
+    int core_running;
     char *app_update_latest;
     int hide_taskbar;
     int hide_tray;
@@ -160,6 +197,7 @@ static void free_tray_args(gpointer user_data) {
     TrayUpdateArgs *args = (TrayUpdateArgs *)user_data;
     if (!args) return;
     free(args->tooltip);
+    free(args->route_mode);
     free(args->app_update_latest);
     free(args);
 }
@@ -196,6 +234,14 @@ static gboolean idle_update_tray(gpointer user_data) {
 
     g_hide_tray = (args->hide_tray != 0);
     g_hide_taskbar = (args->hide_taskbar != 0 && !g_hide_tray);
+    g_core_running = (args->core_running != 0);
+    if (g_route_mode) {
+        free(g_route_mode);
+        g_route_mode = NULL;
+    }
+    if (args->route_mode && args->route_mode[0] != '\0') {
+        g_route_mode = strdup(args->route_mode);
+    }
     if (g_update_latest) {
         free(g_update_latest);
         g_update_latest = NULL;
@@ -325,10 +371,12 @@ G_GNUC_END_IGNORE_DEPRECATIONS
     return 0;
 }
 
-void hs_prx_linux_update_tray(const char *tooltip, const char *app_update_latest, int hide_taskbar, int hide_tray) {
+void hs_prx_linux_update_tray(const char *tooltip, const char *route_mode, int core_running, const char *app_update_latest, int hide_taskbar, int hide_tray) {
     TrayUpdateArgs *args = (TrayUpdateArgs *)malloc(sizeof(TrayUpdateArgs));
     if (!args) return;
     args->tooltip = tooltip ? strdup(tooltip) : NULL;
+    args->route_mode = route_mode ? strdup(route_mode) : NULL;
+    args->core_running = core_running;
     args->app_update_latest = app_update_latest ? strdup(app_update_latest) : NULL;
     args->hide_taskbar = hide_taskbar;
     args->hide_tray = hide_tray;

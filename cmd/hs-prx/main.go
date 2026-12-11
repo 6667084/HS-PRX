@@ -1122,7 +1122,7 @@ func cmdNode(ctx *cliContext, args []string) int {
 
 func cmdGroup(ctx *cliContext, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "用法：hs-prx group <ls|add|rename|assign|reorder|rm>")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx group <ls|add|rename|strategy|assign|reorder|rm>")
 		return 2
 	}
 	switch args[0] {
@@ -1140,7 +1140,11 @@ func cmdGroup(ctx *cliContext, args []string) int {
 			for _, g := range list {
 				nids, _ := g["node_ids"].([]any)
 				epids, _ := g["endpoint_ids"].([]any)
-				fmt.Printf("%-14s %-18s 节点:%d  绑定端口:%d\n", g["id"], g["name"], len(nids), len(epids))
+				strat, _ := g["strategy"].(string)
+				if strat == "" {
+					strat = config.GroupStrategyOrder
+				}
+				fmt.Printf("%-14s %-18s 策略:%-8s 节点:%d  绑定端口:%d\n", g["id"], g["name"], strat, len(nids), len(epids))
 			}
 			return 0
 		}
@@ -1166,14 +1170,19 @@ func cmdGroup(ctx *cliContext, args []string) int {
 	case "add", "create":
 		fs := flag.NewFlagSet("group add", flag.ContinueOnError)
 		nodesFlag := fs.String("nodes", "", "初始归入该分组的节点 ID（逗号分隔）")
+		strategyFlag := fs.String("strategy", config.GroupStrategyOrder, "分组路由策略：order（按顺序）| fastest（自动最快）")
 		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 			return 2
 		}
 		if fs.NArg() < 1 {
-			fmt.Fprintln(os.Stderr, "用法：hs-prx group add <分组名称> [--nodes node1,node2]")
+			fmt.Fprintln(os.Stderr, "用法：hs-prx group add <分组名称> [--strategy order|fastest] [--nodes node1,node2]")
 			return 2
 		}
 		name := strings.TrimSpace(fs.Arg(0))
+		strategy := strings.ToLower(strings.TrimSpace(*strategyFlag))
+		if strategy == "" {
+			strategy = config.GroupStrategyOrder
+		}
 		var nids []string
 		if *nodesFlag != "" {
 			for _, s := range strings.Split(*nodesFlag, ",") {
@@ -1185,6 +1194,7 @@ func cmdGroup(ctx *cliContext, args []string) int {
 		var created map[string]any
 		err := ctx.apiDo(http.MethodPost, "/api/groups", map[string]any{
 			"name":     name,
+			"strategy": strategy,
 			"node_ids": nids,
 		}, &created)
 		if err == nil {
@@ -1195,7 +1205,7 @@ func cmdGroup(ctx *cliContext, args []string) int {
 		}
 		gid := config.NewID("grp")
 		if err := ctx.mutateOffline(func(c *config.Config) error {
-			c.Groups = append(c.Groups, config.NodeGroup{ID: gid, Name: name})
+			c.Groups = append(c.Groups, config.NodeGroup{ID: gid, Name: name, Strategy: strategy})
 			if len(nids) > 0 {
 				nodeByID := make(map[string]config.Node, len(c.Nodes))
 				for _, n := range c.Nodes {
@@ -1255,6 +1265,33 @@ func cmdGroup(ctx *cliContext, args []string) int {
 			return fail(err)
 		}
 		return printResult(ctx, config.NodeGroup{ID: gid, Name: name}, fmt.Sprintf("已重命名分组 %s → %s（离线）", gid, name))
+
+	case "strategy":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx group strategy <group-id> <order|fastest>")
+			return 2
+		}
+		gid, strat := args[1], strings.ToLower(strings.TrimSpace(args[2]))
+		var updated map[string]any
+		err := ctx.apiDo(http.MethodPut, "/api/groups/"+url.PathEscape(gid), map[string]any{"strategy": strat}, &updated)
+		if err == nil {
+			return printResult(ctx, updated, fmt.Sprintf("已更新分组 %s 策略 → %s", gid, strat))
+		}
+		if !isDaemonUnreachable(err) {
+			return fail(err)
+		}
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			for i := range c.Groups {
+				if c.Groups[i].ID == gid {
+					c.Groups[i].Strategy = strat
+					return nil
+				}
+			}
+			return fmt.Errorf("未找到分组 %q", gid)
+		}); err != nil {
+			return fail(err)
+		}
+		return printResult(ctx, map[string]string{"id": gid, "strategy": strat}, fmt.Sprintf("已更新分组 %s 策略 → %s（离线）", gid, strat))
 
 	case "assign":
 		if len(args) < 3 {
@@ -1324,17 +1361,20 @@ func cmdGroup(ctx *cliContext, args []string) int {
 			if idx < 0 {
 				return fmt.Errorf("未找到分组 %q", gid)
 			}
-			former := c.GroupNodeIDs(gid)
+			if gid == c.DefaultGroupID() || gid == config.DefaultGroupID || len(c.Groups) <= 1 {
+				return errors.New("默认分组不可删除（可重命名或编辑组内节点）")
+			}
 			c.Groups = append(c.Groups[:idx], c.Groups[idx+1:]...)
+			fallback := c.DefaultGroupID()
 			for i := range c.Nodes {
 				if c.Nodes[i].GroupID == gid {
-					c.Nodes[i].GroupID = ""
+					c.Nodes[i].GroupID = fallback
 				}
 			}
 			for i := range c.Endpoints {
 				if c.Endpoints[i].GroupID == gid {
-					c.Endpoints[i].GroupID = ""
-					c.Endpoints[i].NodeIDs = former
+					c.Endpoints[i].GroupID = fallback
+					c.Endpoints[i].NodeIDs = []string{}
 				}
 			}
 			return nil
@@ -1381,7 +1421,24 @@ func cmdPort(ctx *cliContext, args []string) int {
 			return fail(err)
 		}
 		if ctx.jsonOut {
-			return printJSON(cfg.Redacted().Endpoints)
+			red := cfg.Redacted()
+			groupNames := map[string]string{}
+			groupStrats := map[string]string{}
+			for _, g := range red.Groups {
+				groupNames[g.ID] = g.Name
+				groupStrats[g.ID] = g.Strategy
+			}
+			out := make([]app.EndpointRuntime, 0, len(red.Endpoints))
+			for _, ep := range red.Endpoints {
+				out = append(out, app.EndpointRuntime{
+					Endpoint:         ep,
+					GroupID:          ep.GroupID,
+					GroupName:        groupNames[ep.GroupID],
+					GroupStrategy:    groupStrats[ep.GroupID],
+					EffectiveNodeIDs: cfg.EffectiveEndpointNodeIDs(ep),
+				})
+			}
+			return printJSON(out)
 		}
 		for _, ep := range cfg.Endpoints {
 			bindInfo := fmt.Sprintf("queue=%v", cfg.EffectiveEndpointNodeIDs(ep))
@@ -1783,8 +1840,8 @@ func cmdRouting(ctx *cliContext, args []string) int {
 		if ctx.jsonOut {
 			return printJSON(rt)
 		}
-		fmt.Printf("mode=%s bypass_private=%v blacklist_action=%s whitelist=%d blacklist=%d block=%d\n",
-			rt.Mode, rt.BypassPrivate, rt.BlacklistAction, len(rt.Whitelist), len(rt.Blacklist), len(rt.Block))
+		fmt.Printf("mode=%s ipv6=%s bypass_private=%v block_ads=%v block_udp_443=%v blacklist_action=%s whitelist=%d blacklist=%d block=%d\n",
+			rt.Mode, rt.IPv6Mode, rt.BypassPrivate, rt.BlockAds, rt.BlockUDP443, rt.BlacklistAction, len(rt.Whitelist), len(rt.Blacklist), len(rt.Block))
 		return 0
 	}
 
@@ -1797,6 +1854,42 @@ func cmdRouting(ctx *cliContext, args []string) int {
 		mode := args[1]
 		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
 			rt.Mode = mode
+			return nil
+		})
+	case "ipv6":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: hs-prx routing ipv6 <reject|allow>")
+			return 2
+		}
+		mode := strings.ToLower(strings.TrimSpace(args[1]))
+		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+			rt.IPv6Mode = mode
+			return nil
+		})
+	case "ads":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: hs-prx routing ads <on|off>")
+			return 2
+		}
+		v, err := parseStrictBool(args[1])
+		if err != nil {
+			return fail(fmt.Errorf("routing ads: %w", err))
+		}
+		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+			rt.BlockAds = v
+			return nil
+		})
+	case "udp443":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: hs-prx routing udp443 <on|off>")
+			return 2
+		}
+		v, err := parseStrictBool(args[1])
+		if err != nil {
+			return fail(fmt.Errorf("routing udp443: %w", err))
+		}
+		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+			rt.BlockUDP443 = v
 			return nil
 		})
 	case "add":

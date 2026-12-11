@@ -1318,13 +1318,53 @@ func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "Web 管理界面不支持修改桌面窗口与状态栏设置，请在桌面客户端中操作")
 		return
 	}
-	var req config.DesktopConfig
+	var req struct {
+		PopoverMode        *bool    `json:"popover_mode"`
+		HideDockIcon       *bool    `json:"hide_dock_icon"`
+		HideMenuBarIcon    *bool    `json:"hide_menu_bar_icon"`
+		HideStatusBar      *bool    `json:"hide_status_bar"`
+		PopoverShowSwitch  *bool    `json:"popover_show_switch"`
+		PopoverShowRouting *bool    `json:"popover_show_routing"`
+		PopoverUsageDays   *int     `json:"popover_usage_days"`
+		PopoverOrder       []string `json:"popover_order"`
+		PopoverHidden      []string `json:"popover_hidden"`
+	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		c.Desktop = req
+		next := c.Desktop
+		if req.PopoverMode != nil {
+			next.PopoverMode = *req.PopoverMode
+		}
+		if req.HideDockIcon != nil {
+			next.HideDockIcon = *req.HideDockIcon
+		}
+		if req.HideMenuBarIcon != nil {
+			next.HideMenuBarIcon = *req.HideMenuBarIcon
+		}
+		if req.HideStatusBar != nil {
+			next.HideStatusBar = *req.HideStatusBar
+		}
+		if req.PopoverShowSwitch != nil {
+			v := *req.PopoverShowSwitch
+			next.PopoverShowSwitch = &v
+		}
+		if req.PopoverShowRouting != nil {
+			v := *req.PopoverShowRouting
+			next.PopoverShowRouting = &v
+		}
+		if req.PopoverUsageDays != nil {
+			next.PopoverUsageDays = *req.PopoverUsageDays
+		}
+		if req.PopoverOrder != nil {
+			next.PopoverOrder = req.PopoverOrder
+		}
+		if req.PopoverHidden != nil {
+			next.PopoverHidden = req.PopoverHidden
+		}
+		c.Desktop = next
 		return nil
 	}, false)
 	if err != nil {
@@ -1369,11 +1409,14 @@ func (s *Server) handleListCountries(w http.ResponseWriter, r *http.Request) {
 type groupView struct {
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
+	Strategy    string   `json:"strategy"`
+	IsDefault   bool     `json:"is_default"`
 	NodeIDs     []string `json:"node_ids"`
 	EndpointIDs []string `json:"endpoint_ids"`
 }
 
 func buildGroupViews(cfg config.Config) []groupView {
+	defID := cfg.DefaultGroupID()
 	out := make([]groupView, 0, len(cfg.Groups))
 	for _, g := range cfg.Groups {
 		epIDs := make([]string, 0)
@@ -1382,9 +1425,15 @@ func buildGroupViews(cfg config.Config) []groupView {
 				epIDs = append(epIDs, ep.ID)
 			}
 		}
+		strategy := g.Strategy
+		if strategy == "" {
+			strategy = config.GroupStrategyOrder
+		}
 		out = append(out, groupView{
 			ID:          g.ID,
 			Name:        g.Name,
+			Strategy:    strategy,
+			IsDefault:   g.ID == defID,
 			NodeIDs:     cfg.GroupNodeIDs(g.ID),
 			EndpointIDs: epIDs,
 		})
@@ -1448,6 +1497,18 @@ func applyGroupMembership(c *config.Config, groupID string, requestedNodeIDs []s
 
 	// Preserve relative order of all nodes outside this group; place the group's ordered
 	// members cleanly at the position where the group previously appeared (or at end).
+	fallbackGroupID := ""
+	if groupID != config.DefaultGroupID {
+		// Leaving n.GroupID = "" lets Normalize() create or reuse grp-default cleanly.
+		fallbackGroupID = ""
+	} else {
+		for _, g := range c.Groups {
+			if g.ID != groupID {
+				fallbackGroupID = g.ID
+				break
+			}
+		}
+	}
 	insertIdx := -1
 	others := make([]config.Node, 0, len(c.Nodes))
 	for _, n := range c.Nodes {
@@ -1461,7 +1522,9 @@ func applyGroupMembership(c *config.Config, groupID string, requestedNodeIDs []s
 			if insertIdx < 0 {
 				insertIdx = len(others)
 			}
-			n.GroupID = ""
+			if groupID != config.DefaultGroupID || fallbackGroupID != "" {
+				n.GroupID = fallbackGroupID
+			}
 		}
 		others = append(others, n)
 	}
@@ -1482,9 +1545,10 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAddGroup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID      string   `json:"id"`
-		Name    string   `json:"name"`
-		NodeIDs []string `json:"node_ids,omitempty"`
+		ID       string   `json:"id"`
+		Name     string   `json:"name"`
+		Strategy string   `json:"strategy,omitempty"`
+		NodeIDs  []string `json:"node_ids,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1499,9 +1563,13 @@ func (s *Server) handleAddGroup(w http.ResponseWriter, r *http.Request) {
 	if grpID == "" {
 		grpID = config.NewID("grp")
 	}
+	strategy := strings.ToLower(strings.TrimSpace(req.Strategy))
+	if strategy == "" {
+		strategy = config.GroupStrategyOrder
+	}
 
 	mutate := func(c *config.Config) error {
-		c.Groups = append(c.Groups, config.NodeGroup{ID: grpID, Name: name})
+		c.Groups = append(c.Groups, config.NodeGroup{ID: grpID, Name: name, Strategy: strategy})
 		if len(req.NodeIDs) > 0 {
 			return applyGroupMembership(c, grpID, req.NodeIDs)
 		}
@@ -1519,14 +1587,15 @@ func (s *Server) handleAddGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	writeJSON(w, http.StatusCreated, groupView{ID: grpID, Name: name, NodeIDs: []string{}, EndpointIDs: []string{}})
+	writeJSON(w, http.StatusCreated, groupView{ID: grpID, Name: name, Strategy: strategy, NodeIDs: []string{}, EndpointIDs: []string{}})
 }
 
 func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Name    *string   `json:"name,omitempty"`
-		NodeIDs *[]string `json:"node_ids,omitempty"`
+		Name     *string   `json:"name,omitempty"`
+		Strategy *string   `json:"strategy,omitempty"`
+		NodeIDs  *[]string `json:"node_ids,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -1550,6 +1619,13 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 				return errors.New("分组名称不能为空")
 			}
 			c.Groups[idx].Name = nextName
+		}
+		if req.Strategy != nil {
+			st := strings.ToLower(strings.TrimSpace(*req.Strategy))
+			if st == "" {
+				st = config.GroupStrategyOrder
+			}
+			c.Groups[idx].Strategy = st
 		}
 		if req.NodeIDs != nil {
 			if err := applyGroupMembership(c, id, *req.NodeIDs); err != nil {
@@ -1576,7 +1652,8 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var migratedEndpoints []string
-	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+	var fallbackGroupID string
+	_, err := s.engine.UpdateConfigSmart(r.Context(), func(c *config.Config) error {
 		idx := -1
 		for i, g := range c.Groups {
 			if g.ID == id {
@@ -1587,28 +1664,32 @@ func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		if idx < 0 {
 			return fmt.Errorf("未找到节点分组 %q", id)
 		}
-		formerNodes := c.GroupNodeIDs(id)
+		if id == c.DefaultGroupID() || id == config.DefaultGroupID || len(c.Groups) <= 1 {
+			return errors.New("默认分组不可删除（可重命名或编辑组内节点）")
+		}
 		c.Groups = append(c.Groups[:idx], c.Groups[idx+1:]...)
+		fallbackGroupID = c.DefaultGroupID()
 		for i := range c.Nodes {
 			if c.Nodes[i].GroupID == id {
-				c.Nodes[i].GroupID = ""
+				c.Nodes[i].GroupID = fallbackGroupID
 			}
 		}
 		for i := range c.Endpoints {
 			if c.Endpoints[i].GroupID == id {
-				c.Endpoints[i].GroupID = ""
-				c.Endpoints[i].NodeIDs = append([]string(nil), formerNodes...)
+				c.Endpoints[i].GroupID = fallbackGroupID
+				c.Endpoints[i].NodeIDs = []string{}
 				migratedEndpoints = append(migratedEndpoints, c.Endpoints[i].ID)
 			}
 		}
 		return nil
-	}, false)
+	}, effectiveQueuesChanged)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":            id,
+		"fallback_group_id":  fallbackGroupID,
 		"migrated_endpoints": migratedEndpoints,
 	})
 }
@@ -2017,13 +2098,14 @@ func (s *Server) handleBatchMoveNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	var targetGroupName string
 	mutate := func(c *config.Config) error {
-		if targetGroupID != "" {
-			grp, ok := c.FindGroup(targetGroupID)
-			if !ok {
-				return fmt.Errorf("未找到分组 %q", targetGroupID)
-			}
-			targetGroupName = grp.Name
+		if targetGroupID == "" {
+			targetGroupID = c.DefaultGroupID()
 		}
+		grp, ok := c.FindGroup(targetGroupID)
+		if !ok {
+			return fmt.Errorf("未找到分组 %q", targetGroupID)
+		}
+		targetGroupName = grp.Name
 		existing := make(map[string]struct{}, len(c.Nodes))
 		for _, n := range c.Nodes {
 			existing[n.ID] = struct{}{}
@@ -2182,9 +2264,10 @@ func validateSubscriptionURL(raw string) error {
 
 func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		NodeID string `json:"node_id"`
-		Mode   string `json:"mode"`
-		Async  bool   `json:"async"`
+		NodeID  string   `json:"node_id"`
+		NodeIDs []string `json:"node_ids"`
+		Mode    string   `json:"mode"`
+		Async   bool     `json:"async"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &req); err != nil {
@@ -2225,17 +2308,19 @@ func (s *Server) handleProbeNodes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
+	targetIDs := dedupeTrimmedIDs(req.NodeIDs)
 	if req.Async {
 		go func() {
-			s.engine.ProbeAllWithMode(mode)
+			s.engine.ProbeNodesWithMode(targetIDs, mode)
 		}()
 		writeJSON(w, http.StatusAccepted, map[string]any{
 			"started": true,
 			"mode":    mode,
+			"count":   len(targetIDs),
 		})
 		return
 	}
-	all := s.engine.ProbeAllWithMode(mode)
+	all := s.engine.ProbeNodesWithMode(targetIDs, mode)
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": all, "mode": mode})
 }
 
@@ -2270,13 +2355,16 @@ func (s *Server) handleAddEndpoint(w http.ResponseWriter, r *http.Request) {
 	if ep.ID == "" {
 		ep.ID = config.NewID("ep")
 	}
-	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		c.Endpoints = append(c.Endpoints, ep)
 		return nil
 	}, true)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if persisted, ok := saved.FindEndpoint(ep.ID); ok {
+		ep = persisted
 	}
 	ep.Auth.Password = ""
 	writeJSON(w, http.StatusCreated, ep)
@@ -2337,7 +2425,7 @@ func (s *Server) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var updated config.Endpoint
-	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
 		for i := range c.Endpoints {
 			if c.Endpoints[i].ID == id {
 				req.ID = id
@@ -2356,6 +2444,9 @@ func (s *Server) handleUpdateEndpoint(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if persisted, ok := saved.FindEndpoint(id); ok {
+		updated = persisted
 	}
 	updated.Auth.Password = ""
 	writeJSON(w, http.StatusOK, updated)
@@ -2451,13 +2542,14 @@ func (s *Server) handleBatchBindEndpointsGroup(w http.ResponseWriter, r *http.Re
 	}
 	var targetGroupName string
 	_, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		if targetGroupID != "" {
-			grp, ok := c.FindGroup(targetGroupID)
-			if !ok {
-				return fmt.Errorf("未找到分组 %q", targetGroupID)
-			}
-			targetGroupName = grp.Name
+		if targetGroupID == "" {
+			return errors.New("请选择要绑定的目标分组")
 		}
+		grp, ok := c.FindGroup(targetGroupID)
+		if !ok {
+			return fmt.Errorf("未找到分组 %q", targetGroupID)
+		}
+		targetGroupName = grp.Name
 		existing := make(map[string]struct{}, len(c.Endpoints))
 		for _, ep := range c.Endpoints {
 			existing[ep.ID] = struct{}{}
@@ -2471,14 +2563,8 @@ func (s *Server) handleBatchBindEndpointsGroup(w http.ResponseWriter, r *http.Re
 			if _, ok := epSet[c.Endpoints[i].ID]; !ok {
 				continue
 			}
-			if targetGroupID != "" {
-				c.Endpoints[i].GroupID = targetGroupID
-				c.Endpoints[i].NodeIDs = nil
-			} else {
-				effective := c.EffectiveEndpointNodeIDs(c.Endpoints[i])
-				c.Endpoints[i].GroupID = ""
-				c.Endpoints[i].NodeIDs = effective
-			}
+			c.Endpoints[i].GroupID = targetGroupID
+			c.Endpoints[i].NodeIDs = nil
 		}
 		return nil
 	}, true)
@@ -2515,13 +2601,32 @@ func (s *Server) handleGetRouting(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutRouting(w http.ResponseWriter, r *http.Request) {
-	var rt config.RoutingConfig
-	if err := decodeJSON(r, &rt); err != nil {
+	var req struct {
+		config.RoutingConfig
+		BlockAdsPtr    *bool `json:"block_ads"`
+		BlockUDP443Ptr *bool `json:"block_udp_443"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		c.Routing = rt
+		prev := c.Routing
+		next := req.RoutingConfig
+		if strings.TrimSpace(next.IPv6Mode) == "" {
+			next.IPv6Mode = prev.IPv6Mode
+		}
+		if req.BlockAdsPtr == nil {
+			next.BlockAds = prev.BlockAds
+		} else {
+			next.BlockAds = *req.BlockAdsPtr
+		}
+		if req.BlockUDP443Ptr == nil {
+			next.BlockUDP443 = prev.BlockUDP443
+		} else {
+			next.BlockUDP443 = *req.BlockUDP443Ptr
+		}
+		c.Routing = next
 		return nil
 	}, true)
 	if err != nil {

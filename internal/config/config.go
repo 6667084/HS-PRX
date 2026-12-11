@@ -35,6 +35,14 @@ const (
 	BlacklistActionProxy = "proxy"
 	BlacklistActionBlock = "block"
 
+	IPv6ModeReject = "reject"
+	IPv6ModeAllow  = "allow"
+
+	DefaultGroupID       = "grp-default"
+	DefaultGroupName     = "默认分组"
+	GroupStrategyOrder   = "order"
+	GroupStrategyFastest = "fastest"
+
 	DefaultRemoteDNS = "https://1.1.1.1/dns-query"
 	DefaultDirectDNS = "local"
 )
@@ -64,16 +72,26 @@ type Config struct {
 }
 
 type NodeGroup struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Strategy string `json:"strategy,omitempty"` // order | fastest
 }
 
+var DefaultPopoverOrder = []string{"control", "flow", "usage", "ports"}
+
 type DesktopConfig struct {
-	PopoverMode     bool `json:"popover_mode"`
-	HideDockIcon    bool `json:"hide_dock_icon"`
-	HideMenuBarIcon bool `json:"hide_menu_bar_icon"`
-	HideStatusBar   bool `json:"hide_status_bar"`
+	PopoverMode        bool     `json:"popover_mode"`
+	HideDockIcon       bool     `json:"hide_dock_icon"`
+	HideMenuBarIcon    bool     `json:"hide_menu_bar_icon"`
+	HideStatusBar      bool     `json:"hide_status_bar"`
+	PopoverShowSwitch  *bool    `json:"popover_show_switch,omitempty"`
+	PopoverShowRouting *bool    `json:"popover_show_routing,omitempty"`
+	PopoverUsageDays   int      `json:"popover_usage_days,omitempty"` // 7 | 14 | 30
+	PopoverOrder       []string `json:"popover_order,omitempty"`
+	PopoverHidden      []string `json:"popover_hidden,omitempty"`
 }
+
+func boolPtr(v bool) *bool { return &v }
 
 type APIConfig struct {
 	Listen        string `json:"listen"`
@@ -171,6 +189,9 @@ type AuthConfig struct {
 type RoutingConfig struct {
 	Mode            string   `json:"mode"` // bypass_cn | whitelist | blacklist
 	BypassPrivate   bool     `json:"bypass_private"`
+	IPv6Mode        string   `json:"ipv6_mode"` // reject | allow
+	BlockAds        bool     `json:"block_ads"`
+	BlockUDP443     bool     `json:"block_udp_443"`
 	BlacklistAction string   `json:"blacklist_action"` // proxy | block
 	Whitelist       []string `json:"whitelist"`
 	Blacklist       []string `json:"blacklist"`
@@ -241,13 +262,24 @@ func DefaultConfig() Config {
 			Listen: "127.0.0.1:23330",
 		},
 		Desktop: DesktopConfig{
-			PopoverMode:     true,
-			HideDockIcon:    true,
-			HideMenuBarIcon: false,
-			HideStatusBar:   false,
+			PopoverMode:        true,
+			HideDockIcon:       true,
+			HideMenuBarIcon:    false,
+			HideStatusBar:      false,
+			PopoverShowSwitch:  boolPtr(true),
+			PopoverShowRouting: boolPtr(true),
+			PopoverUsageDays:   14,
+			PopoverOrder:       append([]string(nil), DefaultPopoverOrder...),
+			PopoverHidden:      []string{},
 		},
-		Groups: []NodeGroup{},
-		Nodes:  []Node{},
+		Groups: []NodeGroup{
+			{
+				ID:       DefaultGroupID,
+				Name:     DefaultGroupName,
+				Strategy: GroupStrategyOrder,
+			},
+		},
+		Nodes: []Node{},
 		Endpoints: []Endpoint{
 			{
 				ID:       "ep-default",
@@ -256,6 +288,7 @@ func DefaultConfig() Config {
 				Listen:   "127.0.0.1",
 				Port:     23333,
 				Auth:     AuthConfig{},
+				GroupID:  DefaultGroupID,
 				NodeIDs:  []string{},
 				Enabled:  true,
 			},
@@ -263,6 +296,9 @@ func DefaultConfig() Config {
 		Routing: RoutingConfig{
 			Mode:            RouteBypassCN,
 			BypassPrivate:   true,
+			IPv6Mode:        IPv6ModeReject,
+			BlockAds:        false,
+			BlockUDP443:     false,
 			BlacklistAction: BlacklistActionProxy,
 			Whitelist:       []string{},
 			Blacklist:       []string{},
@@ -372,6 +408,19 @@ func (c *Config) Normalize() {
 		c.Desktop.HideDockIcon = false
 		c.Desktop.PopoverMode = false
 	}
+	if c.Desktop.PopoverShowSwitch == nil {
+		c.Desktop.PopoverShowSwitch = boolPtr(true)
+	}
+	if c.Desktop.PopoverShowRouting == nil {
+		c.Desktop.PopoverShowRouting = boolPtr(true)
+	}
+	switch c.Desktop.PopoverUsageDays {
+	case 7, 14, 30:
+	default:
+		c.Desktop.PopoverUsageDays = 14
+	}
+	c.Desktop.PopoverOrder = normalizePopoverOrder(c.Desktop.PopoverOrder)
+	c.Desktop.PopoverHidden = normalizePopoverHidden(c.Desktop.PopoverHidden)
 	if c.Groups == nil {
 		c.Groups = []NodeGroup{}
 	}
@@ -381,6 +430,10 @@ func (c *Config) Normalize() {
 			c.Groups[i].ID = NewID("grp")
 		}
 		c.Groups[i].Name = strings.TrimSpace(c.Groups[i].Name)
+		c.Groups[i].Strategy = strings.ToLower(strings.TrimSpace(c.Groups[i].Strategy))
+		if c.Groups[i].Strategy == "" {
+			c.Groups[i].Strategy = GroupStrategyOrder
+		}
 	}
 	if c.Nodes == nil {
 		c.Nodes = []Node{}
@@ -430,17 +483,23 @@ func (c *Config) Normalize() {
 			c.Endpoints[i].Auth.Password = ""
 		}
 		c.Endpoints[i].GroupID = strings.TrimSpace(c.Endpoints[i].GroupID)
-		if c.Endpoints[i].GroupID != "" {
+		if c.Endpoints[i].NodeIDs == nil {
 			c.Endpoints[i].NodeIDs = []string{}
-		} else {
-			if c.Endpoints[i].NodeIDs == nil {
-				c.Endpoints[i].NodeIDs = []string{}
-			}
-			c.Endpoints[i].NodeIDs = dedupeStrings(c.Endpoints[i].NodeIDs)
 		}
+		c.Endpoints[i].NodeIDs = dedupeStrings(c.Endpoints[i].NodeIDs)
 	}
+	c.normalizeGroupsAndBindings()
 	if c.Routing.Mode == "" {
 		c.Routing.Mode = RouteBypassCN
+	}
+	c.Routing.IPv6Mode = strings.ToLower(strings.TrimSpace(c.Routing.IPv6Mode))
+	if c.Routing.IPv6Mode == "" {
+		// Upgrade compatibility: preserve IPv6 for configs explicitly configured to prefer/require IPv6.
+		if s := strings.ToLower(strings.TrimSpace(c.DNS.Strategy)); s == "prefer_ipv6" || s == "ipv6_only" {
+			c.Routing.IPv6Mode = IPv6ModeAllow
+		} else {
+			c.Routing.IPv6Mode = IPv6ModeReject
+		}
 	}
 	if c.Routing.BlacklistAction == "" {
 		c.Routing.BlacklistAction = BlacklistActionProxy
@@ -530,6 +589,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("管理 API 监听全部网卡（%s）时必须配置 Web 账号密码或 api.token", c.API.Listen)
 	}
 
+	if len(c.Groups) == 0 {
+		return errors.New("至少需要保留一个节点分组")
+	}
 	groupSet := make(map[string]struct{}, len(c.Groups))
 	groupNames := make(map[string]struct{}, len(c.Groups))
 	for _, g := range c.Groups {
@@ -542,6 +604,11 @@ func (c Config) Validate() error {
 		groupSet[g.ID] = struct{}{}
 		if g.Name == "" {
 			return fmt.Errorf("节点分组 %q 名称不能为空", g.ID)
+		}
+		switch g.Strategy {
+		case "", GroupStrategyOrder, GroupStrategyFastest:
+		default:
+			return fmt.Errorf("节点分组 %q 不支持的路由策略 %q（仅支持 order 或 fastest）", g.ID, g.Strategy)
 		}
 		nameKey := strings.ToLower(g.Name)
 		if _, dup := groupNames[nameKey]; dup {
@@ -559,10 +626,11 @@ func (c Config) Validate() error {
 			return fmt.Errorf("节点 ID 重复：%q", n.ID)
 		}
 		nodeSet[n.ID] = struct{}{}
-		if n.GroupID != "" {
-			if _, ok := groupSet[n.GroupID]; !ok {
-				return fmt.Errorf("节点 %q 引用了不存在的分组 %q", n.ID, n.GroupID)
-			}
+		if n.GroupID == "" {
+			return fmt.Errorf("节点 %q 必须属于一个节点分组", n.ID)
+		}
+		if _, ok := groupSet[n.GroupID]; !ok {
+			return fmt.Errorf("节点 %q 引用了不存在的分组 %q", n.ID, n.GroupID)
 		}
 		if n.CountryCode != "" && geoip.NormalizeCountryCode(n.CountryCode) == "" {
 			return fmt.Errorf("节点 %q 的国家代码无效：%q（请填写 2 位 ISO 国家代码，如 US、HK、JP）", n.ID, n.CountryCode)
@@ -632,15 +700,16 @@ func (c Config) Validate() error {
 				return fmt.Errorf("代理端口 %q 开启认证后必须填写密码", ep.ID)
 			}
 		}
-		if ep.GroupID != "" {
-			if _, ok := groupSet[ep.GroupID]; !ok {
-				return fmt.Errorf("代理端口 %q 引用了不存在的节点分组 %q", ep.ID, ep.GroupID)
-			}
-		}
 		for _, nid := range ep.NodeIDs {
 			if _, ok := nodeSet[nid]; !ok {
 				return fmt.Errorf("代理端口 %q 引用了不存在的节点 %q", ep.ID, nid)
 			}
+		}
+		if ep.GroupID == "" {
+			return fmt.Errorf("代理端口 %q 必须绑定一个节点分组", ep.ID)
+		}
+		if _, ok := groupSet[ep.GroupID]; !ok {
+			return fmt.Errorf("代理端口 %q 引用了不存在的节点分组 %q", ep.ID, ep.GroupID)
 		}
 		if ep.Enabled {
 			for _, prev := range binds {
@@ -659,6 +728,11 @@ func (c Config) Validate() error {
 	case RouteBypassCN, RouteWhitelist, RouteBlacklist:
 	default:
 		return fmt.Errorf("不支持的分流模式 %q", c.Routing.Mode)
+	}
+	switch c.Routing.IPv6Mode {
+	case IPv6ModeReject, IPv6ModeAllow:
+	default:
+		return fmt.Errorf("不支持的 IPv6 处理模式 %q（仅支持 reject 或 allow）", c.Routing.IPv6Mode)
 	}
 	switch c.Routing.BlacklistAction {
 	case BlacklistActionProxy, BlacklistActionBlock:
@@ -807,6 +881,217 @@ func (c Config) Redacted() Config {
 	return cp
 }
 
+// DefaultGroupID returns the active default group ID (grp-default if present, otherwise the first group).
+func (c Config) DefaultGroupID() string {
+	for _, g := range c.Groups {
+		if g.ID == DefaultGroupID {
+			return g.ID
+		}
+	}
+	if len(c.Groups) > 0 {
+		return c.Groups[0].ID
+	}
+	return DefaultGroupID
+}
+
+// normalizeGroupsAndBindings ensures every node belongs to a group and every endpoint binds to a group,
+// smoothly migrating legacy ungrouped nodes and direct node_ids endpoint bindings into groups.
+func (c *Config) normalizeGroupsAndBindings() {
+	uniqueGroupName := func(base string) string {
+		base = strings.TrimSpace(base)
+		if base == "" {
+			base = DefaultGroupName
+		}
+		taken := make(map[string]struct{}, len(c.Groups))
+		for _, g := range c.Groups {
+			taken[strings.ToLower(g.Name)] = struct{}{}
+		}
+		if _, ok := taken[strings.ToLower(base)]; !ok {
+			return base
+		}
+		for n := 2; ; n++ {
+			cand := fmt.Sprintf("%s %d", base, n)
+			if _, ok := taken[strings.ToLower(cand)]; !ok {
+				return cand
+			}
+		}
+	}
+	ensureDefaultGroup := func() string {
+		for _, g := range c.Groups {
+			if g.ID == DefaultGroupID {
+				return g.ID
+			}
+		}
+		def := NodeGroup{
+			ID:       DefaultGroupID,
+			Name:     uniqueGroupName(DefaultGroupName),
+			Strategy: GroupStrategyOrder,
+		}
+		c.Groups = append([]NodeGroup{def}, c.Groups...)
+		return def.ID
+	}
+	if len(c.Groups) == 0 {
+		ensureDefaultGroup()
+	}
+
+	nodeIdxByID := make(map[string]int, len(c.Nodes))
+	for i, n := range c.Nodes {
+		nodeIdxByID[n.ID] = i
+	}
+	sameStringSlice := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+	groupIDExists := func(id string) bool {
+		for _, g := range c.Groups {
+			if g.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Migrate legacy endpoints bound directly via node_ids (when group_id is empty, or when
+	//    caller populated node_ids on top of DefaultConfig's grp-default).
+	for i := range c.Endpoints {
+		ep := &c.Endpoints[i]
+		if ep.GroupID != "" && len(ep.NodeIDs) > 0 && ep.GroupID == DefaultGroupID {
+			ep.GroupID = ""
+		}
+		if ep.GroupID != "" {
+			if ep.GroupID == DefaultGroupID && !groupIDExists(DefaultGroupID) {
+				ep.GroupID = c.DefaultGroupID()
+			}
+			ep.NodeIDs = []string{}
+			continue
+		}
+		if len(ep.NodeIDs) == 0 {
+			continue
+		}
+		allExist := true
+		for _, nid := range ep.NodeIDs {
+			if _, ok := nodeIdxByID[nid]; !ok {
+				allExist = false
+				break
+			}
+		}
+		if !allExist {
+			// Leave invalid node_ids intact so Validate() reports the dangling node reference.
+			continue
+		}
+
+		// Reuse an existing group if its ordered node list already matches exactly.
+		matchedGID := ""
+		for _, g := range c.Groups {
+			if sameStringSlice(c.GroupNodeIDs(g.ID), ep.NodeIDs) {
+				matchedGID = g.ID
+				break
+			}
+		}
+		if matchedGID != "" {
+			ep.GroupID = matchedGID
+			ep.NodeIDs = []string{}
+			continue
+		}
+
+		// If all referenced nodes are currently ungrouped, group them in their exact priority order.
+		allUngrouped := true
+		for _, nid := range ep.NodeIDs {
+			if c.Nodes[nodeIdxByID[nid]].GroupID != "" {
+				allUngrouped = false
+				break
+			}
+		}
+		if allUngrouped {
+			var targetGID string
+			if len(c.GroupNodeIDs(DefaultGroupID)) == 0 && (ep.ID == "ep-default" || !groupIDExists(DefaultGroupID) || len(c.Groups) == 1) {
+				targetGID = ensureDefaultGroup()
+			} else {
+				targetGID = "grp-mig-" + ep.ID
+				if groupIDExists(targetGID) {
+					targetGID = NewID("grp")
+				}
+				c.Groups = append(c.Groups, NodeGroup{
+					ID:       targetGID,
+					Name:     uniqueGroupName(ep.Name + " 分组"),
+					Strategy: GroupStrategyOrder,
+				})
+			}
+			wantedSet := make(map[string]struct{}, len(ep.NodeIDs))
+			ordered := make([]Node, 0, len(ep.NodeIDs))
+			for _, nid := range ep.NodeIDs {
+				wantedSet[nid] = struct{}{}
+				n := c.Nodes[nodeIdxByID[nid]]
+				n.GroupID = targetGID
+				ordered = append(ordered, n)
+			}
+			others := make([]Node, 0, len(c.Nodes)-len(ordered))
+			for _, n := range c.Nodes {
+				if _, ok := wantedSet[n.ID]; !ok {
+					others = append(others, n)
+				}
+			}
+			c.Nodes = append(ordered, others...)
+			nodeIdxByID = make(map[string]int, len(c.Nodes))
+			for idx, n := range c.Nodes {
+				nodeIdxByID[n.ID] = idx
+			}
+			ep.GroupID = targetGID
+			ep.NodeIDs = []string{}
+			continue
+		}
+
+		// Overlap fallback: bind endpoint to the group that owns its primary node.
+		primaryGID := c.Nodes[nodeIdxByID[ep.NodeIDs[0]]].GroupID
+		if primaryGID == "" {
+			primaryGID = ensureDefaultGroup()
+		}
+		ep.GroupID = primaryGID
+		ep.NodeIDs = []string{}
+	}
+
+	// 2. Assign any remaining ungrouped nodes to the default group.
+	for i := range c.Nodes {
+		if c.Nodes[i].GroupID == "" {
+			c.Nodes[i].GroupID = ensureDefaultGroup()
+		}
+	}
+
+	// 3. Assign any remaining endpoints without a group_id (and without invalid node_ids).
+	// Security guard: if the default group already contains nodes (e.g. legacy ungrouped nodes),
+	// keep an intentionally unbound legacy endpoint isolated in an empty group instead of
+	// unexpectedly granting it outbound access on upgrade.
+	for i := range c.Endpoints {
+		if c.Endpoints[i].GroupID == "" && len(c.Endpoints[i].NodeIDs) == 0 {
+			defID := c.DefaultGroupID()
+			if len(c.GroupNodeIDs(defID)) == 0 {
+				c.Endpoints[i].GroupID = defID
+			} else {
+				emptyGID := "grp-unbound-" + c.Endpoints[i].ID
+				if groupIDExists(emptyGID) {
+					emptyGID = NewID("grp")
+				}
+				c.Groups = append(c.Groups, NodeGroup{
+					ID:       emptyGID,
+					Name:     uniqueGroupName(c.Endpoints[i].Name + "（未绑定）"),
+					Strategy: GroupStrategyOrder,
+				})
+				c.Endpoints[i].GroupID = emptyGID
+			}
+		}
+		if c.Endpoints[i].GroupID != "" {
+			c.Endpoints[i].NodeIDs = []string{}
+		}
+	}
+}
+
 func (c Config) FindGroup(id string) (NodeGroup, bool) {
 	for _, g := range c.Groups {
 		if g.ID == id {
@@ -953,6 +1238,11 @@ func (s *Store) Load() (Config, error) {
 			return fmt.Errorf("read config: %w", err)
 		}
 		cfg = DefaultConfig()
+		// Clear slice defaults & IPv6Mode before unmarshaling so Go's json.Unmarshal never
+		// leaks DefaultConfig's ep-default.GroupID or ipv6_mode=reject into legacy configs.
+		cfg.Groups = nil
+		cfg.Endpoints = nil
+		cfg.Routing.IPv6Mode = ""
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return fmt.Errorf("parse config %s: %w", s.paths.ConfigFile, err)
 		}
@@ -975,6 +1265,9 @@ func (s *Store) Load() (Config, error) {
 			return err
 		}
 		disk := DefaultConfig()
+		disk.Groups = nil
+		disk.Endpoints = nil
+		disk.Routing.IPv6Mode = ""
 		if err := json.Unmarshal(data, &disk); err != nil {
 			return err
 		}
@@ -1070,6 +1363,54 @@ func dedupeStrings(in []string) []string {
 		}
 		seen[s] = struct{}{}
 		out = append(out, s)
+	}
+	return out
+}
+
+func isKnownPopoverBlock(id string) bool {
+	for _, def := range DefaultPopoverOrder {
+		if id == def {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizePopoverOrder(in []string) []string {
+	seen := make(map[string]struct{}, len(DefaultPopoverOrder))
+	out := make([]string, 0, len(DefaultPopoverOrder))
+	for _, raw := range in {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if !isKnownPopoverBlock(id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	for _, def := range DefaultPopoverOrder {
+		if _, ok := seen[def]; !ok {
+			out = append(out, def)
+		}
+	}
+	return out
+}
+
+func normalizePopoverHidden(in []string) []string {
+	seen := make(map[string]struct{}, len(DefaultPopoverOrder))
+	out := make([]string, 0)
+	for _, raw := range in {
+		id := strings.ToLower(strings.TrimSpace(raw))
+		if !isKnownPopoverBlock(id) {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
 	}
 	return out
 }

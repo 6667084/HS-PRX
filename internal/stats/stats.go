@@ -21,7 +21,7 @@ const (
 	maxHoursRetained   = 72
 	maxLiveSamples     = 120
 	heatmapWeeks       = 52
-	miniHeatmapDays    = 14
+	miniHeatmapDays    = 30
 	flushInterval      = 30 * time.Second
 	pollInterval       = 1 * time.Second
 	liveFlowHoldWindow = 3 * time.Second

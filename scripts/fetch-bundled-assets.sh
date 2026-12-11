@@ -118,10 +118,15 @@ fi
 # unmodified upstream release (see THIRD_PARTY_NOTICES.txt).
 install -m 0755 "$SB_BIN" "$OUT_DIR/hs-prx-core"
 
-# Fetch and verify default binary .srs rule-sets so bypass_cn routing works offline on first launch.
+# Fetch and verify default binary .srs rule-sets so enhanced bypass_cn routing works offline on first launch.
 RULE_ENTRIES=(
-  "geosite-cn.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
   "geosite-private.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs"
+  "geosite-google.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google.srs"
+  "geosite-cn.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+  "geosite-tld-cn.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-tld-cn.srs"
+  "geosite-apple@cn.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-apple@cn.srs"
+  "geosite-geolocation-!cn.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs"
+  "geosite-category-ads-all.srs|https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
   "geoip-cn.srs|https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"
 )
 for entry in "${RULE_ENTRIES[@]}"; do
@@ -159,8 +164,8 @@ components alongside HS-PRX:
               official upstream release build, byte-for-byte unmodified).
 
 2. SagerNet sing-geosite & sing-geoip binary rule-sets (.srs)
-   - geosite-cn.srs / geosite-private.srs: https://github.com/SagerNet/sing-geosite
-   - geoip-cn.srs:                         https://github.com/SagerNet/sing-geoip
+   - geosite-private / google / cn / tld-cn / apple@cn / geolocation-!cn / category-ads-all: https://github.com/SagerNet/sing-geosite
+   - geoip-cn.srs: https://github.com/SagerNet/sing-geoip
 EOF
 
-echo "Bundled assets ready in $OUT_DIR (hs-prx-core = sing-box v${SINGBOX_VERSION}, 3 .srs rule-sets)"
+echo "Bundled assets ready in $OUT_DIR (hs-prx-core = sing-box v${SINGBOX_VERSION}, ${#RULE_ENTRIES[@]} .srs rule-sets)"

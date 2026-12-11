@@ -64,7 +64,7 @@ func TestPutConfigRejectsEmptyOrNonObjectBody(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(saved.Nodes) != 1 || len(saved.Endpoints) != 1 || !slices.Equal(saved.Endpoints[0].NodeIDs, []string{"node-a"}) {
+		if len(saved.Nodes) != 1 || len(saved.Endpoints) != 1 || !slices.Equal(saved.EffectiveEndpointNodeIDs(saved.Endpoints[0]), []string{"node-a"}) {
 			t.Fatalf("body %q changed the configuration: nodes=%d endpoints=%d", body, len(saved.Nodes), len(saved.Endpoints))
 		}
 	}

@@ -34,12 +34,32 @@ type RuleSource struct {
 
 var DefaultRuleSources = []RuleSource{
 	{
+		Filename: "geosite-private.srs",
+		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs",
+	},
+	{
+		Filename: "geosite-google.srs",
+		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google.srs",
+	},
+	{
 		Filename: "geosite-cn.srs",
 		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
 	},
 	{
-		Filename: "geosite-private.srs",
-		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs",
+		Filename: "geosite-tld-cn.srs",
+		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-tld-cn.srs",
+	},
+	{
+		Filename: "geosite-apple@cn.srs",
+		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-apple@cn.srs",
+	},
+	{
+		Filename: "geosite-geolocation-!cn.srs",
+		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
+	},
+	{
+		Filename: "geosite-category-ads-all.srs",
+		URL:      "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
 	},
 	{
 		Filename: "geoip-cn.srs",
@@ -74,6 +94,7 @@ type State struct {
 	RulesUpdating  bool              `json:"rules_updating"`
 	RulesHashes    map[string]string `json:"rules_hashes,omitempty"`
 	RulesInstalled []string          `json:"rules_installed,omitempty"`
+	RulesTotal     int               `json:"rules_total,omitempty"`
 }
 
 func (s State) deepCopy() State {
@@ -906,6 +927,7 @@ func (m *Manager) refreshRulesInventoryFast() {
 
 	m.mu.Lock()
 	m.state.RulesInstalled = installed
+	m.state.RulesTotal = len(sources)
 	m.mu.Unlock()
 }
 

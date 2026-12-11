@@ -411,6 +411,7 @@ type Monitor struct {
 	loopMu      sync.Mutex
 	loopCancel  context.CancelFunc
 	probeMu     sync.Mutex
+	evalMu      sync.Mutex
 	batchMu     sync.Mutex
 	batchSeq    uint64
 	batchCancel context.CancelFunc
@@ -831,12 +832,14 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 		prevValidNodes[n.ID] = n
 	}
 
-	m.cfg = cfg.Clone()
+	normalizedCfg := cfg.Clone()
+	normalizedCfg.Normalize()
+	m.cfg = normalizedCfg
 	m.cfgGen++
 
-	validNodes := make(map[string]config.Node, len(cfg.Nodes))
-	validNodeIDs := make(map[string]struct{}, len(cfg.Nodes))
-	for _, n := range cfg.Nodes {
+	validNodes := make(map[string]config.Node, len(m.cfg.Nodes))
+	validNodeIDs := make(map[string]struct{}, len(m.cfg.Nodes))
+	for _, n := range m.cfg.Nodes {
 		validNodes[n.ID] = n
 		validNodeIDs[n.ID] = struct{}{}
 		st, exists := m.nodes[n.ID]
@@ -875,10 +878,10 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 		}
 	}
 
-	validEps := make(map[string]struct{}, len(cfg.Endpoints))
-	for _, ep := range cfg.Endpoints {
+	validEps := make(map[string]struct{}, len(m.cfg.Endpoints))
+	for _, ep := range m.cfg.Endpoints {
 		validEps[ep.ID] = struct{}{}
-		enabledBound := filterEnabledNodes(cfg.EffectiveEndpointNodeIDs(ep), validNodes)
+		enabledBound := filterEnabledNodes(m.cfg.EffectiveEndpointNodeIDs(ep), validNodes)
 		st, exists := m.endpoints[ep.ID]
 		if !exists {
 			st = &EndpointStatus{EndpointID: ep.ID}
@@ -902,17 +905,18 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 		}
 
 		queueChanged := !stringSlicesEqual(prevBound, enabledBound)
+		curStrategy := endpointGroupStrategy(m.cfg, ep)
 		if !containsString(enabledBound, st.ActiveNodeID) {
-			st.ActiveNodeID = m.pickBestActiveLocked(enabledBound)
+			st.ActiveNodeID = m.pickBestActiveLocked(enabledBound, curStrategy)
 			st.ManualPinned = false
 			st.AllDown = false
 			st.AllDownAlerted = false
 		} else if queueChanged && prevFirst != "" && prevFirst != enabledBound[0] && !st.ManualPinned {
 			// Primary node in group or port queue changed -> follow new priority order immediately.
-			st.ActiveNodeID = m.pickBestActiveLocked(enabledBound)
+			st.ActiveNodeID = m.pickBestActiveLocked(enabledBound, curStrategy)
 		}
-		// If user moved a node to #1, unpin previous manual choice so new primary order takes effect.
-		if queueChanged && st.ActiveNodeID == enabledBound[0] {
+		// If user moved a node to #1 (changing the primary), unpin previous manual choice so new primary order takes effect.
+		if queueChanged && prevFirst != "" && prevFirst != enabledBound[0] && st.ActiveNodeID == enabledBound[0] {
 			st.ManualPinned = false
 		}
 	}
@@ -940,9 +944,57 @@ func stringSlicesEqual(a, b []string) bool {
 	return true
 }
 
-func (m *Monitor) pickBestActiveLocked(queue []string) string {
+const fastestSwitchToleranceMS int64 = 30
+
+func endpointGroupStrategy(cfg config.Config, ep config.Endpoint) string {
+	if ep.GroupID != "" {
+		if g, ok := cfg.FindGroup(ep.GroupID); ok && g.Strategy == config.GroupStrategyFastest {
+			return config.GroupStrategyFastest
+		}
+	}
+	return config.GroupStrategyOrder
+}
+
+func (m *Monitor) nodeLatencyLocked(nodeID string) int64 {
+	if st, ok := m.nodes[nodeID]; ok && st != nil {
+		return st.LatencyMS
+	}
+	return 0
+}
+
+// pickFastestHealthyLocked returns the healthy node in queue with the lowest measured real proxy latency.
+// Ties preserve queue order. If healthy nodes exist without a latency reading, falls back to the first healthy node.
+func (m *Monitor) pickFastestHealthyLocked(queue []string) (string, int64) {
+	bestID := ""
+	var bestMS int64
+	firstHealthy := ""
+	for _, nid := range queue {
+		st, ok := m.nodes[nid]
+		if !ok || st == nil || st.Status != StatusHealthy {
+			continue
+		}
+		if firstHealthy == "" {
+			firstHealthy = nid
+		}
+		if st.LatencyMS > 0 && (bestID == "" || st.LatencyMS < bestMS) {
+			bestID = nid
+			bestMS = st.LatencyMS
+		}
+	}
+	if bestID != "" {
+		return bestID, bestMS
+	}
+	return firstHealthy, 0
+}
+
+func (m *Monitor) pickBestActiveLocked(queue []string, strategy string) string {
 	if len(queue) == 0 {
 		return ""
+	}
+	if strategy == config.GroupStrategyFastest {
+		if fastestID, _ := m.pickFastestHealthyLocked(queue); fastestID != "" {
+			return fastestID
+		}
 	}
 	firstNonDown := ""
 	for _, nid := range queue {
@@ -993,8 +1045,8 @@ func (m *Monitor) EndpointStatuses() map[string]EndpointStatus {
 }
 
 func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) error {
-	m.probeMu.Lock()
-	defer m.probeMu.Unlock()
+	m.evalMu.Lock()
+	defer m.evalMu.Unlock()
 
 	m.mu.RLock()
 	if m.paused {
@@ -1005,7 +1057,11 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 	ep, ok := m.cfg.FindEndpoint(endpointID)
 	node, nodeOK := m.cfg.FindNode(nodeID)
 	nodeSt := m.nodeStatusLocked(nodeID)
-	effectiveNodes := m.cfg.EffectiveEndpointNodeIDs(ep)
+	nodeMap := make(map[string]config.Node, len(m.cfg.Nodes))
+	for _, n := range m.cfg.Nodes {
+		nodeMap[n.ID] = n
+	}
+	effectiveNodes := filterEnabledNodes(m.cfg.EffectiveEndpointNodeIDs(ep), nodeMap)
 	m.mu.RUnlock()
 
 	if !ok {
@@ -1034,9 +1090,14 @@ func (m *Monitor) ManualSelect(ctx context.Context, endpointID, nodeID string) e
 		m.endpoints[endpointID] = st
 	}
 	st.ActiveNodeID = nodeID
-	// Pin manual choice so AutoRecover won't immediately snap back until the chosen node fails
-	// (or user selects the primary node #1 again).
-	st.ManualPinned = len(effectiveNodes) > 0 && effectiveNodes[0] != nodeID
+	// Pin manual choice so AutoRecover / fastest-switch won't immediately snap back until the chosen node fails
+	// (or user selects the primary / currently fastest node again).
+	if endpointGroupStrategy(m.cfg, ep) == config.GroupStrategyFastest {
+		fastestID, _ := m.pickFastestHealthyLocked(effectiveNodes)
+		st.ManualPinned = fastestID == "" || fastestID != nodeID
+	} else {
+		st.ManualPinned = len(effectiveNodes) > 0 && effectiveNodes[0] != nodeID
+	}
 	if nodeSt != StatusDown {
 		st.AllDown = false
 		st.AllDownAlerted = false
@@ -1517,6 +1578,20 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 	return m.ProbeAllWithMode(ctx, ProbeModeDefault)
 }
 
+// EvaluateNow re-evaluates all endpoint routing strategies immediately against current health metrics
+// (e.g. right after a group switches to "fastest" mode) without restarting sing-box.
+func (m *Monitor) EvaluateNow(ctx context.Context) {
+	m.mu.RLock()
+	if m.paused {
+		m.mu.RUnlock()
+		return
+	}
+	gen := m.cfgGen
+	m.mu.RUnlock()
+	m.evaluateEndpoints(ctx, gen)
+	m.fireDelta()
+}
+
 // ProbeAllWithMode probes every enabled node using the specified mode:
 //   - "real": concurrent real proxy latency only
 //   - "tcp": concurrent direct TCP Ping only (works even when sing-box is stopped)
@@ -1524,6 +1599,12 @@ func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
 //   - "all": sequential one-by-one full test per node (real -> tcp -> speed)
 //   - "": concurrent real latency + TCP Ping
 func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[string]NodeStatus {
+	return m.ProbeNodesWithMode(ctx, nil, rawMode)
+}
+
+// ProbeNodesWithMode probes either the specified subset of enabled nodes (when nodeIDs is non-empty)
+// or all enabled nodes (when nodeIDs is empty), preserving configured node order.
+func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawMode string) map[string]NodeStatus {
 	mode, err := NormalizeProbeMode(rawMode)
 	if err != nil {
 		return m.NodeStatuses()
@@ -1535,11 +1616,28 @@ func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[stri
 	gen := m.cfgGen
 	m.mu.RUnlock()
 
+	var filterSet map[string]struct{}
+	if len(nodeIDs) > 0 {
+		filterSet = make(map[string]struct{}, len(nodeIDs))
+		for _, id := range nodeIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed != "" {
+				filterSet[trimmed] = struct{}{}
+			}
+		}
+	}
+
 	enabled := make([]config.Node, 0, len(cfg.Nodes))
 	for _, n := range cfg.Nodes {
-		if n.Enabled {
-			enabled = append(enabled, n)
+		if !n.Enabled {
+			continue
 		}
+		if filterSet != nil {
+			if _, ok := filterSet[n.ID]; !ok {
+				continue
+			}
+		}
+		enabled = append(enabled, n)
 	}
 	if len(enabled) == 0 {
 		return m.NodeStatuses()
@@ -2018,12 +2116,17 @@ func formatProbeErrorZH(err error, isTCP bool) string {
 }
 
 func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
+	m.evalMu.Lock()
+	defer m.evalMu.Unlock()
+
 	type action struct {
 		endpoint     config.Endpoint
 		targetNodeID string
 		fromNodeID   string
 		eventType    string
 		allDown      bool
+		reason       string
+		targetMS     int64
 	}
 
 	m.mu.RLock()
@@ -2057,6 +2160,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 
 		curHealth := m.nodeStatusLocked(current)
 		curIdx := indexOf(queue, current)
+		isFastest := endpointGroupStrategy(cfg, ep) == config.GroupStrategyFastest
 
 		firstHealthy := ""
 		firstHealthyIdx := -1
@@ -2071,6 +2175,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 				firstNonDown = nid
 			}
 		}
+		fastestHealthy, fastestMS := m.pickFastestHealthyLocked(queue)
 
 		// Case 1: All nodes bound to this endpoint are down.
 		if firstNonDown == "" {
@@ -2087,10 +2192,14 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 
 		// Case 2: Endpoint was completely down and now at least one node is healthy again.
 		if epSt.AllDown && firstHealthy != "" {
+			target := firstHealthy
+			if isFastest && fastestHealthy != "" {
+				target = fastestHealthy
+			}
 			actions = append(actions, action{
 				endpoint:     ep,
 				fromNodeID:   current,
-				targetNodeID: firstHealthy,
+				targetNodeID: target,
 				eventType:    notify.TypeRecovered,
 			})
 			continue
@@ -2099,6 +2208,9 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 		// Case 3: Active node is down -> fail over to next available node (overrides manual pin for HA).
 		if curHealth == StatusDown {
 			target := firstHealthy
+			if isFastest && fastestHealthy != "" {
+				target = fastestHealthy
+			}
 			if target == "" {
 				target = firstNonDown
 			}
@@ -2113,7 +2225,27 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 			continue
 		}
 
-		// Case 4: Auto-recovery to a higher-priority healthy node (unless user manually pinned current node).
+		// Case 4: Steady-state optimization (unless user manually pinned current node).
+		// Respect FailThreshold: never switch away from a StatusDegraded node on a single hiccup.
+		if isFastest {
+			if !epSt.ManualPinned && fastestHealthy != "" && fastestHealthy != current &&
+				(curHealth == StatusHealthy || curHealth == StatusUnknown) {
+				curMS := m.nodeLatencyLocked(current)
+				betterByMargin := fastestMS > 0 && (curMS <= 0 || curMS-fastestMS >= fastestSwitchToleranceMS)
+				if curHealth == StatusUnknown || betterByMargin {
+					actions = append(actions, action{
+						endpoint:     ep,
+						fromNodeID:   current,
+						targetNodeID: fastestHealthy,
+						eventType:    notify.TypeRecovered,
+						reason:       "fastest",
+						targetMS:     fastestMS,
+					})
+				}
+			}
+			continue
+		}
+
 		if cfg.Health.AutoRecover && !epSt.ManualPinned && firstHealthy != "" && firstHealthyIdx < curIdx {
 			actions = append(actions, action{
 				endpoint:     ep,
@@ -2166,6 +2298,15 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 			continue
 		}
 
+		// Verify config generation & pause state BEFORE mutating the live core selector so stale
+		// async evaluations never desynchronize sing-box's selector from monitor state.
+		m.mu.RLock()
+		stillValid := !m.paused && m.cfgGen == expectedGen
+		m.mu.RUnlock()
+		if !stillValid {
+			return
+		}
+
 		if m.switcher != nil {
 			if err := m.switcher.SelectOutbound(ctx, act.endpoint.ID, act.targetNodeID); err != nil {
 				continue
@@ -2187,7 +2328,15 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 			st.AllDown = false
 			st.AllDownAlerted = false
 			st.LastSwitchAt = time.Now()
-			st.LastSwitchMsg = fmt.Sprintf("%s -> %s", fromName, toName)
+			if act.reason == "fastest" {
+				if act.targetMS > 0 {
+					st.LastSwitchMsg = fmt.Sprintf("自动优选最快 → %s (%dms)", toName, act.targetMS)
+				} else {
+					st.LastSwitchMsg = fmt.Sprintf("自动优选最快 → %s", toName)
+				}
+			} else {
+				st.LastSwitchMsg = fmt.Sprintf("%s -> %s", fromName, toName)
+			}
 		}
 		m.mu.Unlock()
 
@@ -2197,6 +2346,18 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 				m.notifier.Emit(notify.Event{
 					Type:       notify.TypeFailover,
 					Severity:   notify.SeverityWarning,
+					Title:      title,
+					Message:    msg,
+					EndpointID: act.endpoint.ID,
+					Port:       act.endpoint.Port,
+					FromNode:   fromName,
+					ToNode:     toName,
+				}, cfg.Alerts)
+			} else if act.reason == "fastest" {
+				title, msg := formatFastestSwitchMessage(cfg.Language, act.endpoint, fromName, toName, act.targetMS)
+				m.notifier.Emit(notify.Event{
+					Type:       notify.TypeRecovered,
+					Severity:   notify.SeverityInfo,
 					Title:      title,
 					Message:    msg,
 					EndpointID: act.endpoint.ID,
@@ -2236,6 +2397,15 @@ func formatFailoverMessage(_ string, ep config.Endpoint, fromName, toName string
 func formatRecoveredMessage(_ string, ep config.Endpoint, fromName, toName string) (string, string) {
 	return fmt.Sprintf("HS-PRX 节点已自动恢复 (:%d)", ep.Port),
 		fmt.Sprintf("端口 %s (:%d)：高优先级节点 %s 已恢复，已从 %s 自动切回", ep.Name, ep.Port, toName, fromName)
+}
+
+func formatFastestSwitchMessage(_ string, ep config.Endpoint, fromName, toName string, targetMS int64) (string, string) {
+	if targetMS > 0 {
+		return fmt.Sprintf("HS-PRX 自动切换最快节点 (:%d)", ep.Port),
+			fmt.Sprintf("端口 %s (:%d)：已从 %s 自动切换至更快节点 %s（%dms）", ep.Name, ep.Port, fromName, toName, targetMS)
+	}
+	return fmt.Sprintf("HS-PRX 自动切换最快节点 (:%d)", ep.Port),
+		fmt.Sprintf("端口 %s (:%d)：已从 %s 自动切换至更快节点 %s", ep.Name, ep.Port, fromName, toName)
 }
 
 func formatAllDownMessage(_ string, ep config.Endpoint) (string, string) {

@@ -25,7 +25,8 @@ const TEXT = {
   'ports.metricToday': '今日流量',
   'ports.metricDown': '故障端口',
   'nodes.empty': '暂无节点，点击右上角导入链接或添加节点',
-  'nodes.copyUri': '链接',
+  'nodes.copyUri': '分享',
+  'nodes.share': '分享',
   'nodes.probeAll': '全测',
   'routing.bypass_cn': '绕过中国大陆',
   'routing.whitelist': '白名单',
@@ -1736,6 +1737,81 @@ function drawPopFlowLines(force = false) {
 // ============================================================
 // Menu Bar Popover Renderer (Magpie-inspired compact collapsible view)
 // ============================================================
+const DEFAULT_POPOVER_ORDER = ['control', 'flow', 'usage', 'ports'];
+let popOrganizeMode = false;
+
+function normalizePopoverPrefs(desk) {
+  const d = desk || {};
+  const showSwitch = d.popover_show_switch !== false;
+  const showRouting = d.popover_show_routing !== false;
+  const rawDays = Number(d.popover_usage_days);
+  const usageDays = (rawDays === 7 || rawDays === 14 || rawDays === 30) ? rawDays : 14;
+  const order = [];
+  const seen = new Set();
+  (Array.isArray(d.popover_order) ? d.popover_order : []).forEach(id => {
+    if (DEFAULT_POPOVER_ORDER.includes(id) && !seen.has(id)) {
+      seen.add(id);
+      order.push(id);
+    }
+  });
+  DEFAULT_POPOVER_ORDER.forEach(id => {
+    if (!seen.has(id)) order.push(id);
+  });
+  const hiddenSet = new Set(
+    (Array.isArray(d.popover_hidden) ? d.popover_hidden : []).filter(id => DEFAULT_POPOVER_ORDER.includes(id))
+  );
+  return { showSwitch, showRouting, usageDays, order, hiddenSet };
+}
+
+function applyPopoverLayout(prefs) {
+  const shell = document.getElementById('popoverShell');
+  const blocksEl = document.getElementById('popBlocks');
+  if (!blocksEl) return;
+  if (shell) shell.classList.toggle('is-organizing', popOrganizeMode);
+
+  const orgBtn = document.getElementById('popOrganizeBtn');
+  const resetBtn = document.getElementById('popOrganizeResetBtn');
+  if (orgBtn) orgBtn.textContent = popOrganizeMode ? '完成' : '整理';
+  if (resetBtn) resetBtn.classList.toggle('hidden', !popOrganizeMode);
+
+  // Reorder DOM nodes only when not actively dragging and order differs
+  if (!isDraggingUI) {
+    const curOrder = Array.from(blocksEl.children).map(el => el.dataset.popBlock);
+    const sameOrder = curOrder.length === prefs.order.length && curOrder.every((id, idx) => id === prefs.order[idx]);
+    if (!sameOrder) {
+      prefs.order.forEach(id => {
+        const blk = blocksEl.querySelector(`.pop-block[data-pop-block="${id}"]`);
+        if (blk) blocksEl.appendChild(blk);
+      });
+    }
+  }
+
+  // Control card inner rows (switch + routing)
+  const svcRow = document.getElementById('popServiceRow');
+  const routeRow = document.getElementById('popRouteRow');
+  const ctrlCard = document.getElementById('popControlCard');
+  if (svcRow) svcRow.classList.toggle('hidden', !prefs.showSwitch);
+  if (routeRow) routeRow.classList.toggle('hidden', !prefs.showRouting);
+  if (ctrlCard) {
+    ctrlCard.classList.toggle('is-single-row', prefs.showSwitch !== prefs.showRouting);
+    ctrlCard.classList.toggle('hidden', !prefs.showSwitch && !prefs.showRouting);
+  }
+  const orgSw = document.getElementById('popOrgSwitchChk');
+  const orgRt = document.getElementById('popOrgRoutingChk');
+  if (orgSw) orgSw.checked = prefs.showSwitch;
+  if (orgRt) orgRt.checked = prefs.showRouting;
+
+  DEFAULT_POPOVER_ORDER.forEach(id => {
+    const blk = blocksEl.querySelector(`.pop-block[data-pop-block="${id}"]`);
+    if (!blk) return;
+    const isHidden = prefs.hiddenSet.has(id) || (id === 'control' && !prefs.showSwitch && !prefs.showRouting);
+    blk.classList.toggle('is-pop-hidden', isHidden);
+    blk.classList.toggle('hidden', !popOrganizeMode && isHidden);
+    const visChk = blk.querySelector(`input[data-pop-vis="${id}"]`);
+    if (visChk) setSwitch(visChk, !prefs.hiddenSet.has(id));
+  });
+}
+
 function renderPopover() {
   if (!status || !IS_POPOVER) return;
 
@@ -1746,6 +1822,9 @@ function renderPopover() {
   const eps = status.endpoints || [];
   const healthyNodes = nodes.filter(nr => nr.health.status === 'healthy').length;
   const st = status.stats || {};
+  const prefs = normalizePopoverPrefs(status.desktop);
+
+  applyPopoverLayout(prefs);
 
   document.getElementById('popCoreDot').className = 'dot ' + (running ? (hostOffline ? 'warn' : (hasCrit ? 'down' : 'ok')) : '');
   document.getElementById('popCoreState').textContent = running
@@ -1775,19 +1854,35 @@ function renderPopover() {
   document.getElementById('popServiceSub').textContent = `${coreVer} · ${healthyNodes}/${nodes.length} 节点在线`;
   syncRouteSelectors(status.routing.mode);
 
-  // Mini 14-day heatmap
-  const mini = Array.isArray(st.recent_heatmap) ? st.recent_heatmap : [];
+  // Mini 7 / 14 / 30-day heatmap
+  const rangeDays = prefs.usageDays;
+  const heatTitleEl = document.getElementById('popHeatTitle');
+  if (heatTitleEl) {
+    heatTitleEl.textContent = rangeDays === 30 ? '近 1 个月用量' : `近 ${rangeDays} 天用量`;
+  }
+  document.querySelectorAll('#popUsageRangePills [data-pop-days]').forEach(btn => {
+    const active = Number(btn.dataset.popDays) === rangeDays;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-checked', active ? 'true' : 'false');
+  });
+  const miniAll = Array.isArray(st.recent_heatmap) ? st.recent_heatmap : [];
+  const mini = miniAll.length > rangeDays ? miniAll.slice(miniAll.length - rangeDays) : miniAll;
   const days = st.active_days || 0;
   const streak = st.current_streak_days || 0;
   document.getElementById('popHeatMeta').textContent = days > 0 ? `活跃 ${days} 天 · 连续 ${streak} 天 ›` : '查看统计 ›';
   const heatEl = document.getElementById('popMiniHeat');
+  heatEl.classList.toggle('is-7d', rangeDays === 7);
+  heatEl.classList.toggle('is-14d', rangeDays === 14);
+  heatEl.classList.toggle('is-30d', rangeDays === 30);
   if (mini.length) {
-    heatEl.innerHTML = mini.map(c => {
+    const padCount = Math.max(0, rangeDays - mini.length);
+    const padHtml = padCount > 0 ? Array.from({ length: padCount }, () => `<div class="pop-mini-cell lvl-0"></div>`).join('') : '';
+    heatEl.innerHTML = padHtml + mini.map(c => {
       const tip = `${c.date}：${fmtBytes(c.total_bytes)}（↑ ${fmtBytes(c.upload_bytes)} / ↓ ${fmtBytes(c.download_bytes)}）`;
       return `<div class="pop-mini-cell lvl-${c.level || 0}" title="${esc(tip)}"></div>`;
     }).join('');
   } else {
-    heatEl.innerHTML = Array.from({ length: 14 }, () => `<div class="pop-mini-cell lvl-0"></div>`).join('');
+    heatEl.innerHTML = Array.from({ length: rangeDays }, () => `<div class="pop-mini-cell lvl-0"></div>`).join('');
   }
 
   // Ports & bound nodes (collapsed by default; click port header to expand/collapse; ONLY real latency shown)
@@ -1946,7 +2041,13 @@ function renderClientCapabilities() {
     grid.classList.toggle('hidden', !showTopSection);
     grid.classList.toggle('single-col', showTopSection && (!showDeskCard || !showDaemonCard));
   }
-  if (deskCard) deskCard.classList.toggle('hidden', !showDeskCard);
+  if (deskCard) {
+    deskCard.classList.toggle('hidden', !showDeskCard);
+    const hasPopoverUI = status.os === 'darwin';
+    deskCard.querySelectorAll('[data-macos-popover-opt="1"]').forEach(row => {
+      row.classList.toggle('hidden', !hasPopoverUI);
+    });
+  }
   if (daemonCard) daemonCard.classList.toggle('hidden', !showDaemonCard);
   if (updatesSecBar) updatesSecBar.classList.toggle('top-gap-lg', showTopSection);
 
@@ -2060,6 +2161,7 @@ function renderWebAccessRow() {
 
 function renderDesktopChrome() {
   const desk = status.desktop || { popover_mode: true, hide_dock_icon: true, hide_menu_bar_icon: false, hide_status_bar: false };
+  const prefs = normalizePopoverPrefs(desk);
   const shell = document.getElementById('appShell');
   shell.classList.toggle('hide-status-bar', isDesktopClient() && !!desk.hide_status_bar);
 
@@ -2067,6 +2169,11 @@ function renderDesktopChrome() {
   setSwitch(document.getElementById('deskHideDockChk'), !!desk.hide_dock_icon);
   setSwitch(document.getElementById('deskHideMenuBarChk'), !!desk.hide_menu_bar_icon);
   setSwitch(document.getElementById('deskHideStatusBarChk'), !!desk.hide_status_bar);
+  setSwitch(document.getElementById('deskPopShowSwitchChk'), prefs.showSwitch);
+  setSwitch(document.getElementById('deskPopShowRoutingChk'), prefs.showRouting);
+  document.querySelectorAll('#deskPopUsageDaysSeg [data-desk-days]').forEach(btn => {
+    btn.classList.toggle('active', Number(btn.dataset.deskDays) === prefs.usageDays);
+  });
 
   document.getElementById('deskPopoverChk').disabled = !!desk.hide_menu_bar_icon;
   document.getElementById('deskHideDockChk').disabled = !!desk.hide_menu_bar_icon;
@@ -2316,24 +2423,19 @@ function renderPorts() {
         <span class="mono muted small">${esc(headSummary)}</span>
       </div>`;
   } else {
+    const strategyText = focused.group_strategy === 'fastest' ? '自动切换最快节点' : '按组内顺序故障转移';
     const targetSelectHtml = `
       <div class="flow-head-actions">
         ${eps.length > 1 ? `<button type="button" class="flow-overview-btn" data-clear-focus-ep="1" title="返回查看全部端口实时流量拓扑">← 全部端口实时</button>` : ''}
         <div class="flow-target-wrap">
-          <span class="flow-target-lbl">路由目标</span>
-          <select class="flow-target-select" data-ep-target-select="${esc(fep.id)}" title="为当前端口指定具体节点队列，或直接指定一个节点分组按组内顺序自动路由">
-            <option value="" ${!isGroupBound ? 'selected' : ''}>指定节点（手动队列）</option>
-            ${groups.length ? `
-              <optgroup label="按分组排序自动路由">
-                ${groups.map(g => `<option value="group:${esc(g.id)}" ${fep.group_id === g.id ? 'selected' : ''}>分组：${esc(g.name)}（${groupCountById[g.id] || 0} 节点）</option>`).join('')}
-              </optgroup>` : ''}
+          <span class="flow-target-lbl">绑定分组</span>
+          <select class="flow-target-select" data-ep-target-select="${esc(fep.id)}" title="为当前端口选择节点分组，失败时自动回落至组内其他可用节点">
+            ${groups.map(g => `<option value="group:${esc(g.id)}" ${fep.group_id === g.id ? 'selected' : ''}>${esc(g.name)}（${groupCountById[g.id] || 0} 节点${g.strategy === 'fastest' ? ' · 自动最快' : ''}）</option>`).join('')}
           </select>
         </div>
       </div>`;
 
-    const headSummary = isGroupBound
-      ? `${fep.listen}:${fep.port} · ${protoLabel(fep.protocol)} · 分组「${focused.group_name}」（${boundIds.length} 节点 · 按组内排序自动路由）`
-      : `${fep.listen}:${fep.port} · ${protoLabel(fep.protocol)} · 已绑定 ${boundIds.length} 个节点`;
+    const headSummary = `${fep.listen}:${fep.port} · ${protoLabel(fep.protocol)} · 分组「${focused.group_name || '默认分组'}」（${boundIds.length} 节点 · ${strategyText}）`;
 
     document.getElementById('flowHead').innerHTML = `
       <div class="flow-head-title">
@@ -3173,6 +3275,7 @@ function renderPorts() {
               <span>${esc(ep.name)}</span>
               ${isFlowing ? `<span class="pill-badge ok mono">${esc(fmtLiveFlowBadge(epFlow || { flowing: true }))}</span>` : ''}
               ${item.group_name ? `<span class="pill-badge group-badge">分组 · ${esc(item.group_name)}</span>` : ''}
+              ${item.group_strategy === 'fastest' ? `<span class="pill-badge ok" title="该分组已开启按真实延迟自动切换最快节点">自动最快</span>` : ''}
               ${ep.auth?.enabled ? `<span class="pill-badge ok">${esc(t('ports.authOn'))}</span>` : ''}
               ${item.all_down ? `<span class="pill-badge down">${esc(t('ports.allDown'))}</span>` : ''}
               ${ep.enabled && item.listen_unavailable ? `<span class="pill-badge warn" title="监听地址尚未出现在本机网卡上（例如 Docker 网桥还没创建），地址出现后会自动开始监听">等待监听</span>` : ''}
@@ -3248,10 +3351,7 @@ function syncPortsBatchUI() {
   if (selEl) {
     const hadOpts = selEl.options.length > 0;
     const prevVal = selEl.value;
-    const opts = [
-      ...groups.map(g => `<option value="${esc(g.id)}">分组：${esc(g.name)}</option>`),
-      `<option value="__manual__">取消分组绑定（转为手动队列）</option>`
-    ];
+    const opts = groups.map(g => `<option value="${esc(g.id)}">分组：${esc(g.name)}</option>`);
     selEl.innerHTML = opts.join('');
     if (hadOpts && Array.from(selEl.options).some(o => o.value === prevVal)) {
       selEl.value = prevVal;
@@ -3482,13 +3582,9 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
   const hostPort = (n.server && n.server.includes(':') && !n.server.startsWith('['))
     ? `[${n.server}]:${n.port}`
     : `${n.server}:${n.port}`;
-  const subMeta = [
-    hostPort,
-    n.sni && n.sni !== n.server ? `SNI:${n.sni}` : ''
-  ].filter(Boolean).join(' · ');
+  const subMeta = hostPort;
   const subTooltip = [
     hostPort,
-    n.sni ? `SNI:${n.sni}` : '',
     n.fingerprint ? `指纹:${n.fingerprint}` : '',
     n.insecure ? '跳过证书校验' : '',
     errNotes
@@ -3527,20 +3623,19 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
       </div>
       <div class="row-trailing">
         <div class="latency-group mono">
-          <button type="button" class="lat-pill clickable ${realCls}" data-probe-node="${esc(n.id)}" data-probe-mode="real" title="点击单独测试真实代理延迟${h.last_error ? '（上次错误：' + h.last_error + '）' : ''}">
+          <button type="button" class="lat-pill clickable ${realCls}" data-probe-node="${esc(n.id)}" data-probe-mode="real" title="${esc('点击单独测试真实代理延迟' + (h.last_error ? '（上次错误：' + h.last_error + '）' : ''))}">
             <span class="lat-k">真实</span>${esc(realText)}
           </button>
-          <button type="button" class="lat-pill clickable ${tcpCls}" data-probe-node="${esc(n.id)}" data-probe-mode="tcp" title="点击单独测试直连 TCP Ping 延迟${h.tcp_ping_error ? '（上次错误：' + h.tcp_ping_error + '）' : ''}">
+          <button type="button" class="lat-pill clickable ${tcpCls}" data-probe-node="${esc(n.id)}" data-probe-mode="tcp" title="${esc('点击单独测试直连 TCP Ping 延迟' + (h.tcp_ping_error ? '（上次错误：' + h.tcp_ping_error + '）' : ''))}">
             <span class="lat-k">TCP</span>${esc(tcpText)}
           </button>
-          <button type="button" class="lat-pill clickable ${spdCls}" data-probe-node="${esc(n.id)}" data-probe-mode="speed" title="点击单独测试真实下载速度${h.speed_error ? '（上次错误：' + h.speed_error + '）' : ''}">
+          <button type="button" class="lat-pill clickable ${spdCls}" data-probe-node="${esc(n.id)}" data-probe-mode="speed" title="${esc('点击单独测试真实下载速度' + (h.speed_error ? '（上次错误：' + h.speed_error + '）' : ''))}">
             <span class="lat-k">速度</span>${esc(spdText)}
           </button>
         </div>
         <button type="button" class="ghost-text" data-probe-node="${esc(n.id)}" data-probe-mode="all" ${testingAll ? 'disabled' : ''} title="依次测试真实延迟、TCP Ping 与真实速度">${testingAll ? '全测中…' : esc(t('nodes.probeAll'))}</button>
-        <button type="button" class="ghost-text" data-uri-node="${esc(n.id)}" title="复制完整 anytls:// 节点分享链接（可直接导入到其他设备）">${esc(t('nodes.copyUri'))}</button>
+        <button type="button" class="ghost-text" data-share-node="${esc(n.id)}" title="打开二维码与完整 anytls:// 分享链接">${esc(t('nodes.share'))}</button>
         <button type="button" class="ghost-text" data-edit-node="${esc(n.id)}">${esc(t('action.edit'))}</button>
-        <button type="button" class="ghost-text danger" data-del-node="${esc(n.id)}">${esc(t('action.delete'))}</button>
       </div>
     </div>`;
 }
@@ -3767,8 +3862,16 @@ function attachNodesCrossGroupDrag(rootEl) {
         nextPayload.push({ id: rowEl.dataset.nodeId, group_id: gid });
       });
     });
-
+    // Preserve any nodes currently in the 5-second undo-delete window so drag-reorder still succeeds.
     const curNodes = (status && status.nodes) || [];
+    if (pendingNodeDeletes.size > 0) {
+      const included = new Set(nextPayload.map(x => x.id));
+      curNodes.forEach(nr => {
+        if (pendingNodeDeletes.has(nr.node.id) && !included.has(nr.node.id)) {
+          nextPayload.push({ id: nr.node.id, group_id: nr.node.group_id || '' });
+        }
+      });
+    }
     if (nextPayload.length !== curNodes.length) {
       await refresh();
       return;
@@ -3863,10 +3966,7 @@ function syncNodesBatchUI() {
   if (selEl) {
     const hadOpts = selEl.options.length > 0;
     const prevVal = selEl.value;
-    const opts = [
-      ...groups.map(g => `<option value="${esc(g.id)}">分组：${esc(g.name)}</option>`),
-      `<option value="">未分组（移出分组）</option>`
-    ];
+    const opts = groups.map(g => `<option value="${esc(g.id)}">分组：${esc(g.name)}</option>`);
     selEl.innerHTML = opts.join('');
     if (hadOpts && Array.from(selEl.options).some(o => o.value === prevVal)) {
       selEl.value = prevVal;
@@ -3904,7 +4004,7 @@ function syncNodesBatchUI() {
 function renderNodes() {
   if (isDraggingUI) return;
   const wrap = document.getElementById('nodesList');
-  const list = status.nodes || [];
+  const list = (status.nodes || []).filter(nr => !pendingNodeDeletes.has(nr.node.id));
   const groups = status.groups || [];
   const eps = status.endpoints || [];
   const prog = status.probe_progress || {};
@@ -3957,15 +4057,15 @@ function renderNodes() {
   }
 
   const groupIdSet = new Set(groups.map(g => g.id));
+  const defaultGid = (groups.find(g => g.is_default || g.id === 'grp-default') || groups[0] || {}).id || '';
   const membersByGroup = {};
   groups.forEach(g => { membersByGroup[g.id] = []; });
-  const ungrouped = [];
   list.forEach(nr => {
     const gid = nr.node.group_id || '';
     if (gid && groupIdSet.has(gid)) {
       membersByGroup[gid].push(nr);
-    } else {
-      ungrouped.push(nr);
+    } else if (defaultGid && membersByGroup[defaultGid]) {
+      membersByGroup[defaultGid].push(nr);
     }
   });
 
@@ -3974,9 +4074,11 @@ function renderNodes() {
     const members = membersByGroup[g.id] || [];
     const onlineCnt = members.filter(nr => nr.health.status === 'healthy').length;
     const collapsed = collapsedNodeGroups.has(g.id);
+    const isDefaultGroup = !!(g.is_default || g.id === 'grp-default');
+    const isFastest = g.strategy === 'fastest';
     const boundPortBadges = eps
       .filter(e => e.endpoint.group_id === g.id)
-      .map(e => `<span class="pill-badge ok mono" title="端口 ${esc(e.endpoint.name)} 已直接绑定该分组">绑定 :${e.endpoint.port}</span>`)
+      .map(e => `<span class="pill-badge ok mono" title="端口 ${esc(e.endpoint.name)} 已绑定该分组">绑定 :${e.endpoint.port}</span>`)
       .join('');
     const rowsHtml = members.length
       ? members.map((nr, idx) => renderNodeRowHtml(nr, eps, prog, idx, true)).join('')
@@ -3991,13 +4093,15 @@ function renderNodes() {
               <span class="node-group-chev">${CHEVRON_SVG}</span>
               <span class="node-group-name">${esc(g.name)}</span>
             </button>
+            ${isDefaultGroup ? `<span class="pill-badge">默认</span>` : ''}
+            ${isFastest ? `<span class="pill-badge ok" title="按组内节点真实延迟实时自动切换最快节点">自动最快</span>` : ''}
             <span class="pill-badge mono">${members.length} 节点</span>
             ${members.length > 0 ? `<span class="pill-badge ${onlineCnt > 0 ? 'ok' : ''} mono">${onlineCnt}/${members.length} 在线</span>` : ''}
             ${boundPortBadges}
           </div>
           <div class="node-group-head-right">
             <button type="button" class="ghost-text small" data-edit-group="${esc(g.id)}">编辑分组</button>
-            <button type="button" class="ghost-text small danger" data-del-group="${esc(g.id)}">删除</button>
+            ${(!isDefaultGroup && groups.length > 1) ? `<button type="button" class="ghost-text small danger" data-del-group="${esc(g.id)}">删除</button>` : ''}
           </div>
         </div>
         <div class="node-group-body">
@@ -4008,32 +4112,7 @@ function renderNodes() {
       </div>`;
   }).join('');
 
-  const ungroupedCollapsed = collapsedNodeGroups.has('__ungrouped__');
-  const ungroupedHtml = `
-    <div class="surface node-group-card is-ungrouped ${ungrouped.length === 0 ? 'is-ungrouped-hidden' : ''} ${ungroupedCollapsed ? 'is-collapsed' : ''}" data-group-id="">
-      <div class="node-group-head">
-        <div class="node-group-head-left">
-          ${nodesSelectMode ? `<span class="node-group-check-wrap" data-stop-prop="1"><input type="checkbox" class="batch-check" data-group-check="__ungrouped__" title="全选 / 取消全选未分组节点" aria-label="选择全部未分组节点" /></span>` : ''}
-          <button type="button" class="node-group-toggle" data-toggle-group="__ungrouped__" aria-expanded="${ungroupedCollapsed ? 'false' : 'true'}">
-            <span class="node-group-chev">${CHEVRON_SVG}</span>
-            <span class="node-group-name">未分组</span>
-          </button>
-          <span class="pill-badge mono">${ungrouped.length} 节点</span>
-          <span class="small muted">长按节点可归入上方分组或调整顺序</span>
-        </div>
-      </div>
-      <div class="node-group-body">
-        <div class="node-group-body-inner">
-          <div class="group-list node-drop-list" data-drop-group="">
-            ${ungrouped.length
-              ? ungrouped.map(nr => renderNodeRowHtml(nr, eps, prog, -1, true)).join('')
-              : `<div class="node-group-empty">拖动节点到此处移出分组</div>`}
-          </div>
-        </div>
-      </div>
-    </div>`;
-
-  wrap.innerHTML = `<div class="node-groups-sortable" id="nodeGroupsSortable">${groupsHtml}</div>${ungroupedHtml}`;
+  wrap.innerHTML = `<div class="node-groups-sortable" id="nodeGroupsSortable">${groupsHtml}</div>`;
 
   const groupsSortEl = document.getElementById('nodeGroupsSortable');
   if (groupsSortEl) {
@@ -4277,7 +4356,19 @@ function renderRouting() {
     btn.classList.toggle('active', btn.dataset.mode === rt.mode);
   });
   document.getElementById('routeModeSub').textContent = t('routing.sub.' + rt.mode);
+  const ipv6Mode = rt.ipv6_mode || 'reject';
+  document.querySelectorAll('#ipv6ModeSeg .seg-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.ipv6 === ipv6Mode);
+  });
+  const ipv6Sub = document.getElementById('ipv6ModeSub');
+  if (ipv6Sub) {
+    ipv6Sub.textContent = ipv6Mode === 'allow'
+      ? '允许 IPv6 流量按当前 DNS 解析策略路由（需本机或上游节点支持 IPv6）'
+      : '立即拒绝公网 IPv6 目标并返回空 AAAA 响应，避免无 IPv6 环境下连接超时（开启局域网直连时保留私有 IPv6）';
+  }
   setSwitch(document.getElementById('bypassPrivateChk'), !!rt.bypass_private);
+  setSwitch(document.getElementById('blockAdsChk'), !!rt.block_ads);
+  setSwitch(document.getElementById('blockUdp443Chk'), !!rt.block_udp_443);
 
   const blAct = rt.blacklist_action || 'proxy';
   document.getElementById('blacklistActionSel').value = blAct;
@@ -4322,13 +4413,14 @@ function renderSystem() {
     )
   );
 
-  document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / 3 套`;
+  const rulesTotal = us.rules_total || 8;
+  document.getElementById('sysRulesCount').textContent = `${(us.rules_installed || []).length} / ${rulesTotal} 套`;
   setSw('rulesAutoChk', !!uc.rules_auto_update);
   setVal('rulesIntervalNum', uc.rules_interval_hours || 24);
   const rulesTimeText = fmtDateTime(us.rules_updated_at || us.rules_checked_at);
   document.getElementById('rulesMetaLine').textContent = us.rules_error || (
     rulesTimeText !== '—' ? `最近检查：${rulesTimeText}` : (
-      (us.rules_installed || []).length >= 3 ? '内置规则 · 接入节点后自动更新' : '—'
+      (us.rules_installed || []).length >= rulesTotal ? '内置规则 · 接入节点后自动更新' : '—'
     )
   );
 
@@ -4728,11 +4820,132 @@ async function copyText(str, opts = {}) {
   return false;
 }
 
+// ============================================================
+// 5-Second Undoable Node Delete (deferred DELETE /api/nodes/{id})
+// ============================================================
+const UNDO_DELETE_MS = 5000;
+const pendingNodeDeletes = new Map();
+let activeUndoNodeId = '';
+let undoTickTimer = null;
+
+function updateUndoDeleteBar() {
+  const bar = document.getElementById('undoDeleteBar');
+  if (!bar) return;
+  if (!pendingNodeDeletes.size) {
+    bar.classList.add('hidden');
+    activeUndoNodeId = '';
+    if (undoTickTimer) {
+      clearInterval(undoTickTimer);
+      undoTickTimer = null;
+    }
+    return;
+  }
+  if (!pendingNodeDeletes.has(activeUndoNodeId)) {
+    const keys = Array.from(pendingNodeDeletes.keys());
+    activeUndoNodeId = keys[keys.length - 1];
+  }
+  const entry = pendingNodeDeletes.get(activeUndoNodeId);
+  const remainMS = Math.max(0, entry.deadline - Date.now());
+  const remainSec = Math.max(1, Math.ceil(remainMS / 1000));
+  const pct = Math.max(0, Math.min(100, (remainMS / UNDO_DELETE_MS) * 100));
+
+  const extra = pendingNodeDeletes.size > 1 ? `（另有 ${pendingNodeDeletes.size - 1} 个待删）` : '';
+  const txtEl = document.getElementById('undoDeleteText');
+  const cntEl = document.getElementById('undoDeleteCountdown');
+  const fillEl = document.getElementById('undoDeleteFill');
+  if (txtEl) txtEl.textContent = `已删除节点「${entry.node.name || entry.node.id}」${extra}`;
+  if (cntEl) cntEl.textContent = `${remainSec}s`;
+  if (fillEl) fillEl.style.width = `${pct.toFixed(1)}%`;
+  bar.classList.remove('hidden');
+}
+
+async function commitPendingDelete(nodeId) {
+  const entry = pendingNodeDeletes.get(nodeId);
+  if (!entry) return;
+  clearTimeout(entry.timerId);
+  pendingNodeDeletes.delete(nodeId);
+  updateUndoDeleteBar();
+  try {
+    await api('DELETE', `/api/nodes/${encodeURIComponent(nodeId)}`);
+    await refresh();
+  } catch (err) {
+    toast(err.message || '删除节点失败');
+    await refresh();
+  }
+}
+
+function scheduleDeleteNodeWithUndo(node) {
+  if (!node || !node.id) return;
+  const nodeId = node.id;
+  if (pendingNodeDeletes.has(nodeId)) return;
+
+  const deadline = Date.now() + UNDO_DELETE_MS;
+  const timerId = setTimeout(() => {
+    commitPendingDelete(nodeId);
+  }, UNDO_DELETE_MS);
+
+  pendingNodeDeletes.set(nodeId, { node, deadline, timerId });
+  activeUndoNodeId = nodeId;
+  selectedNodeIds.delete(nodeId);
+  renderNodes();
+  updateUndoDeleteBar();
+  if (!undoTickTimer) {
+    undoTickTimer = setInterval(updateUndoDeleteBar, 100);
+  }
+}
+
+function undoLatestPendingDelete() {
+  if (!pendingNodeDeletes.size) return;
+  const targetId = pendingNodeDeletes.has(activeUndoNodeId)
+    ? activeUndoNodeId
+    : Array.from(pendingNodeDeletes.keys()).pop();
+  const entry = pendingNodeDeletes.get(targetId);
+  if (!entry) return;
+  clearTimeout(entry.timerId);
+  pendingNodeDeletes.delete(targetId);
+  updateUndoDeleteBar();
+  renderNodes();
+  toast(`已撤回删除「${entry.node.name || entry.node.id}」`);
+}
+
+document.getElementById('undoDeleteBtn')?.addEventListener('click', () => undoLatestPendingDelete());
+window.addEventListener('pagehide', () => {
+  if (!pendingNodeDeletes.size) return;
+  const headers = {};
+  if (apiToken) headers.Authorization = `Bearer ${apiToken}`;
+  for (const [nodeId, entry] of pendingNodeDeletes.entries()) {
+    clearTimeout(entry.timerId);
+    try {
+      fetch(`/api/nodes/${encodeURIComponent(nodeId)}`, {
+        method: 'DELETE',
+        headers,
+        credentials: 'same-origin',
+        keepalive: true
+      });
+    } catch {}
+  }
+  pendingNodeDeletes.clear();
+});
+
 function showShareLinkModal(title, uri) {
-  openModal(title || '节点分享链接', `
-    <div class="stack-sm">
-      <div class="small muted">可直接在另一台电脑的 HS-PRX「节点 → 导入链接 / 订阅」中粘贴导入该完整分享链接：</div>
-      <textarea id="shareLinkBox" class="code-area mono" rows="4" readonly>${esc(uri)}</textarea>
+  let qrHtml = '';
+  let qrErr = '';
+  try {
+    if (window.HSPRXQR && typeof window.HSPRXQR.toSvg === 'function') {
+      qrHtml = window.HSPRXQR.toSvg(uri, { size: 220, margin: 4 });
+    }
+  } catch (err) {
+    qrHtml = '';
+    qrErr = (err && err.message) ? err.message : '链接过长，无法生成二维码';
+  }
+  openModal(title || '分享节点', `
+    <div class="stack-sm share-modal-wrap">
+      ${qrHtml ? `
+        <div class="share-qr-stage">
+          <div class="share-qr-card">${qrHtml}</div>
+          <div class="small muted">使用其他设备扫描二维码，或直接点击下方链接复制导入</div>
+        </div>` : `<div class="small muted">${esc(qrErr ? `${qrErr}，请直接点击下方链接复制导入：` : '可直接在其他设备的 HS-PRX「节点 → 导入链接 / 订阅」中粘贴导入：')}</div>`}
+      <div class="share-uri-box mono" id="shareLinkBox" role="button" tabindex="0" title="点击即可复制完整分享链接">${esc(uri)}</div>
       <div class="modal-foot">
         <button type="button" class="btn sm" onclick="closeModal()">关闭</button>
         <button type="button" class="btn sm primary" id="shareLinkCopyBtn">复制完整链接</button>
@@ -4740,14 +4953,21 @@ function showShareLinkModal(title, uri) {
     </div>`);
   const box = document.getElementById('shareLinkBox');
   const btn = document.getElementById('shareLinkCopyBtn');
+  const doCopy = async (closeAfter = false) => {
+    const ok = await copyText(uri, { toastMsg: '已复制完整节点分享链接' });
+    if (ok && closeAfter) closeModal();
+  };
   if (box) {
-    setTimeout(() => { box.focus(); box.select(); }, 30);
+    box.addEventListener('click', () => doCopy(false));
+    box.addEventListener('keydown', e => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        doCopy(false);
+      }
+    });
   }
   if (btn) {
-    btn.addEventListener('click', async () => {
-      const ok = await copyText(uri, { toastMsg: '已复制完整节点分享链接' });
-      if (ok) closeModal();
-    });
+    btn.addEventListener('click', () => doCopy(true));
   }
 }
 
@@ -5012,12 +5232,28 @@ function showGroupModal(group) {
       </div>`;
   }).join('');
 
+  const initialStrategy = (isEdit && group.strategy === 'fastest') ? 'fastest' : 'order';
+
   openModal(isEdit ? `编辑分组 · ${group.name}` : '新建节点分组', `
     <form id="groupForm" class="stack-sm">
       <label class="field">
         <span>分组名称</span>
         <input type="text" name="name" id="groupNameInput" value="${esc(isEdit ? group.name : '')}" placeholder="例如：US、日本、香港主力" required />
       </label>
+      <div class="field">
+        <div class="modal-section-head">
+          <span>节点路由策略</span>
+          <div class="seg" id="groupStrategySeg">
+            <button type="button" class="seg-btn ${initialStrategy === 'order' ? 'active' : ''}" data-group-strategy="order">按顺序故障转移</button>
+            <button type="button" class="seg-btn ${initialStrategy === 'fastest' ? 'active' : ''}" data-group-strategy="fastest">自动切换最快节点</button>
+          </div>
+        </div>
+        <div class="modal-section-tip" id="groupStrategyTip">
+          ${initialStrategy === 'fastest'
+            ? '定期比较组内在线节点的真实代理延迟，当更快的节点延迟优势达到 30ms 以上时自动平滑切换（故障时立即回落）。'
+            : '按下方节点顺序依次使用主节点，主节点异常时自动故障转移到下一个可用节点。'}
+        </div>
+      </div>
       ${nodes.length ? `
       <div class="field">
         <div class="modal-section-head">
@@ -5032,6 +5268,23 @@ function showGroupModal(group) {
         <button type="submit" class="btn sm primary">${isEdit ? '保存分组' : '创建分组'}</button>
       </div>
     </form>`);
+
+  let chosenStrategy = initialStrategy;
+  const strategySeg = document.getElementById('groupStrategySeg');
+  const strategyTip = document.getElementById('groupStrategyTip');
+  if (strategySeg) {
+    strategySeg.addEventListener('click', e => {
+      const btn = e.target.closest('[data-group-strategy]');
+      if (!btn) return;
+      chosenStrategy = btn.dataset.groupStrategy === 'fastest' ? 'fastest' : 'order';
+      strategySeg.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+      if (strategyTip) {
+        strategyTip.textContent = chosenStrategy === 'fastest'
+          ? '定期比较组内在线节点的真实代理延迟，当更快的节点延迟优势达到 30ms 以上时自动平滑切换（故障时立即回落）。'
+          : '按下方节点顺序依次使用主节点，主节点异常时自动故障转移到下一个可用节点。';
+      }
+    });
+  }
 
   const sortEl = document.getElementById('groupNodesSortable');
   const syncBadges = () => {
@@ -5113,10 +5366,10 @@ function showGroupModal(group) {
     }
     try {
       if (isEdit) {
-        await api('PUT', `/api/groups/${encodeURIComponent(group.id)}`, { name, node_ids: ordered });
+        await api('PUT', `/api/groups/${encodeURIComponent(group.id)}`, { name, strategy: chosenStrategy, node_ids: ordered });
         toast(`已保存分组「${name}」`);
       } else {
-        await api('POST', '/api/groups', { name, node_ids: ordered });
+        await api('POST', '/api/groups', { name, strategy: chosenStrategy, node_ids: ordered });
         toast(`已创建分组「${name}」`);
       }
       closeModal();
@@ -5133,7 +5386,7 @@ function confirmDeleteGroup(groupId) {
   if (!g) return;
   openModal(`删除分组 · ${g.name}`, `
     <div class="stack-sm">
-      <div class="small muted">确认删除分组「<b>${esc(g.name)}</b>」？组内节点不会被删除，将自动移回「未分组」；已直接绑定该分组的代理端口将自动转为绑定这些节点，不会中断当前连接。</div>
+      <div class="small muted">确认删除分组「<b>${esc(g.name)}</b>」？组内节点不会被删除，将自动移入「默认分组」；绑定该分组的代理端口也会自动切回「默认分组」，并平滑重载配置。</div>
       <div class="modal-foot">
         <button type="button" class="btn sm" onclick="closeModal()">取消</button>
         <button type="button" class="btn sm danger-outline" id="confirmDelGroupBtn">确认删除</button>
@@ -5166,78 +5419,42 @@ function jumpToGroup(groupId) {
 
 function showEndpointModal(ep) {
   const isEdit = !!ep;
+  const nodes = status.nodes || [];
+  const groups = status.groups || [];
+  const defaultGid = (groups.find(g => g.is_default || g.id === 'grp-default') || groups[0] || {}).id || '';
   const data = ep || {
     name: '',
     protocol: 'mixed',
     listen: '127.0.0.1',
     port: 23334,
     auth: { enabled: false, username: '', password: '' },
-    group_id: '',
-    node_ids: [],
+    group_id: defaultGid,
     enabled: true
   };
-  const nodes = status.nodes || [];
-  const groups = status.groups || [];
-  const nodeById = {};
-  nodes.forEach(nr => { nodeById[nr.node.id] = nr; });
 
-  const initialBindMode = data.group_id ? 'group' : 'nodes';
-  const initialSelectedGroup = data.group_id || (groups[0] ? groups[0].id : '');
-
-  // Order nodes: currently bound nodes in exact priority order first, followed by unbound nodes.
-  const boundSet = new Set(data.node_ids || []);
-  const orderedNodes = [];
-  (data.node_ids || []).forEach(id => {
-    if (nodeById[id]) orderedNodes.push(nodeById[id]);
-  });
-  nodes.forEach(nr => {
-    if (!boundSet.has(nr.node.id)) orderedNodes.push(nr);
-  });
-
-  const nodeSortableRows = orderedNodes.map(nr => {
-    const chk = boundSet.has(nr.node.id);
-    const ms = nr.health.latency_ms || 0;
-    const latText = ms > 0 ? `${ms}ms` : '';
-    return `
-      <div class="sortable-item ${chk ? '' : 'is-unchecked'}" data-sort-id="${esc(nr.node.id)}">
-        <div class="sortable-item-left">
-          <span class="drag-handle" title="上下拖动调整节点优先级">${DRAG_HANDLE_SVG}</span>
-          <span class="rank-badge mono" data-rank-badge>—</span>
-          ${nodeFlagHtml(nr.health, 'sm', nr.node.country_code)}
-          <div class="sortable-item-meta">
-            <span class="sortable-item-name">${esc(nr.node.name)}</span>
-            <span class="sortable-item-sub mono">${esc(latText || `${nr.node.server}:${nr.node.port}`)}</span>
-          </div>
-        </div>
-        <div class="sortable-item-right">
-          <div class="order-btns">
-            <button type="button" class="order-mini-btn" data-move-item="up" title="上移">↑</button>
-            <button type="button" class="order-mini-btn" data-move-item="down" title="下移">↓</button>
-          </div>
-          <label class="switch ${chk ? 'is-on' : ''}">
-            <input type="checkbox" name="node_ids" value="${esc(nr.node.id)}" ${chk ? 'checked' : ''} />
-            <span class="switch-track"></span>
-          </label>
-        </div>
-      </div>`;
-  }).join('');
+  const initialSelectedGroup = (data.group_id && groups.some(g => g.id === data.group_id))
+    ? data.group_id
+    : defaultGid;
 
   const groupOptionsHtml = groups.length ? groups.map(g => {
     const members = nodes.filter(nr => nr.node.group_id === g.id);
     const isSel = initialSelectedGroup === g.id;
+    const isFastest = g.strategy === 'fastest';
     const previewHtml = members.length
       ? members.slice(0, 6).map((nr, i) => {
           const mcc = normalizeCountryCodeClient(nr.health.country_code || nr.node.country_code);
           const mf = (mcc || nr.health.country_flag) ? countryFlagHtml(mcc, nr.health.country_flag, 'xs') : '';
           return `<span class="ep-group-node-chip"><span class="mono">#${i + 1}</span>${mf} ${esc(nr.node.name)}</span>`;
         }).join('') + (members.length > 6 ? `<span class="small muted">+${members.length - 6}</span>` : '')
-      : `<span class="small muted">分组内暂无节点</span>`;
+      : `<span class="small muted">分组内暂无节点，可在「节点」页添加或拖入</span>`;
     return `
       <label class="ep-group-option ${isSel ? 'is-selected' : ''}" data-ep-group-opt="${esc(g.id)}">
         <div class="ep-group-option-head">
           <span class="ep-group-option-title">
             <input type="radio" name="group_id" value="${esc(g.id)}" ${isSel ? 'checked' : ''} />
             <span>${esc(g.name)}</span>
+            ${g.is_default || g.id === 'grp-default' ? '<span class="pill-badge">默认</span>' : ''}
+            ${isFastest ? '<span class="pill-badge ok">自动最快</span>' : ''}
           </span>
           <span class="pill-badge mono">${members.length} 节点</span>
         </div>
@@ -5303,24 +5520,10 @@ function showEndpointModal(ep) {
 
       <div class="field">
         <div class="modal-section-head">
-          <span>代理路由方式</span>
-          <div class="seg" id="epBindModeSeg">
-            <button type="button" class="seg-btn ${initialBindMode === 'nodes' ? 'active' : ''}" data-bind-mode="nodes">指定节点</button>
-            <button type="button" class="seg-btn ${initialBindMode === 'group' ? 'active' : ''}" data-bind-mode="group">指定分组</button>
-          </div>
+          <span>绑定节点分组</span>
+          <span class="modal-section-tip">主节点故障时自动回落至组内其他可用节点</span>
         </div>
-        <div id="epBindNodesPane" class="${initialBindMode === 'nodes' ? '' : 'hidden'}">
-          ${nodes.length ? `
-            <div class="modal-section-head" style="margin-top:4px;">
-              <span class="modal-section-tip">按优先级顺序自动故障转移</span>
-              <span class="modal-section-tip">上下拖动 ⋮⋮ 调整节点顺序</span>
-            </div>
-            <div class="sortable-list" id="epNodesSortable">${nodeSortableRows}</div>` : `<div class="empty" style="padding:14px;">暂无节点</div>`}
-        </div>
-        <div id="epBindGroupPane" class="${initialBindMode === 'group' ? '' : 'hidden'}">
-          <div class="modal-section-tip" style="margin:2px 0 6px;">指定分组后，端口将始终跟随该分组内的节点排序自动路由与故障转移</div>
-          <div class="ep-group-picker" id="epGroupPicker">${groupOptionsHtml}</div>
-        </div>
+        <div class="ep-group-picker" id="epGroupPicker">${groupOptionsHtml}</div>
       </div>
 
       ${showPortsOrder ? `
@@ -5341,20 +5544,6 @@ function showEndpointModal(ep) {
     document.getElementById('epAuthFields').classList.toggle('hidden', !e.target.checked);
   });
 
-  let bindMode = initialBindMode;
-  const bindSegEl = document.getElementById('epBindModeSeg');
-  const bindNodesPane = document.getElementById('epBindNodesPane');
-  const bindGroupPane = document.getElementById('epBindGroupPane');
-  if (bindSegEl) {
-    bindSegEl.addEventListener('click', e => {
-      const btn = e.target.closest('[data-bind-mode]');
-      if (!btn) return;
-      bindMode = btn.dataset.bindMode;
-      bindSegEl.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
-      bindNodesPane.classList.toggle('hidden', bindMode !== 'nodes');
-      bindGroupPane.classList.toggle('hidden', bindMode !== 'group');
-    });
-  }
   const groupPickerEl = document.getElementById('epGroupPicker');
   if (groupPickerEl) {
     groupPickerEl.addEventListener('change', () => {
@@ -5362,51 +5551,6 @@ function showEndpointModal(ep) {
         const r = opt.querySelector('input[type="radio"]');
         opt.classList.toggle('is-selected', !!(r && r.checked));
       });
-    });
-  }
-
-  // Wire node priority drag-sort + live rank badge updates
-  const nodesSortEl = document.getElementById('epNodesSortable');
-  const syncNodeBadges = () => {
-    if (!nodesSortEl) return;
-    let rank = 0;
-    const rows = Array.from(nodesSortEl.querySelectorAll('.sortable-item'));
-    rows.forEach((row, idx) => {
-      const inp = row.querySelector('input[name="node_ids"]');
-      const checked = !!(inp && inp.checked);
-      row.classList.toggle('is-unchecked', !checked);
-      const badge = row.querySelector('[data-rank-badge]');
-      if (badge) {
-        if (checked) {
-          rank++;
-          badge.textContent = rank === 1 ? '#1 主' : `#${rank}`;
-          badge.classList.toggle('is-primary', rank === 1);
-        } else {
-          badge.textContent = '未选';
-          badge.classList.remove('is-primary');
-        }
-      }
-      const upBtn = row.querySelector('[data-move-item="up"]');
-      const dnBtn = row.querySelector('[data-move-item="down"]');
-      if (upBtn) upBtn.disabled = idx === 0;
-      if (dnBtn) dnBtn.disabled = idx === rows.length - 1;
-    });
-  };
-  if (nodesSortEl) {
-    syncNodeBadges();
-    attachVerticalDragSort(nodesSortEl, '.sortable-item', syncNodeBadges);
-    nodesSortEl.addEventListener('change', syncNodeBadges);
-    nodesSortEl.addEventListener('click', e => {
-      const mv = e.target.closest('[data-move-item]');
-      if (!mv) return;
-      const item = mv.closest('.sortable-item');
-      if (!item) return;
-      if (mv.dataset.moveItem === 'up' && item.previousElementSibling) {
-        item.previousElementSibling.before(item);
-      } else if (mv.dataset.moveItem === 'down' && item.nextElementSibling) {
-        item.nextElementSibling.after(item);
-      }
-      syncNodeBadges();
     });
   }
 
@@ -5445,19 +5589,10 @@ function showEndpointModal(ep) {
     e.preventDefault();
     const fd = new FormData(e.target);
 
-    let chosenGroupID = '';
-    const ordered = [];
-    if (bindMode === 'group') {
-      chosenGroupID = String(fd.get('group_id') || '').trim();
-      if (!chosenGroupID) {
-        toast('请先选择一个节点分组，或切换回「指定节点」模式');
-        return;
-      }
-    } else if (nodesSortEl) {
-      nodesSortEl.querySelectorAll('.sortable-item').forEach(row => {
-        const inp = row.querySelector('input[name="node_ids"]');
-        if (inp && inp.checked) ordered.push(inp.value);
-      });
+    const chosenGroupID = String(fd.get('group_id') || defaultGid || '').trim();
+    if (!chosenGroupID) {
+      toast('请先选择一个节点分组');
+      return;
     }
 
     const payload = {
@@ -5472,7 +5607,7 @@ function showEndpointModal(ep) {
         password: fd.get('auth_pass') || ''
       },
       group_id: chosenGroupID,
-      node_ids: chosenGroupID ? [] : ordered
+      node_ids: []
     };
     try {
       if (isEdit) {
@@ -5497,9 +5632,11 @@ function showEndpointModal(ep) {
 
 function showNodeModal(node) {
   const isEdit = !!node;
+  const groups = status.groups || [];
+  const defaultGid = (groups.find(g => g.is_default || g.id === 'grp-default') || groups[0] || {}).id || '';
   const data = node || {
     name: '',
-    group_id: '',
+    group_id: defaultGid,
     country_code: '',
     server: '',
     port: 443,
@@ -5510,8 +5647,7 @@ function showNodeModal(node) {
     fingerprint: '',
     enabled: true
   };
-  const eps = status.endpoints || [];
-  const groups = status.groups || [];
+  const selectedGid = (data.group_id && groups.some(g => g.id === data.group_id)) ? data.group_id : defaultGid;
 
   openModal(isEdit ? t('modal.editNode') : t('modal.addNode'), `
     <form id="nodeForm" class="stack-sm">
@@ -5524,8 +5660,7 @@ function showNodeModal(node) {
         <label><span>${esc(t('form.fp'))}</span><input type="text" name="fingerprint" class="mono" value="${esc(data.fingerprint || '')}" placeholder="chrome" /></label>
         <label><span>所属分组</span>
           <select name="group_id">
-            <option value="" ${!data.group_id ? 'selected' : ''}>未分组</option>
-            ${groups.map(g => `<option value="${esc(g.id)}" ${data.group_id === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}
+            ${groups.map(g => `<option value="${esc(g.id)}" ${selectedGid === g.id ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}
           </select>
         </label>
         <label><span>国家代码（留空自动识别）</span><input type="text" name="country_code" class="mono" maxlength="2" value="${esc(data.country_code || '')}" placeholder="如 US / HK / JP" /></label>
@@ -5540,18 +5675,24 @@ function showNodeModal(node) {
           <span>启用节点（停用后不参与端口路由与健康检测）</span>
           <label class="switch ${data.enabled ? 'is-on' : ''}"><input type="checkbox" name="enabled" ${data.enabled ? 'checked' : ''} /><span class="switch-track"></span></label>
         </div>` : ''}
-      ${!isEdit && eps.length ? `
-        <label class="field"><span>${esc(t('form.bindTarget'))}</span>
-          <select name="bind_endpoint_id">
-            ${eps.map(e => `<option value="${esc(e.endpoint.id)}">${esc(e.endpoint.name)} (:${e.endpoint.port})</option>`).join('')}
-            <option value="">${esc(t('form.none'))}</option>
-          </select>
-        </label>` : ''}
-      <div class="modal-foot">
-        <button type="button" class="btn sm" onclick="closeModal()">${esc(t('action.cancel'))}</button>
-        <button type="submit" class="btn sm primary">${esc(t('action.save'))}</button>
+      <div class="modal-foot ${isEdit ? 'modal-foot-split' : ''}">
+        ${isEdit ? `<button type="button" class="btn sm danger-outline" id="nodeModalDeleteBtn">删除节点</button>` : ''}
+        <div class="modal-foot-right">
+          <button type="button" class="btn sm" onclick="closeModal()">${esc(t('action.cancel'))}</button>
+          <button type="submit" class="btn sm primary">${esc(t('action.save'))}</button>
+        </div>
       </div>
     </form>`);
+
+  if (isEdit) {
+    const delBtn = document.getElementById('nodeModalDeleteBtn');
+    if (delBtn) {
+      delBtn.addEventListener('click', () => {
+        closeModal();
+        scheduleDeleteNodeWithUndo(node);
+      });
+    }
+  }
 
   document.getElementById('nodeForm').addEventListener('submit', async e => {
     e.preventDefault();
@@ -5559,7 +5700,7 @@ function showNodeModal(node) {
     const alpn = (fd.get('alpn') || '').split(',').map(s => s.trim()).filter(Boolean);
     const payload = {
       name: (fd.get('name') || '').trim(),
-      group_id: (fd.get('group_id') || '').trim(),
+      group_id: (fd.get('group_id') || defaultGid || '').trim(),
       country_code: (fd.get('country_code') || '').trim().toUpperCase(),
       server: fd.get('server').trim(),
       port: Number(fd.get('port')),
@@ -5573,7 +5714,6 @@ function showNodeModal(node) {
       min_idle_session: data.min_idle_session || 0,
       enabled: isEdit ? fd.get('enabled') === 'on' : true
     };
-    if (!isEdit) payload.bind_endpoint_id = fd.get('bind_endpoint_id') || '';
     try {
       if (isEdit) {
         await api('PUT', `/api/nodes/${encodeURIComponent(node.id)}`, payload);
@@ -5590,8 +5730,8 @@ function showNodeModal(node) {
 }
 
 function showImportModal() {
-  const eps = status.endpoints || [];
   const groups = status.groups || [];
+  const defaultGid = (groups.find(g => g.is_default || g.id === 'grp-default') || groups[0] || {}).id || '';
   openModal(t('modal.importNode'), `
     <form id="importForm" class="stack-sm">
       <label class="field">
@@ -5599,17 +5739,9 @@ function showImportModal() {
         <textarea name="input" class="code-area" style="min-height:150px;" required placeholder="anytls://密码@服务器:443/?sni=域名#香港-01"></textarea>
       </label>
       ${groups.length ? `
-        <label class="field"><span>导入后归入分组（可选）</span>
+        <label class="field"><span>导入后归入分组</span>
           <select name="group_id">
-            <option value="">暂不分组</option>
-            ${groups.map(g => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('')}
-          </select>
-        </label>` : ''}
-      ${eps.length ? `
-        <label class="field"><span>${esc(t('form.bindTarget'))}</span>
-          <select name="bind_endpoint_id">
-            ${eps.map(e => `<option value="${esc(e.endpoint.id)}">${esc(e.endpoint.name)} (:${e.endpoint.port})</option>`).join('')}
-            <option value="">${esc(t('form.none'))}</option>
+            ${groups.map(g => `<option value="${esc(g.id)}" ${g.id === defaultGid ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}
           </select>
         </label>` : ''}
       <div class="modal-foot">
@@ -5624,8 +5756,7 @@ function showImportModal() {
     try {
       const res = await api('POST', '/api/nodes/import', {
         input: fd.get('input'),
-        group_id: fd.get('group_id') || '',
-        bind_endpoint_id: fd.get('bind_endpoint_id') || ''
+        group_id: fd.get('group_id') || defaultGid || ''
       });
       closeModal();
       toast(`已成功导入 ${res.count} 个节点`);
@@ -5663,7 +5794,61 @@ document.getElementById('popRefreshBtn').addEventListener('click', async e => {
 
 document.getElementById('popOpenWinBtn').addEventListener('click', () => openStandaloneWindow(''));
 document.getElementById('popSettingsBtn').addEventListener('click', () => openStandaloneWindow('system'));
-document.getElementById('popHeatCard').addEventListener('click', () => openStandaloneWindow('stats'));
+document.getElementById('popHeatCard').addEventListener('click', e => {
+  if (popOrganizeMode) return;
+  if (e.target.closest('#popUsageRangePills')) return;
+  openStandaloneWindow('stats');
+});
+document.getElementById('popUsageRangePills')?.addEventListener('click', e => {
+  e.stopPropagation();
+  const btn = e.target.closest('[data-pop-days]');
+  if (!btn) return;
+  const days = Number(btn.dataset.popDays);
+  if (days === 7 || days === 14 || days === 30) {
+    saveDesktopConfig({ popover_usage_days: days }, { silentToast: true });
+  }
+});
+document.getElementById('popOrganizeBtn')?.addEventListener('click', () => {
+  popOrganizeMode = !popOrganizeMode;
+  if (status) applyPopoverLayout(normalizePopoverPrefs(status.desktop));
+  if (!popOrganizeMode) {
+    requestAnimationFrame(() => drawPopFlowLines(true));
+  }
+});
+document.getElementById('popOrganizeResetBtn')?.addEventListener('click', () => {
+  saveDesktopConfig({
+    popover_show_switch: true,
+    popover_show_routing: true,
+    popover_order: [...DEFAULT_POPOVER_ORDER],
+    popover_hidden: []
+  }, { toastMsg: '已恢复状态卡默认布局' });
+});
+document.getElementById('popBlocks')?.addEventListener('change', e => {
+  const visChk = e.target.closest('input[data-pop-vis]');
+  if (visChk) {
+    const id = visChk.dataset.popVis;
+    const prefs = normalizePopoverPrefs(status && status.desktop);
+    if (visChk.checked) prefs.hiddenSet.delete(id);
+    else prefs.hiddenSet.add(id);
+    saveDesktopConfig({ popover_hidden: Array.from(prefs.hiddenSet) }, { silentToast: true });
+    return;
+  }
+  if (e.target.id === 'popOrgSwitchChk') {
+    saveDesktopConfig({ popover_show_switch: e.target.checked }, { silentToast: true });
+    return;
+  }
+  if (e.target.id === 'popOrgRoutingChk') {
+    saveDesktopConfig({ popover_show_routing: e.target.checked }, { silentToast: true });
+  }
+});
+(() => {
+  const popBlocksEl = document.getElementById('popBlocks');
+  if (!popBlocksEl) return;
+  attachVerticalDragSort(popBlocksEl, '.pop-block[data-sort-id]', async orderedIds => {
+    await saveDesktopConfig({ popover_order: orderedIds }, { silentToast: true });
+    requestAnimationFrame(() => drawPopFlowLines(true));
+  }, '.pop-org-drag');
+})();
 document.getElementById('popOpenStatsBtn').addEventListener('click', () => openStandaloneWindow('stats'));
 document.getElementById('popOpenNodesBtn').addEventListener('click', () => openStandaloneWindow('nodes'));
 document.getElementById('popOpenFlowBtn').addEventListener('click', () => openStandaloneWindow('ports'));
@@ -5672,7 +5857,8 @@ document.getElementById('popFlowCard').addEventListener('click', e => {
   if (epBtn) {
     const epId = epBtn.dataset.popFlowEp;
     const card = document.querySelector(`#popPortsWrap .pop-port-card[data-pop-port-card="${CSS.escape(epId)}"]`);
-    if (card) {
+    const portsBlockHidden = !card || !!card.closest('.pop-block.hidden');
+    if (card && !portsBlockHidden) {
       expandedPopPorts.add(epId);
       card.classList.add('is-expanded');
       const head = card.querySelector('[data-pop-toggle-ep]');
@@ -5775,17 +5961,22 @@ document.getElementById('navTabs').addEventListener('click', e => {
 
 document.getElementById('themeBtn').addEventListener('click', toggleTheme);
 
-async function saveDesktopConfig(partial) {
-  const cur = (status && status.desktop) || { popover_mode: true, hide_dock_icon: true, hide_menu_bar_icon: false, hide_status_bar: false };
-  const next = { ...cur, ...partial };
-  if (next.hide_menu_bar_icon) {
-    next.hide_dock_icon = false;
-    next.popover_mode = false;
+async function saveDesktopConfig(partial, opts = {}) {
+  const payload = { ...partial };
+  if (payload.hide_menu_bar_icon) {
+    payload.hide_dock_icon = false;
+    payload.popover_mode = false;
+  }
+  if (status && status.desktop) {
+    status.desktop = { ...status.desktop, ...payload };
+    if (IS_POPOVER) applyPopoverLayout(normalizePopoverPrefs(status.desktop));
   }
   try {
-    await api('PUT', '/api/desktop', next);
+    await api('PUT', '/api/desktop', payload);
     await refresh();
-    toast('窗口与状态栏设置已生效');
+    if (!opts.silentToast) {
+      toast(opts.toastMsg || '窗口与状态栏设置已生效');
+    }
   } catch (err) {
     toast(err.message);
     await refresh();
@@ -5807,6 +5998,20 @@ document.getElementById('deskHideMenuBarChk').addEventListener('change', e => {
 });
 document.getElementById('deskHideStatusBarChk').addEventListener('change', e => {
   saveDesktopConfig({ hide_status_bar: e.target.checked });
+});
+document.getElementById('deskPopShowSwitchChk')?.addEventListener('change', e => {
+  saveDesktopConfig({ popover_show_switch: e.target.checked });
+});
+document.getElementById('deskPopShowRoutingChk')?.addEventListener('change', e => {
+  saveDesktopConfig({ popover_show_routing: e.target.checked });
+});
+document.getElementById('deskPopUsageDaysSeg')?.addEventListener('click', e => {
+  const btn = e.target.closest('[data-desk-days]');
+  if (!btn) return;
+  const days = Number(btn.dataset.deskDays);
+  if (days === 7 || days === 14 || days === 30) {
+    saveDesktopConfig({ popover_usage_days: days });
+  }
 });
 
 document.getElementById('routeQuickSeg').addEventListener('click', e => {
@@ -6103,18 +6308,42 @@ document.getElementById('addNodeFootBtn').addEventListener('click', () => showNo
 document.getElementById('importNodeBtn').addEventListener('click', () => showImportModal());
 document.getElementById('importNodeFootBtn').addEventListener('click', () => showImportModal());
 
-async function probeRealAllAction(btnEl) {
+function getExpandedGroupNodeIds() {
+  const list = ((status && status.nodes) || []).filter(nr => !pendingNodeDeletes.has(nr.node.id));
+  const groups = (status && status.groups) || [];
+  if (!list.length) return [];
+  if (!groups.length) {
+    return list.filter(nr => nr.node.enabled).map(nr => nr.node.id);
+  }
+  const expandedGroupIds = new Set(groups.filter(g => !collapsedNodeGroups.has(g.id)).map(g => g.id));
+  if (expandedGroupIds.size === 0) return [];
+  const defaultGid = (groups.find(g => g.is_default || g.id === 'grp-default') || groups[0] || {}).id || '';
+  return list
+    .filter(nr => nr.node.enabled && expandedGroupIds.has(nr.node.group_id || defaultGid))
+    .map(nr => nr.node.id);
+}
+
+async function probeRealAction(btnEl, nodeIds = null) {
   if (btnEl) btnEl.classList.add('is-spinning');
-  toast('正在检测全部节点真实延迟…');
+  const isScoped = Array.isArray(nodeIds);
+  if (isScoped && nodeIds.length === 0) {
+    if (btnEl) btnEl.classList.remove('is-spinning');
+    toast('当前没有展开的分组或展开分组内暂无启用节点，请先展开需要测试的分组');
+    return;
+  }
+  toast(isScoped ? `正在检测展开分组内 ${nodeIds.length} 个节点的真实延迟…` : '正在检测全部节点真实延迟…');
   try {
-    await api('POST', '/api/nodes/probe', { mode: 'real' });
+    const payload = isScoped ? { mode: 'real', node_ids: nodeIds } : { mode: 'real' };
+    await api('POST', '/api/nodes/probe', payload);
     await refresh();
     if (isHostOffline(status)) {
       toast(status.host_network.message || '当前本机未连接网络，恢复联网后将自动重测');
     } else {
       const list = (status && status.nodes) || [];
-      const okCount = list.filter(x => x.health.status === 'healthy').length;
-      toast(`真实延迟检测完成：${okCount}/${list.length} 个节点在线`);
+      const idSet = isScoped ? new Set(nodeIds) : null;
+      const targetList = idSet ? list.filter(x => idSet.has(x.node.id)) : list;
+      const okCount = targetList.filter(x => x.health.status === 'healthy').length;
+      toast(`真实延迟检测完成：${okCount}/${targetList.length} 个节点在线`);
     }
   } catch (err) {
     toast(err.message);
@@ -6123,22 +6352,27 @@ async function probeRealAllAction(btnEl) {
   }
 }
 
-document.getElementById('topProbeBtn').addEventListener('click', e => probeRealAllAction(e.currentTarget));
-document.getElementById('portsProbeBtn').addEventListener('click', () => probeRealAllAction(null));
-document.getElementById('criticalProbeBtn').addEventListener('click', () => probeRealAllAction(null));
-document.getElementById('offlineProbeBtn')?.addEventListener('click', () => probeRealAllAction(null));
+document.getElementById('topProbeBtn').addEventListener('click', e => probeRealAction(e.currentTarget, null));
+document.getElementById('portsProbeBtn').addEventListener('click', () => probeRealAction(null, null));
+document.getElementById('criticalProbeBtn').addEventListener('click', () => probeRealAction(null, null));
+document.getElementById('offlineProbeBtn')?.addEventListener('click', () => probeRealAction(null, null));
 
-// 节点页批量四模式测速（真实延迟 / TCP Ping / 真实速度 / 自动逐一全测）
-document.getElementById('nodesProbeRealBtn').addEventListener('click', () => probeRealAllAction(null));
+// 节点页批量四模式测速（默认仅测试当前已展开分组的节点）
+document.getElementById('nodesProbeRealBtn').addEventListener('click', () => probeRealAction(null, getExpandedGroupNodeIds()));
 
 document.getElementById('nodesProbeTcpBtn').addEventListener('click', async e => {
+  const ids = getExpandedGroupNodeIds();
+  if (!ids.length) {
+    toast('当前没有展开的分组或展开分组内暂无启用节点，请先展开需要测试的分组');
+    return;
+  }
   const btn = e.currentTarget;
   btn.disabled = true;
-  toast('正在检测全部节点 TCP Ping 延迟…');
+  toast(`正在检测展开分组内 ${ids.length} 个节点的 TCP Ping 延迟…`);
   try {
-    await api('POST', '/api/nodes/probe', { mode: 'tcp' });
+    await api('POST', '/api/nodes/probe', { mode: 'tcp', node_ids: ids });
     await refresh();
-    toast('全部节点 TCP Ping 检测完成');
+    toast(`展开分组 TCP Ping 检测完成（${ids.length} 个节点）`);
   } catch (err) {
     toast(err.message);
   } finally {
@@ -6147,9 +6381,14 @@ document.getElementById('nodesProbeTcpBtn').addEventListener('click', async e =>
 });
 
 document.getElementById('nodesProbeSpeedBtn').addEventListener('click', async () => {
+  const ids = getExpandedGroupNodeIds();
+  if (!ids.length) {
+    toast('当前没有展开的分组或展开分组内暂无启用节点，请先展开需要测试的分组');
+    return;
+  }
   try {
-    await api('POST', '/api/nodes/probe', { mode: 'speed', async: true });
-    toast('已启动顺序测速：将逐一测试每个节点的真实下载速度');
+    await api('POST', '/api/nodes/probe', { mode: 'speed', node_ids: ids, async: true });
+    toast(`已启动顺序测速：将逐一测试展开分组内 ${ids.length} 个节点的真实下载速度`);
     await refresh();
   } catch (err) {
     toast(err.message);
@@ -6157,9 +6396,14 @@ document.getElementById('nodesProbeSpeedBtn').addEventListener('click', async ()
 });
 
 document.getElementById('nodesProbeAllBtn').addEventListener('click', async () => {
+  const ids = getExpandedGroupNodeIds();
+  if (!ids.length) {
+    toast('当前没有展开的分组或展开分组内暂无启用节点，请先展开需要测试的分组');
+    return;
+  }
   try {
-    await api('POST', '/api/nodes/probe', { mode: 'all', async: true });
-    toast('已启动自动逐一全测：按节点顺序依次测真实延迟 → TCP Ping → 真实速度');
+    await api('POST', '/api/nodes/probe', { mode: 'all', node_ids: ids, async: true });
+    toast(`已启动逐一全测：按顺序测试展开分组内 ${ids.length} 个节点（真实延迟 → TCP Ping → 真实速度）`);
     await refresh();
   } catch (err) {
     toast(err.message);
@@ -6336,45 +6580,21 @@ document.getElementById('flowCard').addEventListener('click', async e => {
 
 document.getElementById('flowCard').addEventListener('change', async e => {
   const targetSel = e.target.closest('[data-ep-target-select]');
-  if (targetSel) {
-    const item = status.endpoints.find(x => x.endpoint.id === targetSel.dataset.epTargetSelect);
-    if (!item) return;
-    const val = targetSel.value || '';
-    const ep = { ...item.endpoint };
-    if (val.startsWith('group:')) {
-      ep.group_id = val.slice('group:'.length);
-      ep.node_ids = [];
-    } else {
-      ep.group_id = '';
-      ep.node_ids = [...(item.effective_node_ids || item.endpoint.node_ids || [])];
-    }
-    try {
-      await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
-      if (ep.group_id) {
-        const gObj = (status.groups || []).find(g => g.id === ep.group_id);
-        toast(`端口「${ep.name}」已绑定分组「${gObj ? gObj.name : ep.group_id}」，将按组内排序自动路由`);
-      } else {
-        toast(`端口「${ep.name}」已切换为指定节点模式`);
-      }
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-      await refresh();
-    }
-    return;
-  }
-
-  const sel = e.target.closest('[data-bind-select]');
-  if (!sel || !sel.value) return;
-  const item = status.endpoints.find(x => x.endpoint.id === sel.dataset.bindSelect);
+  if (!targetSel) return;
+  const item = status.endpoints.find(x => x.endpoint.id === targetSel.dataset.epTargetSelect);
   if (!item) return;
-  const ep = { ...item.endpoint, group_id: '', node_ids: [...(item.endpoint.node_ids || []), sel.value] };
+  const val = targetSel.value || '';
+  if (!val.startsWith('group:')) return;
+  const ep = { ...item.endpoint, group_id: val.slice('group:'.length), node_ids: [] };
   try {
     await api('PUT', `/api/endpoints/${encodeURIComponent(ep.id)}`, ep);
+    const gObj = (status.groups || []).find(g => g.id === ep.group_id);
+    toast(`端口「${ep.name}」已绑定分组「${gObj ? gObj.name : ep.group_id}」`);
+    await refresh();
   } catch (err) {
     toast(err.message);
+    await refresh();
   }
-  await refresh();
 });
 
 // 代理端口列表交互（支持多选批量绑定分组/排序/删除 + 长按排序防误触）
@@ -6423,8 +6643,11 @@ document.getElementById('portsBatchBindBtn').addEventListener('click', async e =
   const ids = Array.from(selectedPortIds);
   if (!ids.length) return;
   const selEl = document.getElementById('portsBatchGroupSelect');
-  const rawVal = selEl ? selEl.value : '';
-  const targetGroupId = rawVal === '__manual__' ? '' : rawVal;
+  const targetGroupId = selEl ? selEl.value : '';
+  if (!targetGroupId) {
+    toast('请先选择要绑定的分组');
+    return;
+  }
   const btn = e.currentTarget;
   btn.disabled = true;
   try {
@@ -6432,11 +6655,7 @@ document.getElementById('portsBatchBindBtn').addEventListener('click', async e =
       endpoint_ids: ids,
       group_id: targetGroupId
     });
-    if (targetGroupId) {
-      toast(`已将 ${res.count || ids.length} 个代理端口绑定至分组「${res.group_name || targetGroupId}」`);
-    } else {
-      toast(`已将 ${res.count || ids.length} 个代理端口切换为手动指定节点模式`);
-    }
+    toast(`已将 ${res.count || ids.length} 个代理端口绑定至分组「${res.group_name || targetGroupId}」`);
     selectedPortIds.clear();
     lastSelectedPortId = '';
     await refresh();
@@ -6763,71 +6982,22 @@ document.getElementById('nodesList').addEventListener('click', async e => {
     return;
   }
 
-  const uriBtn = e.target.closest('[data-uri-node]');
-  if (uriBtn) {
+  const shareBtn = e.target.closest('[data-share-node]');
+  if (shareBtn) {
     e.stopPropagation();
-    const nodeId = uriBtn.dataset.uriNode;
+    const nodeId = shareBtn.dataset.shareNode;
     const nr = (status && status.nodes || []).find(x => x.node.id === nodeId);
     const nodeName = nr ? nr.node.name : '节点';
-    const uriPromise = api('GET', `/api/nodes/${encodeURIComponent(nodeId)}/uri`)
-      .then(res => String((res && res.uri) || '').trim());
-
-    // In external Safari/Chrome browsers (without native macOS bridge), bind ClipboardItem synchronously
-    // to preserve transient user gesture across the async API request.
-    let clipboardWritePromise = null;
-    if (!HAS_NATIVE_BRIDGE && navigator.clipboard && typeof navigator.clipboard.write === 'function' && typeof ClipboardItem !== 'undefined') {
-      try {
-        clipboardWritePromise = navigator.clipboard.write([
-          new ClipboardItem({
-            'text/plain': uriPromise.then(uri => {
-              if (!uri || !uri.startsWith('anytls://')) {
-                throw new Error('未获取到有效的 anytls:// 分享链接');
-              }
-              return new Blob([uri], { type: 'text/plain' });
-            })
-          })
-        ]);
-      } catch {
-        clipboardWritePromise = null;
-      }
-    }
-
     try {
-      const uri = await uriPromise;
+      const res = await api('GET', `/api/nodes/${encodeURIComponent(nodeId)}/uri`);
+      const uri = String((res && res.uri) || '').trim();
       if (!uri || !uri.startsWith('anytls://')) {
         throw new Error('未获取到有效的 anytls:// 分享链接');
       }
-      let copied = false;
-      if (clipboardWritePromise) {
-        try {
-          await clipboardWritePromise;
-          copied = true;
-        } catch {
-          copied = false;
-        }
-      }
-      if (!copied) {
-        copied = await copyText(uri, { silent: true, warnOnFail: false });
-      }
-      if (copied) {
-        toast(`已复制完整节点分享链接（${nodeName}）`);
-      } else {
-        showShareLinkModal(`节点分享链接 · ${nodeName}`, uri);
-      }
+      showShareLinkModal(`分享节点 · ${nodeName}`, uri);
     } catch (err) {
-      toast(err.message || '复制分享链接失败');
+      toast(err.message || '获取节点分享信息失败');
     }
-    return;
-  }
-  const delBtn = e.target.closest('[data-del-node]');
-  if (delBtn) {
-    try {
-      await api('DELETE', `/api/nodes/${encodeURIComponent(delBtn.dataset.delNode)}`);
-      toast('已删除节点');
-    } catch (err) {
-      toast(err.message);
-    }
-    await refresh();
     return;
   }
   if (nodesSelectMode) {
@@ -6868,16 +7038,28 @@ document.getElementById('blacklistActionSeg').addEventListener('click', async e 
     updateRuleCounts();
   });
 });
+document.getElementById('ipv6ModeSeg')?.addEventListener('click', async e => {
+  const btn = e.target.closest('.seg-btn[data-ipv6]');
+  if (!btn) return;
+  document.querySelectorAll('#ipv6ModeSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+  await saveRouting();
+});
 document.getElementById('bypassPrivateChk').addEventListener('change', saveRouting);
+document.getElementById('blockAdsChk')?.addEventListener('change', saveRouting);
+document.getElementById('blockUdp443Chk')?.addEventListener('change', saveRouting);
 document.getElementById('saveRoutingBtn').addEventListener('click', saveRouting);
 
 async function saveRouting() {
   const modeBtn = document.querySelector('#routeModeSeg .seg-btn.active');
+  const ipv6Btn = document.querySelector('#ipv6ModeSeg .seg-btn.active');
   const splitLines = id => document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
   try {
     await api('PUT', '/api/routing', {
       mode: modeBtn ? modeBtn.dataset.mode : 'bypass_cn',
+      ipv6_mode: ipv6Btn ? ipv6Btn.dataset.ipv6 : 'reject',
       bypass_private: document.getElementById('bypassPrivateChk').checked,
+      block_ads: !!document.getElementById('blockAdsChk')?.checked,
+      block_udp_443: !!document.getElementById('blockUdp443Chk')?.checked,
       blacklist_action: document.getElementById('blacklistActionSel').value,
       whitelist: splitLines('whitelistArea'),
       blacklist: splitLines('blacklistArea'),

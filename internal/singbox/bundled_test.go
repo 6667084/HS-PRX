@@ -149,8 +149,9 @@ func TestSeedBundledRulesPreservesExistingAndHealsCorrupted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SeedBundledRules: %v", err)
 	}
-	if len(seeded) != 2 {
-		t.Fatalf("expected 2 seeded rules (private + healed geoip), got %v", seeded)
+	wantSeeded := len(BundledRuleFilenames) - 1 // all bundled rules except preserved geosite-cn.srs (healed geoip-cn counts)
+	if len(seeded) != wantSeeded {
+		t.Fatalf("expected %d seeded rules (all missing + healed geoip), got %d: %v", wantSeeded, len(seeded), seeded)
 	}
 	gotCN, _ := os.ReadFile(filepath.Join(targetRules, "geosite-cn.srs"))
 	if !bytes.Equal(gotCN, customCN) {

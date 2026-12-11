@@ -220,17 +220,11 @@ func dockerNodeBinding(cfg config.Config, groupID, nodes string) (gid string, ni
 	if !ok && len(cfg.Endpoints) > 0 {
 		src, ok = cfg.Endpoints[0], true
 	}
-	if !ok {
-		return "", []string{}, "未绑定节点（请用 hs-prx port bind 绑定）"
-	}
-	if src.GroupID != "" {
+	if ok && src.GroupID != "" {
 		return src.GroupID, []string{}, fmt.Sprintf("沿用 %s（分组 %s）", src.ID, src.GroupID)
 	}
-	nids = append([]string{}, src.NodeIDs...)
-	if len(nids) == 0 {
-		return "", nids, fmt.Sprintf("沿用 %s（当前未绑定节点，请用 hs-prx port bind 绑定）", src.ID)
-	}
-	return "", nids, fmt.Sprintf("沿用 %s（%d 个节点）", src.ID, len(nids))
+	defGID := cfg.DefaultGroupID()
+	return defGID, []string{}, fmt.Sprintf("默认分组 %s", defGID)
 }
 
 // dockerUsage is the ready-to-paste guidance printed after the port is added.

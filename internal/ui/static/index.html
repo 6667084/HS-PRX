@@ -57,79 +57,138 @@
         <span id="popCriticalText"></span>
       </div>
 
-      <!-- 代理服务开关与分流模式 -->
-      <div class="surface pop-card">
-        <div class="pop-service-row">
-          <div class="pop-service-main">
-            <div class="pop-service-title">AnyTLS 代理网关</div>
-            <div class="pop-service-sub mono" id="popServiceSub">—</div>
+      <div class="pop-blocks" id="popBlocks">
+        <!-- 代理服务开关与分流模式 -->
+        <div class="pop-block" data-pop-block="control" data-sort-id="control">
+          <div class="pop-org-bar">
+            <span class="drag-handle pop-org-drag" title="上下拖动调整模块排序">⋮⋮</span>
+            <span class="pop-org-title">代理开关与分流</span>
+            <label class="switch pop-org-switch" title="显示 / 隐藏该模块">
+              <input type="checkbox" data-pop-vis="control" checked />
+              <span class="switch-track"></span>
+            </label>
           </div>
-          <label class="switch" id="popCoreSwitchWrap" title="启动 / 停止代理内核">
-            <input type="checkbox" id="popCoreSwitch" />
-            <span class="switch-track"></span>
-          </label>
+          <div class="pop-org-subtoggles">
+            <label class="pop-org-chip"><input type="checkbox" id="popOrgSwitchChk" checked /><span>代理开关</span></label>
+            <label class="pop-org-chip"><input type="checkbox" id="popOrgRoutingChk" checked /><span>分流方式</span></label>
+            <span class="pop-org-tip">隐藏项可在托盘右键菜单操作</span>
+          </div>
+          <div class="surface pop-card" id="popControlCard">
+            <div class="pop-service-row" id="popServiceRow">
+              <div class="pop-service-main">
+                <div class="pop-service-title">AnyTLS 代理网关</div>
+                <div class="pop-service-sub mono" id="popServiceSub">—</div>
+              </div>
+              <label class="switch" id="popCoreSwitchWrap" title="启动 / 停止代理内核">
+                <input type="checkbox" id="popCoreSwitch" />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="pop-route-row" id="popRouteRow">
+              <span class="pop-route-lbl">分流</span>
+              <div class="route-seg pop-route-seg" id="popRouteSeg" role="radiogroup" aria-label="分流模式">
+                <button type="button" class="route-seg-btn" data-mode="bypass_cn" role="radio" aria-checked="false" title="中国大陆 / 局域网直连，其他走代理">
+                  <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="8" cy="8" r="6"/>
+                    <path d="M2.3 8h11.4M8 2a9.2 9.2 0 0 1 2.2 6A9.2 9.2 0 0 1 8 14a9.2 9.2 0 0 1-2.2-6A9.2 9.2 0 0 1 8 2Z"/>
+                  </svg>
+                  <span>绕过大陆</span>
+                </button>
+                <button type="button" class="route-seg-btn" data-mode="whitelist" role="radio" aria-checked="false" title="白名单与局域网直连，其余全部代理">
+                  <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 2.2 13 4.3v3.6c0 3-2.1 5.3-5 6.1-2.9-.8-5-3.1-5-6.1V4.3L8 2.2Z"/>
+                    <path d="m5.8 8 1.5 1.5L10.4 6.4"/>
+                  </svg>
+                  <span>白名单</span>
+                </button>
+                <button type="button" class="route-seg-btn" data-mode="blacklist" role="radio" aria-checked="false" title="命中黑名单按规则代理或拦截">
+                  <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.8"/>
+                    <path d="M4.2 11.8 11.8 4.2"/>
+                  </svg>
+                  <span>黑名单</span>
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="pop-route-row">
-          <span class="pop-route-lbl">分流</span>
-          <div class="route-seg pop-route-seg" id="popRouteSeg" role="radiogroup" aria-label="分流模式">
-            <button type="button" class="route-seg-btn" data-mode="bypass_cn" role="radio" aria-checked="false" title="中国大陆 / 局域网直连，其他走代理">
-              <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="8" cy="8" r="6"/>
-                <path d="M2.3 8h11.4M8 2a9.2 9.2 0 0 1 2.2 6A9.2 9.2 0 0 1 8 14a9.2 9.2 0 0 1-2.2-6A9.2 9.2 0 0 1 8 2Z"/>
-              </svg>
-              <span>绕过大陆</span>
-            </button>
-            <button type="button" class="route-seg-btn" data-mode="whitelist" role="radio" aria-checked="false" title="白名单与局域网直连，其余全部代理">
-              <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M8 2.2 13 4.3v3.6c0 3-2.1 5.3-5 6.1-2.9-.8-5-3.1-5-6.1V4.3L8 2.2Z"/>
-                <path d="m5.8 8 1.5 1.5L10.4 6.4"/>
-              </svg>
-              <span>白名单</span>
-            </button>
-            <button type="button" class="route-seg-btn" data-mode="blacklist" role="radio" aria-checked="false" title="命中黑名单按规则代理或拦截">
-              <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="8" cy="8" r="5.8"/>
-                <path d="M4.2 11.8 11.8 4.2"/>
-              </svg>
-              <span>黑名单</span>
-            </button>
+
+        <!-- 实时流量动效卡（参考 Magpie 状态卡路由视图：端口 → HS-PRX 枢纽 → 出口分组/节点） -->
+        <div class="pop-block" data-pop-block="flow" data-sort-id="flow">
+          <div class="pop-org-bar">
+            <span class="drag-handle pop-org-drag" title="上下拖动调整模块排序">⋮⋮</span>
+            <span class="pop-org-title">实时流量拓扑</span>
+            <label class="switch pop-org-switch" title="显示 / 隐藏该模块">
+              <input type="checkbox" data-pop-vis="flow" checked />
+              <span class="switch-track"></span>
+            </label>
           </div>
+          <div class="surface pop-card pop-flow-card" id="popFlowCard">
+            <div class="pop-flow-head">
+              <div class="pop-flow-summary">
+                <span class="dot" id="popFlowDot"></span>
+                <span class="pop-flow-summary-text" id="popFlowSummary">等待状态…</span>
+              </div>
+              <button type="button" class="pop-card-link pop-flow-open" id="popOpenFlowBtn" title="在新窗口打开完整实时流量拓扑">打开路由 ›</button>
+            </div>
+            <div class="pop-flow-stage" id="popFlowStage">
+              <svg class="pop-flow-svg" id="popFlowSvg" aria-hidden="true"></svg>
+              <div class="pop-flow-grid">
+                <div class="pop-flow-col pop-flow-left" id="popFlowLeft"></div>
+                <div class="pop-flow-col pop-flow-mid" id="popFlowMid"></div>
+                <div class="pop-flow-col pop-flow-right" id="popFlowRight"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 近期用量迷你热力图（支持 7天 / 14天 / 1个月 切换；点击直达主窗口「统计」） -->
+        <div class="pop-block" data-pop-block="usage" data-sort-id="usage">
+          <div class="pop-org-bar">
+            <span class="drag-handle pop-org-drag" title="上下拖动调整模块排序">⋮⋮</span>
+            <span class="pop-org-title">近期用量热力图</span>
+            <label class="switch pop-org-switch" title="显示 / 隐藏该模块">
+              <input type="checkbox" data-pop-vis="usage" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="surface pop-card pop-heat-card" id="popHeatCard" role="button" tabindex="0" title="点击在新窗口查看完整统计与近一年用量热力图">
+            <div class="pop-card-head">
+              <span class="pop-card-title" id="popHeatTitle">近 14 天用量</span>
+              <div class="pop-heat-head-right">
+                <div class="pop-range-pills" id="popUsageRangePills" role="radiogroup" aria-label="用量展示天数">
+                  <button type="button" class="pop-range-pill" data-pop-days="7" aria-checked="false">7天</button>
+                  <button type="button" class="pop-range-pill active" data-pop-days="14" aria-checked="true">14天</button>
+                  <button type="button" class="pop-range-pill" data-pop-days="30" aria-checked="false">1月</button>
+                </div>
+                <span class="pop-card-link" id="popHeatMeta">查看统计 ›</span>
+              </div>
+            </div>
+            <div class="pop-mini-heat" id="popMiniHeat"></div>
+          </div>
+        </div>
+
+        <!-- 代理端口与出口节点（默认折叠展示，点击展开；仅显示真实延迟） -->
+        <div class="pop-block" data-pop-block="ports" data-sort-id="ports">
+          <div class="pop-org-bar">
+            <span class="drag-handle pop-org-drag" title="上下拖动调整模块排序">⋮⋮</span>
+            <span class="pop-org-title">代理端口列表</span>
+            <label class="switch pop-org-switch" title="显示 / 隐藏该模块">
+              <input type="checkbox" data-pop-vis="ports" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="pop-section-head">
+            <span>代理端口</span>
+          </div>
+          <div class="pop-ports-wrap" id="popPortsWrap"></div>
         </div>
       </div>
 
-      <!-- 实时流量动效卡（参考 Magpie 状态卡路由视图：端口 → HS-PRX 枢纽 → 出口分组/节点） -->
-      <div class="surface pop-card pop-flow-card" id="popFlowCard">
-        <div class="pop-flow-head">
-          <div class="pop-flow-summary">
-            <span class="dot" id="popFlowDot"></span>
-            <span class="pop-flow-summary-text" id="popFlowSummary">等待状态…</span>
-          </div>
-          <button type="button" class="pop-card-link pop-flow-open" id="popOpenFlowBtn" title="在新窗口打开完整实时流量拓扑">打开路由 ›</button>
-        </div>
-        <div class="pop-flow-stage" id="popFlowStage">
-          <svg class="pop-flow-svg" id="popFlowSvg" aria-hidden="true"></svg>
-          <div class="pop-flow-grid">
-            <div class="pop-flow-col pop-flow-left" id="popFlowLeft"></div>
-            <div class="pop-flow-col pop-flow-mid" id="popFlowMid"></div>
-            <div class="pop-flow-col pop-flow-right" id="popFlowRight"></div>
-          </div>
-        </div>
+      <div class="pop-body-foot">
+        <button type="button" class="pop-organize-btn" id="popOrganizeBtn" title="调整状态卡模块排序或隐藏不需要的显示块">整理</button>
+        <button type="button" class="pop-organize-reset hidden" id="popOrganizeResetBtn" title="恢复默认模块顺序并全部显示">恢复默认</button>
       </div>
-
-      <!-- 近期用量迷你热力图（点击直达主窗口「统计」） -->
-      <div class="surface pop-card pop-heat-card" id="popHeatCard" role="button" tabindex="0" title="点击在新窗口查看完整统计与近一年用量热力图">
-        <div class="pop-card-head">
-          <span class="pop-card-title">近 14 天用量</span>
-          <span class="pop-card-link" id="popHeatMeta">查看统计 ›</span>
-        </div>
-        <div class="pop-mini-heat" id="popMiniHeat"></div>
-      </div>
-
-      <!-- 代理端口与出口节点（默认折叠展示，点击展开；仅显示真实延迟） -->
-      <div class="pop-section-head">
-        <span>代理端口</span>
-      </div>
-      <div class="pop-ports-wrap" id="popPortsWrap"></div>
     </div>
 
     <footer class="pop-footer">
@@ -312,13 +371,13 @@
 
         <div class="node-test-toolbar surface">
           <div class="node-test-group">
-            <button type="button" class="btn sm" id="nodesProbeRealBtn" title="并发测试全部节点的端到端真实代理延迟">测真实延迟</button>
-            <button type="button" class="btn sm" id="nodesProbeTcpBtn" title="并发测试全部节点的直连 TCP 握手延迟">测 TCP Ping</button>
-            <button type="button" class="btn sm" id="nodesProbeSpeedBtn" title="按顺序逐一测试全部节点的真实下载带宽（避免带宽互相抢占）">测真实速度</button>
-            <button type="button" class="btn sm primary" id="nodesProbeAllBtn" title="自动逐一为每个节点依次执行：真实延迟 → TCP Ping → 真实速度">自动逐一全测</button>
+            <button type="button" class="btn sm" id="nodesProbeRealBtn" title="并发测试当前已展开分组内节点的端到端真实代理延迟">测真实延迟</button>
+            <button type="button" class="btn sm" id="nodesProbeTcpBtn" title="并发测试当前已展开分组内节点的直连 TCP 握手延迟">测 TCP Ping</button>
+            <button type="button" class="btn sm" id="nodesProbeSpeedBtn" title="按顺序逐一测试当前已展开分组内节点的真实下载带宽（避免带宽互相抢占）">测真实速度</button>
+            <button type="button" class="btn sm primary" id="nodesProbeAllBtn" title="按顺序为当前已展开分组内每个节点依次执行：真实延迟 → TCP Ping → 真实速度">自动逐一全测</button>
             <button type="button" class="btn sm danger-outline hidden" id="nodesProbeCancelBtn">停止测试</button>
           </div>
-          <span class="small muted node-test-hint">长按行拖动排序或跨分组 · 点击「多选」可批量管理 · 点击指标胶囊可单项重测</span>
+          <span class="small muted node-test-hint">默认仅测试当前已展开的分组 · 长按行拖动排序或跨分组 · 点击指标胶囊可单项重测</span>
         </div>
 
         <div class="surface batch-toolbar top-gap-sm hidden" id="nodesBatchBar">
@@ -522,10 +581,43 @@
 
           <div class="group-row">
             <div class="row-main">
+              <div class="row-title">IPv6 流量处理</div>
+              <div class="row-sub" id="ipv6ModeSub">立即拒绝公网 IPv6 目标并返回空 AAAA 响应，避免无 IPv6 环境下连接超时（保留局域网私有 IPv6）</div>
+            </div>
+            <div class="seg" id="ipv6ModeSeg">
+              <button type="button" class="seg-btn" data-ipv6="reject">立即阻止（推荐）</button>
+              <button type="button" class="seg-btn" data-ipv6="allow">允许 IPv6</button>
+            </div>
+          </div>
+
+          <div class="group-row">
+            <div class="row-main">
               <div class="row-title">局域网与私有地址直连</div>
             </div>
             <label class="switch">
               <input type="checkbox" id="bypassPrivateChk" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="group-row">
+            <div class="row-main">
+              <div class="row-title">拦截常见广告域名</div>
+              <div class="row-sub">基于 geosite-category-ads-all 拦截广告与追踪域名（自定义白名单优先放行）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="blockAdsChk" />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="group-row">
+            <div class="row-main">
+              <div class="row-title">阻断 UDP 443（QUIC）</div>
+              <div class="row-sub">拒绝 UDP/443 流量以促使部分浏览器回退至 TCP/TLS（若依赖 UDP 443 服务请保持关闭）</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="blockUdp443Chk" />
               <span class="switch-track"></span>
             </label>
           </div>
@@ -625,6 +717,37 @@
                 <input type="checkbox" id="deskHideStatusBarChk" />
                 <span class="switch-track"></span>
               </label>
+            </div>
+            <div class="group-row compact" data-macos-popover-opt="1">
+              <div class="row-main">
+                <div class="row-title">状态卡显示代理开关</div>
+                <div class="row-sub">关闭后可在状态栏图标右键菜单中启停内核，避免误触</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="deskPopShowSwitchChk" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="group-row compact" data-macos-popover-opt="1">
+              <div class="row-main">
+                <div class="row-title">状态卡显示分流方式</div>
+                <div class="row-sub">关闭后可在状态栏图标右键菜单中切换分流模式，避免误触</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="deskPopShowRoutingChk" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+            <div class="group-row compact" data-macos-popover-opt="1">
+              <div class="row-main">
+                <div class="row-title">状态卡用量展示周期</div>
+                <div class="row-sub">也可在状态卡用量模块右上角随时切换</div>
+              </div>
+              <div class="seg" id="deskPopUsageDaysSeg">
+                <button type="button" class="seg-btn" data-desk-days="7">7 天</button>
+                <button type="button" class="seg-btn active" data-desk-days="14">14 天</button>
+                <button type="button" class="seg-btn" data-desk-days="30">1 个月</button>
+              </div>
             </div>
           </div>
 
@@ -1032,7 +1155,23 @@
     </div>
   </div>
 
+  <div class="undo-bar hidden" id="undoDeleteBar" role="status" aria-live="polite">
+    <div class="undo-bar-content">
+      <span class="undo-bar-text" id="undoDeleteText">已删除节点</span>
+      <span class="undo-bar-countdown mono" id="undoDeleteCountdown">5s</span>
+      <button type="button" class="undo-bar-btn" id="undoDeleteBtn" title="撤回删除">
+        <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M7 5L3 9l4 4"/>
+          <path d="M3 9h9a4.5 4.5 0 1 1 0 9H9"/>
+        </svg>
+        <span>撤回</span>
+      </button>
+    </div>
+    <div class="undo-bar-track"><div class="undo-bar-fill" id="undoDeleteFill"></div></div>
+  </div>
+
   <div class="toast hidden" id="toast"></div>
+  <script src="/qrcode.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

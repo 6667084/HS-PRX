@@ -32,7 +32,7 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx healthcheck` | 容器健康检查专用：检查本机 `GET /healthz`，健康时静默退出 `0`，否则输出原因并退出 `1` |
 | `hs-prx status [--json]` | 查看内核状态、端口激活节点、国旗与真实延迟、今日流量汇总、分流模式、窗口配置与更新状态 |
 | `hs-prx stats [reset] [--json]` | 查看流量统计、实时速率、近一年 52 周用量热力图与节点/端口排行（`reset` 清空统计） |
-| `hs-prx group <ls\|add\|rename\|assign\|reorder\|rm>` | 管理节点分组：创建/重命名/删除分组、设置分组内节点归类与排序、调整分组排列顺序。`group add <名称> [--nodes 节点1,节点2]` 可在创建时直接归入节点；`group assign <分组ID> --clear` 清空分组成员，节点列表解析为空时报错 |
+| `hs-prx group <ls\|add\|rename\|strategy\|assign\|reorder\|rm>` | 管理节点分组：创建/重命名/删除分组、设置分组路由策略（`order` 按顺序故障转移 / `fastest` 按真实延迟自动切换最快节点）、设置组内节点归类与排序、调整分组顺序。`group add <名称> [--strategy order\|fastest] [--nodes 节点1,节点2]` 可在创建时指定策略与节点；`group strategy <分组ID> <order\|fastest>` 切换策略；内置默认分组 `grp-default` 不可删除，删除其他分组时组内节点与绑定端口自动迁入默认分组 |
 | `hs-prx node ls [--json]` | 列出所有 AnyTLS 节点、所属分组、国旗、健康状态、真实延迟、TCP Ping 与真实下载速度 |
 | `hs-prx node add --name 香港 --server 主机 --port 443 --password <密码> [--group 分组ID] [--country HK] [--sni ...] [--alpn h2,http/1.1] [--fp 指纹] [--insecure] [--bind 端口ID]` | 手动添加 AnyTLS 节点（`--fp` 为 uTLS 指纹，`--bind` 同时绑定到端口）。注意 `--password` 会留在 shell 历史中，可把链接写进文件后用 `node import <文件>` 导入 |
 | `hs-prx node import <链接\|文件\|订阅URL> [--group 分组ID] [--bind ep-default]` | 导入 `anytls://` 链接、多行文本、Clash YAML 或在线订阅 |
@@ -47,8 +47,11 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx port use <端口ID> <节点ID>` | 手动热切端口当前激活节点 |
 | `hs-prx port reorder <端口1,端口2,...>` | 按指定顺序重排代理端口展示与配置顺序 |
 | `hs-prx port rm <端口ID>` | 删除代理端口 |
-| `hs-prx routing get [--json]` | 查看当前分流模式与白名单 / 黑名单 / 拦截规则 |
+| `hs-prx routing get [--json]` | 查看当前分流模式、IPv6 处理策略、广告/QUIC 拦截开关与白名单 / 黑名单 / 拦截规则 |
 | `hs-prx routing mode <bypass_cn\|whitelist\|blacklist>` | 切换分流模式 |
+| `hs-prx routing ipv6 <reject\|allow>` | 设置 IPv6 流量处理策略：`reject`（默认，公网 IPv6 立即拒连 + AAAA 返回空 NOERROR 避免超时）或 `allow` |
+| `hs-prx routing ads <on\|off>` | 开关广告与追踪域名拦截（`geosite-category-ads-all`，置于用户白名单之后，允许白名单覆盖误杀） |
+| `hs-prx routing udp443 <on\|off>` | 开关 UDP 443（QUIC / HTTP/3）拦截，回落至更稳定的 TCP/TLS 传输 |
 | `hs-prx routing add <whitelist\|blacklist\|block> <规则>` | 添加分流规则 |
 | `hs-prx routing rm <whitelist\|blacklist\|block> <规则>` | 删除分流规则 |
 | `hs-prx dns get\|set [--remote ...] [--fallbacks 列表] [--direct ...] [--strategy prefer_ipv4\|ipv4_only\|prefer_ipv6] [--hijack true\|false] [--resolve-ip true\|false] [--optimistic true\|false] [--auto-failover true\|false] [--cache-capacity 8192]` | 读写多厂商加密 DNS、解析策略、代理端口 DNS 劫持、IP 规则前是否先加密解析、乐观缓存（缓存上限 512–65536）与自动故障切换配置 |
@@ -106,26 +109,26 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `GET /api/config/export?scope=all\|nodes&format=json\|uris` | 导出配置备份：`all` 只支持 `json`，会清除 Web 密码哈希、令牌与对外域名；`nodes` 支持 `json` 或 `uris`（`anytls://` 链接列表） |
 | `POST /api/config/import` | 导入备份（`{"scope":"all\|nodes","mode":"merge\|replace","raw":"<文本>"}` 或用 `data` 传 JSON 对象），返回导入摘要与脱敏后的配置 |
 | `PUT /api/language` | 切换界面语言（`{"language":"zh\|en"}`） |
-| `GET /api/desktop` / `PUT /api/desktop` | 读写窗口与状态栏设置（`popover_mode`、`hide_dock_icon`、`hide_menu_bar_icon`、`hide_status_bar`） |
+| `GET /api/desktop` / `PUT /api/desktop` | 读写窗口与状态栏设置（`popover_mode`、`hide_dock_icon`、`hide_menu_bar_icon`、`hide_status_bar`、`popover_show_switch`、`popover_show_routing`、`popover_usage_days`（`7\|14\|30`）、`popover_order`、`popover_hidden`）；部分更新自动保留未传出的状态卡定制字段 |
 | `POST /api/desktop/power-network` | 供本地桌面客户端上报系统休眠/唤醒与网络路径切换事件（`sleep\|wake\|network_online\|network_offline`，外部 Web 拒绝访问） |
 | `GET /api/geo/countries` | 获取完整 ISO 3166-1 alpha-2 国家/地区代码目录（含国旗、中英文名与常用地区标识） |
-| `GET /api/groups` / `POST /api/groups` / `PUT /api/groups/{id}` / `DELETE /api/groups/{id}` | 节点分组增删改查（删除分组仅移回未分组并无缝保留端口路由） |
+| `GET /api/groups` / `POST /api/groups` / `PUT /api/groups/{id}` / `DELETE /api/groups/{id}` | 节点分组增删改查（含 `strategy`：`order\|fastest` 与 `is_default`）；内置默认分组 `grp-default` 受保护不可删除，删除其他分组时组内节点与绑定端口自动迁入默认分组 |
 | `POST /api/groups/reorder` | 原子调整节点分组排列顺序（`{"group_ids":["grp-2","grp-1"]}`） |
-| `GET /api/nodes` / `POST /api/nodes` / `PUT /api/nodes/{id}` / `DELETE /api/nodes/{id}` | 节点增删改查。新增节点时若同时绑定的端口跟随另一个分组（与节点所属分组不同），返回 400 并说明原因 |
+| `GET /api/nodes` / `POST /api/nodes` / `PUT /api/nodes/{id}` / `DELETE /api/nodes/{id}` | 节点增删改查。未指定分组时自动归入默认分组；新增节点时若同时绑定的端口跟随另一个分组（与节点所属分组不同），返回 400 并说明原因 |
 | `PUT /api/nodes/{id}/country` | 手动指定节点 2 位国家代码（`{"country_code":"US"}`）或传空串恢复自动识别（不中断内核） |
 | `POST /api/nodes/reorder` | 原子重排节点顺序及跨分组归类（`{"nodes":[{"id":"...","group_id":"..."}]}`） |
-| `POST /api/nodes/batch-delete` | 批量删除节点并从所有端口队列移除（`{"node_ids":["..."]}`） |
-| `POST /api/nodes/batch-move` | 批量移动节点到分组，`group_id` 为空表示移回未分组（`{"node_ids":["..."],"group_id":"..."}`） |
+| `POST /api/nodes/batch-delete` | 批量删除节点（`{"node_ids":["..."]}`） |
+| `POST /api/nodes/batch-move` | 批量移动节点到分组，`group_id` 为空时自动移入默认分组（`{"node_ids":["..."],"group_id":"..."}`） |
 | `GET /api/nodes/{id}/uri` | 导出指定节点的标准 `anytls://` 分享链接 |
-| `POST /api/nodes/import` | 批量导入节点或在线订阅（`{"input":"...","bind_endpoint_id":"..."}`）；绑定端口与分组冲突时同样返回 400 |
-| `POST /api/nodes/probe` / `POST /api/nodes/probe/cancel` | 触发指定模式测速（`{"node_id":"...","mode":"real\|tcp\|speed\|all","async":true}`）或取消批量测速 |
-| `GET /api/stats` / `POST /api/stats/reset` | 查询完整流量统计报告（52 周用量热力图、实时速率曲线、24 小时柱状分布、节点与端口排行）或清空统计 |
-| `GET /api/endpoints` / `POST /api/endpoints` / `PUT /api/endpoints/{id}` / `DELETE /api/endpoints/{id}` | 代理端口增删改查 |
+| `POST /api/nodes/import` | 批量导入节点或在线订阅（`{"input":"...","group_id":"..."}`）；未指定分组时自动归入默认分组 |
+| `POST /api/nodes/probe` / `POST /api/nodes/probe/cancel` | 触发指定模式测速（支持 `node_id` 单测、`node_ids` 子集测速如仅测已展开分组，或省略测试全部启用节点；`mode` 可选 `real\|tcp\|speed\|all`，`async:true` 异步执行）或取消批量测速 |
+| `GET /api/stats` / `POST /api/stats/reset` | 查询完整流量统计报告（52 周用量热力图、近 30 天状态卡热力图、实时速率曲线、24 小时柱状分布、节点与端口排行）或清空统计 |
+| `GET /api/endpoints` / `POST /api/endpoints` / `PUT /api/endpoints/{id}` / `DELETE /api/endpoints/{id}` | 代理端口增删改查（端口统一绑定节点分组，默认绑定 `grp-default`） |
 | `POST /api/endpoints/reorder` | 原子调整代理端口排列顺序（`{"endpoint_ids":["ep-2","ep-1"]}`） |
 | `POST /api/endpoints/batch-delete` | 批量删除代理端口（`{"endpoint_ids":["..."]}`） |
-| `POST /api/endpoints/batch-bind-group` | 批量把端口绑定到分组（`{"endpoint_ids":["..."],"group_id":"..."}`）；`group_id` 为空表示解除分组绑定，并把当前生效的节点队列固定为端口自己的队列 |
+| `POST /api/endpoints/batch-bind-group` | 批量把端口绑定到分组（`{"endpoint_ids":["..."],"group_id":"..."}`）；`group_id` 不能为空 |
 | `POST /api/endpoints/{id}/select` | 手动热切端口当前活跃节点（`{"node_id":"..."}`） |
-| `GET /api/routing` / `PUT /api/routing` | 读写分流模式与规则列表 |
+| `GET /api/routing` / `PUT /api/routing` | 读写分流模式、IPv6 处理策略（`ipv6_mode`）、广告/UDP 443 拦截开关（`block_ads`、`block_udp_443`）与规则列表 |
 | `GET /api/dns` / `PUT /api/dns` | 读写多厂商加密 DNS、缓存容量、乐观缓存与自动故障切换配置 |
 | `POST /api/dns/probe` / `POST /api/dns/select-fastest` | 经当前代理出口并发测试全部候选远端 DNS 延迟，或自动切换至最快可用厂商 |
 | `GET /api/health-config` / `PUT /api/health-config` | 读写健康检测与故障转移阈值参数 |

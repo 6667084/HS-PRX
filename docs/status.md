@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-05**（v1.12.0：流量动效只显示正在使用的线路，并修复多平台问题）。
+> **最后更新：2026-12-11**（v1.13.0：IPv6 速拒与增强分流、分组自动最快、二维码分享与状态卡自定义）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,11 +9,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.12.0 · 流量动效只显示正在使用的线路**（2026-12-05）：<https://github.com/6667084/HS-PRX/releases/tag/v1.12.0>；上一版 v1.11.0 · 服务器部署优化（2026-12-04） |
-| 代码中的版本号 | `Makefile` `VERSION ?= 1.12.0`，`internal/app/engine.go` `Version = "1.12.0"` |
+| 最新发布 | **v1.13.0 · IPv6 速拒与增强分流、分组自动最快与状态卡自定义**（2026-12-11）：<https://github.com/6667084/HS-PRX/releases/tag/v1.13.0>；上一版 v1.12.0 · 流量动效只显示正在使用的线路（2026-12-05） |
+| 代码中的版本号 | `Makefile` `VERSION ?= 1.13.0`，`internal/app/engine.go` `Version = "1.13.0"` |
 | 最近一次 CI / Release | CI 与 Release 工作流均成功（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.12.0` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开**（2026-12-05 实测可匿名拉取清单） |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.13.0` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
 | 开放议题 | 无（`gh issue list`） |
 
@@ -113,11 +113,39 @@
 ## 七、外部依赖与资源
 
 - **上游内核**：[SagerNet/sing-box](https://github.com/SagerNet/sing-box) 官方发布包（版本见 `scripts/*.sh` 的 `SINGBOX_VERSION`）；容器用 `-musl` 静态包，校验值写在 `scripts/build-image.sh`。
-- **规则集**：`SagerNet/sing-geosite` 与 `sing-geoip` 的 `rule-set` 分支（`geosite-cn`、`geoip-cn`、`geosite-private`）。
+- **规则集**：`SagerNet/sing-geosite` 与 `sing-geoip` 的 `rule-set` 分支（8 套：`geosite-private`、`geosite-google`、`geosite-cn`、`geosite-tld-cn`、`geosite-apple@cn`、`geosite-geolocation-!cn`、`geosite-category-ads-all`、`geoip-cn`）。
 - **发布平台**：GitHub Releases（`6667084/HS-PRX`）与 GHCR，工作流用自带的 `GITHUB_TOKEN`，无额外密钥。
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
+
+### 2026-12-11 · v1.13.0 IPv6 速拒与增强分流、分组自动最快、二维码分享与状态卡自定义（Antigravity CLI）
+
+- **需求（6 项全部落地并发布 v1.13.0）**：
+  1. **IPv6 速拒与增强分流规则**：核实原编译器未拒绝 IPv6 与 AAAA 导致无 IPv6 出口时长时间超时；参考社区最佳实践与 `johnnyliat/v2ray-rules-dat-enhanced` 优先级，经 Codex（只读核对 sing-box 1.14.6 上游源码）探讨后落地（注：Claude Code CLI 当时触发 5 小时额度上限未能参与）：
+     - `routing.ipv6_mode`（默认 `reject`，对代理入站公网 IPv6 字面量在 `sniff` 前 `reject + no_drop`，对代理入站 `AAAA` 返回 `predefined NOERROR`，`direct` 出站与 `resolve` 使用 `ipv4_only`，保留默认引导 DNS 使 IPv6-only 节点可正常连接；旧 `prefer_ipv6`/`ipv6_only` 配置升级自动保留 `allow`）；
+     - 规则集扩充至 8 套官方 SagerNet `.srs`（`geosite-private`、`geosite-google`、`geosite-cn`、`geosite-tld-cn`、`geosite-apple@cn`、`geosite-geolocation-!cn`、`geosite-category-ads-all`、`geoip-cn`），按需加载（未启用功能不编入规则集），有自定义 IP 规则时不让 `geosite-geolocation-!cn` 绕过自定义 IP 拦截；
+     - 新增可选开关 `routing.block_ads` 与 `routing.block_udp_443`（默认关闭）及 CLI `hs-prx routing ipv6|ads|udp443`。
+  2. **节点页交互重构与离线二维码分享**：
+     - 节点列表隐藏 `SNI`（保留在编辑弹窗中查看修改）；行操作合并为 **分享** 与 **编辑**（保留延迟/速度胶囊与「全测」）；
+     - 新增零依赖纯前端 ISO/IEC 18004 二维码编码器 `internal/ui/static/qrcode.js`（已用 Apple Vision `VNDetectBarcodesRequest` 与 `libqrencode` 实测校验），点击「分享」弹出二维码 + 点击即复制的 `anytls://` 链接；
+     - 单节点删除移入编辑弹窗左下角，点击后立即隐藏节点并弹出带撤回图标按钮的 5 秒倒计时条，撤回无损恢复且不重载内核，5 秒后或 `pagehide` 时提交删除。
+  3. **端口仅绑分组 + 内置默认分组**：
+     - 端口统一绑定分组（内置受保护默认分组 `grp-default`），旧配置 `node_ids` 与未分组节点在 `Normalize()` 自动迁移；原先刻意空绑定的旧端口在默认分组非空时隔离至独立空分组，避免升级后意外放通。
+  4. **默认仅测当前已展开分组**：
+     - `Monitor.ProbeNodesWithMode` / `Engine.ProbeNodesWithMode` / `POST /api/nodes/probe` 新增可选 `node_ids` 子集参数；节点页顶部四模式测速默认只提交当前展开分组内的启用节点，后台健康巡检不受影响。
+  5. **分组自动切换最快节点（可选策略）**：
+     - `NodeGroup.Strategy` 支持 `order`（默认）与 `fastest`（按组内在线节点真实代理延迟自动切换，含 30ms 滞回防抖、严格遵守 `FailThreshold` 与 `ManualPinned`，切换策略经 `EvaluateNow` 热切且不重启内核）。
+  6. **状态卡自定义整理、用量周期与右键菜单增强**：
+     - `DesktopConfig` 新增 `popover_show_switch`、`popover_show_routing`、`popover_usage_days`（`7|14|30`）、`popover_order`、`popover_hidden`；`PUT /api/desktop` 改为指针部分更新防覆盖；
+     - `stats.Summary.RecentHeatmap` 扩至 30 天，设置页与状态卡用量卡片均支持 7 天 / 14 天 / 1 个月切换；
+     - 状态卡正文最下方左下角新增小号「整理」按钮，支持拖动块排序、隐藏块与独立开关代理开关/分流方式；macOS 与 Linux 托盘右键菜单均提供「启动/停止代理内核」与「分流模式」子菜单。
+- **验证**：
+  - `go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`、`go test -tags desktop -race ./...`、`make build`、`make build-desktop`、`CGO_ENABLED=0 go build ./...` 全部通过，`go.mod` 仍零第三方依赖；
+  - 用真实 `sing-box 1.14.6` 二进制验证新路由规则语法；用 Apple Vision 验证二维码扫码解码；在隔离目录 + 随机端口启动服务并用 Chrome for Testing（Playwright MCP）端到端验证主窗口与弹出状态卡，控制台 0 报错；
+  - Codex 只读独立审查（xhigh）发现的高/中/低优先级确凿问题已逐项核对并修复（含旧 IPv6 升级兼容、空端口迁移安全隔离、自定义 IP 拦截优先级、按需加载规则集、自动最快并发锁与故障阈值、5 秒撤回期间拖动与页面关闭、`PUT /api/desktop` / `PUT /api/routing` 部分更新保护、Linux 托盘开关竞态等）。
+- **没做 / 待验证**：
+  - 真实 macOS 原生菜单栏外观与 Linux GTK 桌面托盘右键菜单未在真实桌面 GUI 上手工点击复测（已编译验证并通过单元测试与浏览器弹出视图验证）。
 
 ### 2026-12-05 · v1.12.0 流量动效只显示正在使用的线路（Claude Code）
 

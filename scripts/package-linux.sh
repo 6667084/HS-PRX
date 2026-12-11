@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.12.0}"
+VERSION="${VERSION:-1.13.0}"
 GOARCH="${GOARCH:-amd64}"
 VARIANT="${VARIANT:-headless}" # headless | desktop
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
@@ -52,18 +52,18 @@ append_bundled_contents() {
     dst: "/usr/lib/hs-prx/hs-prx-core"
     file_info:
       mode: 0755
-  - src: "${BUNDLED_DIR}/rules/geosite-cn.srs"
-    dst: "/usr/share/hs-prx/rules/geosite-cn.srs"
+EOF
+  for srs in "${BUNDLED_DIR}/rules/"*.srs; do
+    [ -f "$srs" ] || continue
+    base="$(basename "$srs")"
+    cat >> "$TMP_CFG" <<EOF
+  - src: "${srs}"
+    dst: "/usr/share/hs-prx/rules/${base}"
     file_info:
       mode: 0644
-  - src: "${BUNDLED_DIR}/rules/geosite-private.srs"
-    dst: "/usr/share/hs-prx/rules/geosite-private.srs"
-    file_info:
-      mode: 0644
-  - src: "${BUNDLED_DIR}/rules/geoip-cn.srs"
-    dst: "/usr/share/hs-prx/rules/geoip-cn.srs"
-    file_info:
-      mode: 0644
+EOF
+  done
+  cat >> "$TMP_CFG" <<EOF
   - src: "${BUNDLED_DIR}/THIRD_PARTY_NOTICES.txt"
     dst: "/usr/share/doc/hs-prx/THIRD_PARTY_NOTICES.txt"
     file_info:

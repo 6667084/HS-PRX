@@ -220,7 +220,7 @@ func TestEventStreamAlertCarriesCurrentAlertSwitches(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	var payload string
 	for payload == "" && time.Now().Before(deadline) {
-		server.engine.Notifier().Emit(notify.Event{Type: notify.TypeAllDown, Severity: notify.SeverityCritical, Title: "t", Message: "m"}, config.AlertConfig{})
+		server.engine.Notifier().Emit(notify.Event{Type: notify.TypeAllDown, Severity: notify.SeverityCritical, Title: "t", Message: "m"}, server.engine.Config().Alerts)
 		select {
 		case payload = <-alerts:
 		case <-time.After(100 * time.Millisecond):
@@ -231,6 +231,7 @@ func TestEventStreamAlertCarriesCurrentAlertSwitches(t *testing.T) {
 	}
 	var got struct {
 		Title       string         `json:"title"`
+		Muted       bool           `json:"muted"`
 		AlertConfig map[string]any `json:"alert_config"`
 	}
 	if err := json.Unmarshal([]byte(payload), &got); err != nil {
@@ -239,7 +240,100 @@ func TestEventStreamAlertCarriesCurrentAlertSwitches(t *testing.T) {
 	if got.Title != "t" || got.AlertConfig["desktop_notify"] != false || got.AlertConfig["critical_popup"] != true {
 		t.Fatalf("alert payload %s does not carry the current switches", payload)
 	}
-	if strings.Contains(payload, "hooks.example.com") || len(got.AlertConfig) != 2 {
-		t.Fatalf("alert payload must carry only the desktop switches: %s", payload)
+	if strings.Contains(payload, "hooks.example.com") || len(got.AlertConfig) != 3 {
+		t.Fatalf("alert payload must carry only desktop switches and notify_events (never webhook_url): %s", payload)
+	}
+	if _, ok := got.AlertConfig["notify_events"]; !ok {
+		t.Fatalf("alert payload missing notify_events: %s", payload)
+	}
+	if got.Muted {
+		t.Fatalf("expected all_down not muted by default, got %s", payload)
+	}
+}
+
+func TestPutAlertsPartialNotifyEventsAndMutedSSE(t *testing.T) {
+	server, _ := newGuardAPIServer(t, guardConfigWithNode())
+	ts := httptest.NewServer(server.http.Handler)
+	defer ts.Close()
+
+	// Partially disable fastest_switch while preserving webhook_url and other switches.
+	reqBody := `{"webhook_url":"https://hooks.example.com/a","notify_events":{"fastest_switch":false}}`
+	req, err := http.NewRequest(http.MethodPut, ts.URL+"/api/alerts", strings.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-HS-PRX-Desktop-Key", server.DesktopKey())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/alerts status=%d", resp.StatusCode)
+	}
+	var saved config.AlertConfig
+	if err := json.NewDecoder(resp.Body).Decode(&saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.IsEventEnabled(notify.TypeFastestSwitch) {
+		t.Fatal("expected fastest_switch to be disabled")
+	}
+	if !saved.IsEventEnabled(notify.TypeFailover) || !saved.IsEventEnabled(notify.TypeAllDown) {
+		t.Fatalf("other notify_events should remain enabled: %+v", saved.NotifyEvents)
+	}
+	if saved.WebhookURL != "https://hooks.example.com/a" {
+		t.Fatalf("unexpected webhook_url: %q", saved.WebhookURL)
+	}
+
+	// Second partial update toggling only dns_switch must keep fastest_switch=false and webhook_url intact.
+	req2, err := http.NewRequest(http.MethodPut, ts.URL+"/api/alerts", strings.NewReader(`{"notify_events":{"dns_switch":false}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-HS-PRX-Desktop-Key", server.DesktopKey())
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("second PUT /api/alerts status=%d", resp2.StatusCode)
+	}
+	var saved2 config.AlertConfig
+	if err := json.NewDecoder(resp2.Body).Decode(&saved2); err != nil {
+		t.Fatal(err)
+	}
+	if saved2.IsEventEnabled(notify.TypeFastestSwitch) || saved2.IsEventEnabled(notify.TypeDNSSwitch) {
+		t.Fatalf("expected both fastest_switch and dns_switch disabled: %+v", saved2.NotifyEvents)
+	}
+	if saved2.WebhookURL != "https://hooks.example.com/a" {
+		t.Fatalf("webhook_url was overwritten by partial PUT: %q", saved2.WebhookURL)
+	}
+
+	// External Web request (no desktop key, no bearer token) must NOT be able to mute host notify_events.
+	extReq, err := http.NewRequest(http.MethodPut, ts.URL+"/api/alerts", strings.NewReader(`{"desktop_notify":false,"critical_popup":false,"notify_events":{"all_down":false},"webhook_url":"https://hooks.example.com/web"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extReq.Header.Set("Content-Type", "application/json")
+	extResp, err := http.DefaultClient.Do(extReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extResp.Body.Close()
+	if extResp.StatusCode != http.StatusOK {
+		t.Fatalf("external PUT /api/alerts status=%d", extResp.StatusCode)
+	}
+	var savedExt config.AlertConfig
+	if err := json.NewDecoder(extResp.Body).Decode(&savedExt); err != nil {
+		t.Fatal(err)
+	}
+	if !savedExt.DesktopNotify || !savedExt.CriticalPopup || !savedExt.IsEventEnabled(notify.TypeAllDown) {
+		t.Fatalf("external Web must not mutate host notification switches or notify_events: %+v", savedExt)
+	}
+	if savedExt.WebhookURL != "https://hooks.example.com/web" {
+		t.Fatalf("external Web should still be able to update webhook_url, got %q", savedExt.WebhookURL)
 	}
 }

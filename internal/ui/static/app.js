@@ -106,7 +106,16 @@ const sysDirtyIds = new Map();
 let sysEditSeq = 0;
 const SYS_FIELDS_UPDATES = ['uMirror', 'coreAutoChk', 'coreIntervalNum', 'rulesAutoChk', 'rulesIntervalNum'];
 const SYS_FIELDS_HEALTH = ['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover'];
-const SYS_FIELDS_ALERTS = ['aDesktopChk', 'aCriticalChk', 'aWebhook'];
+const NOTIFY_EVENT_FIELDS = [
+  { id: 'aEvFastestChk', key: 'fastest_switch' },
+  { id: 'aEvFailoverChk', key: 'failover' },
+  { id: 'aEvRecoveredChk', key: 'recovered' },
+  { id: 'aEvAllDownChk', key: 'all_down' },
+  { id: 'aEvDnsChk', key: 'dns_switch' },
+  { id: 'aEvUpdatesChk', key: 'updates' },
+  { id: 'aEvSystemChk', key: 'system' }
+];
+const SYS_FIELDS_ALERTS = ['aDesktopChk', 'aCriticalChk', 'aWebhook', ...NOTIFY_EVENT_FIELDS.map(f => f.id)];
 const SYS_FIELDS_DNS = ['dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'];
 function markSysDirty(id) {
   sysDirtyIds.set(id, ++sysEditSeq);
@@ -888,7 +897,10 @@ function fmtNodeTooltip(h) {
     const txtPrefix = countryFlagText(code, h.country_flag);
     parts.push(`${txtPrefix ? txtPrefix + ' ' : ''}${h.country_name || code}${detail}`);
   }
-  if (h.latency_ms > 0) parts.push(`真实延迟：${h.latency_ms} ms`);
+  if (h.latency_ms > 0) {
+    const jit = h.latency_jitter_ms > 0 ? `（抖动 ±${h.latency_jitter_ms}ms）` : '';
+    parts.push(`真实延迟：${h.latency_ms} ms${jit}`);
+  }
   else if (h.last_error) parts.push(`真实延迟：失败（${h.last_error}）`);
   if (h.tcp_ping_ms > 0) parts.push(`TCP Ping：${h.tcp_ping_ms} ms`);
   else if (h.tcp_ping_error) parts.push(`TCP Ping：失败（${h.tcp_ping_error}）`);
@@ -1241,7 +1253,11 @@ window.hsprxOnPopoverShow = () => {
   refresh().then(() => {
     lastPopFlowSig = '';
     drawPopFlowLines(true);
-    requestAnimationFrame(() => drawPopFlowLines(true));
+    schedulePopoverResize();
+    requestAnimationFrame(() => {
+      drawPopFlowLines(true);
+      schedulePopoverResize();
+    });
   }).catch(() => {});
 };
 window.hsprxOnWindowShow = () => {
@@ -1763,6 +1779,36 @@ function normalizePopoverPrefs(desk) {
   return { showSwitch, showRouting, usageDays, order, hiddenSet };
 }
 
+let lastSentPopoverHeight = 0;
+let popoverResizeRaf = 0;
+
+function measureDesiredPopoverHeight() {
+  const shell = document.getElementById('popoverShell');
+  const body = document.getElementById('popBody');
+  const inner = document.getElementById('popBodyInner');
+  if (!shell || !body || !inner) return 0;
+  const header = shell.querySelector('.pop-header');
+  const footer = shell.querySelector('.pop-footer');
+  const cs = getComputedStyle(body);
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const h = Math.ceil((header ? header.offsetHeight : 0) + inner.offsetHeight + padY + (footer ? footer.offsetHeight : 0) + 2);
+  return Math.max(180, Math.min(620, h));
+}
+
+function schedulePopoverResize() {
+  if (!IS_POPOVER) return;
+  if (popoverResizeRaf) cancelAnimationFrame(popoverResizeRaf);
+  popoverResizeRaf = requestAnimationFrame(() => {
+    popoverResizeRaf = 0;
+    const h = measureDesiredPopoverHeight();
+    if (!h) return;
+    if (Math.abs(h - lastSentPopoverHeight) >= 2) {
+      lastSentPopoverHeight = h;
+      postNative({ action: 'resizePopover', height: h });
+    }
+  });
+}
+
 function applyPopoverLayout(prefs) {
   const shell = document.getElementById('popoverShell');
   const blocksEl = document.getElementById('popBlocks');
@@ -1810,6 +1856,8 @@ function applyPopoverLayout(prefs) {
     const visChk = blk.querySelector(`input[data-pop-vis="${id}"]`);
     if (visChk) setSwitch(visChk, !prefs.hiddenSet.has(id));
   });
+
+  schedulePopoverResize();
 }
 
 function renderPopover() {
@@ -1998,6 +2046,7 @@ function renderPopover() {
   } else {
     updPill.classList.add('hidden');
   }
+  schedulePopoverResize();
 }
 
 // ============================================================
@@ -2023,24 +2072,14 @@ function renderClientCapabilities() {
   const canWebDaemon = !!caps.web_daemon_system;
   document.body.classList.toggle('is-web-client', !deskClient);
 
-  const secBar = document.getElementById('desktopDaemonSectionBar');
-  const secTitle = document.getElementById('desktopDaemonSectionTitle');
-  const grid = document.getElementById('desktopDaemonGrid');
   const deskCard = document.getElementById('desktopSettingsCard');
   const daemonCard = document.getElementById('daemonSettingsCard');
   const daemonAppBtn = document.getElementById('daemonInstallAppBtn');
   const daemonHelpSub = document.getElementById('daemonHelpSub');
-  const updatesSecBar = document.getElementById('updatesSectionBar');
 
   const showDeskCard = deskClient;
   const showDaemonCard = deskClient || canWebDaemon;
-  const showTopSection = showDeskCard || showDaemonCard;
 
-  if (secBar) secBar.classList.toggle('hidden', !showTopSection);
-  if (grid) {
-    grid.classList.toggle('hidden', !showTopSection);
-    grid.classList.toggle('single-col', showTopSection && (!showDeskCard || !showDaemonCard));
-  }
   if (deskCard) {
     deskCard.classList.toggle('hidden', !showDeskCard);
     const hasPopoverUI = status.os === 'darwin';
@@ -2049,11 +2088,7 @@ function renderClientCapabilities() {
     });
   }
   if (daemonCard) daemonCard.classList.toggle('hidden', !showDaemonCard);
-  if (updatesSecBar) updatesSecBar.classList.toggle('top-gap-lg', showTopSection);
 
-  if (secTitle) {
-    secTitle.textContent = showDeskCard ? '窗口、状态栏与开机自启' : '系统开机自启服务';
-  }
   if (daemonAppBtn) {
     daemonAppBtn.classList.toggle('hidden', !deskClient);
   }
@@ -2063,10 +2098,11 @@ function renderClientCapabilities() {
       : '点击「开机后台自启」将自动配置 systemd 系统服务，服务器重启后自动运行';
   }
 
-  // Hide desktop-only notification & critical popup controls in Web Management UI.
+  // Hide desktop-only notification, category switches & critical popup controls in Web Management UI.
   const permBox = document.getElementById('notifyPermBox');
   const aDesktopRow = document.getElementById('aDesktopRow');
   const aCriticalRow = document.getElementById('aCriticalRow');
+  const notifyEventsFold = document.getElementById('notifyEventsFold');
   const testCriticalBtn = document.getElementById('testCriticalBtn');
   const alertsTitle = document.getElementById('alertsCardTitle');
   const testNotifyBtn = document.getElementById('testNotifyBtn');
@@ -2074,9 +2110,10 @@ function renderClientCapabilities() {
   if (permBox) permBox.classList.toggle('hidden', !deskClient);
   if (aDesktopRow) aDesktopRow.classList.toggle('hidden', !deskClient);
   if (aCriticalRow) aCriticalRow.classList.toggle('hidden', !deskClient);
+  if (notifyEventsFold) notifyEventsFold.classList.toggle('hidden', !deskClient);
   if (testCriticalBtn) testCriticalBtn.classList.toggle('hidden', !deskClient);
   if (alertsTitle) {
-    alertsTitle.textContent = deskClient ? '系统通知、异常提醒与更新镜像' : '告警回调与更新镜像';
+    alertsTitle.textContent = deskClient ? '系统通知与异常提醒' : '告警回调（Webhook）';
   }
   if (testNotifyBtn) {
     testNotifyBtn.textContent = deskClient ? '测试系统通知' : '测试 Webhook';
@@ -2174,6 +2211,14 @@ function renderDesktopChrome() {
   document.querySelectorAll('#deskPopUsageDaysSeg [data-desk-days]').forEach(btn => {
     btn.classList.toggle('active', Number(btn.dataset.deskDays) === prefs.usageDays);
   });
+  const popSum = document.getElementById('deskPopSummaryBadge');
+  if (popSum) {
+    const parts = [];
+    if (prefs.showSwitch) parts.push('开关');
+    if (prefs.showRouting) parts.push('分流');
+    parts.push(prefs.usageDays === 30 ? '1月' : `${prefs.usageDays}天`);
+    popSum.textContent = parts.join(' · ');
+  }
 
   document.getElementById('deskPopoverChk').disabled = !!desk.hide_menu_bar_icon;
   document.getElementById('deskHideDockChk').disabled = !!desk.hide_menu_bar_icon;
@@ -2869,6 +2914,10 @@ function renderPorts() {
       ? ''
       : `data-flow-anchor="1" data-flow-node="group:${esc(gid)}" data-flow-state="${flowStateAttr}" data-node-flowing="${isGroupFlowing ? '1' : '0'}" data-node-bps="${groupBps}" data-node-colors="${esc(cols.join(','))}"`;
 
+    const grpMeta = (status.groups || []).find(g => g.id === gid);
+    const isGrpFastest = !!(grpMeta && grpMeta.strategy === 'fastest');
+    const grpStratBadge = `<span class="pill-badge ${isGrpFastest ? 'ok' : ''}" style="font-size:10px;padding:1px 6px;">${isGrpFastest ? '最快节点' : '顺序转移'}</span>`;
+
     let childrenHtml = '';
     if (isExpanded) {
       const epPickerHtml = boundEps.length > 1
@@ -2886,12 +2935,15 @@ function renderPorts() {
             used: usedNodeIds.has(nid) ? used : ''
           })).join('')
         : `<div class="empty">分组「${esc(gname)}」内暂无节点，请前往「节点」页将节点归入该分组</div>`;
+      const barTip = isGrpFastest
+        ? '点击任意节点可手动锁定出口 · 默认按组内真实延迟自动选择最快节点'
+        : '点击任意节点可手动切换出口 · 默认按组内排序自动故障转移';
       childrenHtml = `
         <div class="flow-group-children">
           ${epPickerHtml}
           ${rows}
           <div class="flow-group-bar">
-            <span class="flow-group-bar-left">点击任意节点可手动切换出口 · 默认按组内排序自动故障转移</span>
+            <span class="flow-group-bar-left">${barTip}</span>
             <button type="button" class="ghost-text small" data-jump-group="${esc(gid)}">管理分组排序 ›</button>
           </div>
         </div>`;
@@ -2908,6 +2960,7 @@ function renderPorts() {
             <span class="${leadDot}"></span>
             <span class="flow-group-icon">${GROUP_ICON_SVG}</span>
             <span class="flow-group-name">${esc(gname)}</span>
+            ${grpStratBadge}
             <span class="flow-group-count mono">${memberIds.length ? `${onlineCnt}/${memberIds.length}` : '0 节点'}</span>
             ${portTagsHtml}
             ${!isExpanded ? curNodeSummaryHtml : ''}
@@ -3549,6 +3602,10 @@ if (typeof ResizeObserver !== 'undefined') {
   if (popStageEl) {
     new ResizeObserver(() => drawPopFlowLines(true)).observe(popStageEl);
   }
+  const popBodyInnerEl = document.getElementById('popBodyInner');
+  if (popBodyInnerEl) {
+    new ResizeObserver(() => schedulePopoverResize()).observe(popBodyInnerEl);
+  }
 }
 
 function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
@@ -3590,8 +3647,27 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
     errNotes
   ].filter(Boolean).join(' · ');
 
+  const coreRunning = !!(status && status.core && status.core.running);
+  const hostOnline = !isHostOffline(status);
+  const liveActiveEps = eps.filter(e =>
+    coreRunning && hostOnline && e.endpoint.enabled && !e.all_down && !e.listen_unavailable && e.active_node_id === n.id
+  );
+  const standbySelectedEps = eps.filter(e =>
+    e.endpoint.enabled && !e.all_down && e.active_node_id === n.id && !liveActiveEps.includes(e)
+  );
+  const isInUse = liveActiveEps.length > 0;
+  const activePortBadges = liveActiveEps.map(e => {
+    const pinTxt = e.manual_pinned ? ' · 锁定' : '';
+    const tip = `端口「${e.endpoint.name}」(:${e.endpoint.port}) 当前正在使用此节点${e.manual_pinned ? '（已手动锁定）' : ''}`;
+    return `<span class="pill-badge ok mono node-inuse-badge" title="${esc(tip)}"><span class="dot ok"></span>使用中 :${e.endpoint.port}${pinTxt}</span>`;
+  }).join('') + standbySelectedEps.map(e => {
+    const reason = !coreRunning ? '内核已停止' : (e.listen_unavailable ? '等待监听就绪' : '等待网络');
+    const tip = `端口「${e.endpoint.name}」(:${e.endpoint.port}) 已选此节点（${reason}）`;
+    return `<span class="pill-badge mono" title="${esc(tip)}">已选 :${e.endpoint.port}</span>`;
+  }).join('');
+
   const boundPorts = eps
-    .filter(e => !e.endpoint.group_id && (e.endpoint.node_ids || []).includes(n.id))
+    .filter(e => !e.endpoint.group_id && (e.endpoint.node_ids || []).includes(n.id) && e.active_node_id !== n.id)
     .map(e => `<span class="pill-badge mono">:${e.endpoint.port}</span>`)
     .join('');
 
@@ -3605,7 +3681,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
   const isChecked = nodesSelectMode && selectedNodeIds.has(n.id);
 
   return `
-    <div class="group-row clickable node-item-row ${isChecked ? 'is-batch-selected' : ''}" data-node-id="${esc(n.id)}" data-node-group="${esc(n.group_id || '')}">
+    <div class="group-row clickable node-item-row ${isChecked ? 'is-batch-selected' : ''} ${isInUse ? 'is-active-node' : ''}" data-node-id="${esc(n.id)}" data-node-group="${esc(n.group_id || '')}">
       <div class="row-leading">
         ${nodesSelectMode ? `<input type="checkbox" class="batch-check" data-node-check="${esc(n.id)}" ${isChecked ? 'checked' : ''} aria-label="选择节点 ${esc(n.name)}" />` : ''}
         ${nodesSelectMode && allowDrag ? `<span class="drag-handle node-drag-handle" title="上下拖动排序，或拖入其他分组（已选多项时整批拖动）">${DRAG_HANDLE_SVG}</span>` : ''}
@@ -3615,6 +3691,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
         <div class="row-main" data-edit-node="${esc(n.id)}">
           <div class="row-title">
             <span>${esc(n.name)}</span>
+            ${activePortBadges}
             ${n.enabled === false ? `<span class="pill-badge warn" title="该节点已停用，点击节点名称在编辑窗口中重新启用">已停用</span>` : ''}
             ${boundPorts}
           </div>
@@ -3623,7 +3700,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
       </div>
       <div class="row-trailing">
         <div class="latency-group mono">
-          <button type="button" class="lat-pill clickable ${realCls}" data-probe-node="${esc(n.id)}" data-probe-mode="real" title="${esc('点击单独测试真实代理延迟' + (h.last_error ? '（上次错误：' + h.last_error + '）' : ''))}">
+          <button type="button" class="lat-pill clickable ${realCls}" data-probe-node="${esc(n.id)}" data-probe-mode="real" title="${esc('点击单独测试真实代理延迟（预热多采样稳态值）' + (h.latency_jitter_ms > 0 ? ' · 抖动 ±' + h.latency_jitter_ms + 'ms' : '') + (h.last_error ? '（上次错误：' + h.last_error + '）' : ''))}">
             <span class="lat-k">真实</span>${esc(realText)}
           </button>
           <button type="button" class="lat-pill clickable ${tcpCls}" data-probe-node="${esc(n.id)}" data-probe-mode="tcp" title="${esc('点击单独测试直连 TCP Ping 延迟' + (h.tcp_ping_error ? '（上次错误：' + h.tcp_ping_error + '）' : ''))}">
@@ -4069,6 +4146,8 @@ function renderNodes() {
     }
   });
 
+  const nodeById = Object.create(null);
+  list.forEach(nr => { nodeById[nr.node.id] = nr; });
   const canDragGroups = groups.length > 1;
   const groupsHtml = groups.map(g => {
     const members = membersByGroup[g.id] || [];
@@ -4076,10 +4155,36 @@ function renderNodes() {
     const collapsed = collapsedNodeGroups.has(g.id);
     const isDefaultGroup = !!(g.is_default || g.id === 'grp-default');
     const isFastest = g.strategy === 'fastest';
-    const boundPortBadges = eps
-      .filter(e => e.endpoint.group_id === g.id)
+    const boundEps = eps.filter(e => e.endpoint.group_id === g.id);
+    const boundPortBadges = boundEps
       .map(e => `<span class="pill-badge ok mono" title="端口 ${esc(e.endpoint.name)} 已绑定该分组">绑定 :${e.endpoint.port}</span>`)
       .join('');
+    // Show active exit node summary in group header (only when core is running & port listening).
+    const coreRunning = !!(status && status.core && status.core.running);
+    const hostOnline = !isHostOffline(status);
+    const activeNodeNames = [];
+    const seenActiveIds = new Set();
+    boundEps.forEach(e => {
+      if (!e.endpoint.enabled || e.all_down || !e.active_node_id) return;
+      if (seenActiveIds.has(e.active_node_id)) return;
+      const nr = nodeById[e.active_node_id];
+      if (nr) {
+        seenActiveIds.add(e.active_node_id);
+        activeNodeNames.push({
+          nr,
+          port: e.endpoint.port,
+          live: coreRunning && hostOnline && !e.listen_unavailable
+        });
+      }
+    });
+    const hasLiveActive = activeNodeNames.some(x => x.live);
+    const activeSummaryLabel = hasLiveActive ? '当前' : '已选';
+    const activeSummaryHtml = activeNodeNames.length
+      ? `<span class="node-group-active-chip" title="${activeSummaryLabel}出口节点：${esc(activeNodeNames.map(x => `${x.nr.node.name} (:${x.port})`).join('、'))}">${activeSummaryLabel} ${nodeFlagHtml(activeNodeNames[0].nr.health, 'xs', activeNodeNames[0].nr.node.country_code)}<strong>${esc(activeNodeNames[0].nr.node.name)}</strong>${activeNodeNames.length > 1 ? ` 等 ${activeNodeNames.length} 个` : ''}</span>`
+      : '';
+    const strategyBadge = isFastest
+      ? `<button type="button" class="pill-badge ok node-strategy-badge" data-toggle-group-strategy="${esc(g.id)}" title="当前路由策略：最快节点（自动选择组内延迟最低的健康节点）· 点击切换为「顺序转移」">最快节点</button>`
+      : `<button type="button" class="pill-badge node-strategy-badge" data-toggle-group-strategy="${esc(g.id)}" title="当前路由策略：顺序转移（按列表顺序优先使用，故障时顺延切换）· 点击切换为「最快节点」">顺序转移</button>`;
     const rowsHtml = members.length
       ? members.map((nr, idx) => renderNodeRowHtml(nr, eps, prog, idx, true)).join('')
       : `<div class="node-group-empty">暂无节点，可长按或拖动节点到此处，或点击右侧「编辑分组」归类节点</div>`;
@@ -4094,10 +4199,11 @@ function renderNodes() {
               <span class="node-group-name">${esc(g.name)}</span>
             </button>
             ${isDefaultGroup ? `<span class="pill-badge">默认</span>` : ''}
-            ${isFastest ? `<span class="pill-badge ok" title="按组内节点真实延迟实时自动切换最快节点">自动最快</span>` : ''}
+            ${strategyBadge}
             <span class="pill-badge mono">${members.length} 节点</span>
             ${members.length > 0 ? `<span class="pill-badge ${onlineCnt > 0 ? 'ok' : ''} mono">${onlineCnt}/${members.length} 在线</span>` : ''}
             ${boundPortBadges}
+            ${activeSummaryHtml}
           </div>
           <div class="node-group-head-right">
             <button type="button" class="ghost-text small" data-edit-group="${esc(g.id)}">编辑分组</button>
@@ -4436,6 +4542,20 @@ function renderSystem() {
   setVal('aWebhook', ac.webhook_url || '');
   setVal('uMirror', uc.github_mirror || '');
 
+  const evCfg = (ac && ac.notify_events) || {};
+  NOTIFY_EVENT_FIELDS.forEach(f => {
+    const enabled = evCfg[f.key] !== false;
+    setSw(f.id, enabled);
+  });
+  updateNotifyEventsSummaryBadge();
+
+  const mirrorBadge = document.getElementById('mirrorSummaryBadge');
+  if (mirrorBadge) {
+    const m = (uc.github_mirror || '').trim();
+    mirrorBadge.textContent = m ? '已配置镜像' : '直连';
+    mirrorBadge.className = 'pill-badge mono' + (m ? ' ok' : '');
+  }
+
   const dns = status.dns || {};
   setVal('dnsDirect', dns.direct_dns || 'local');
   setVal('dnsStrategy', dns.strategy ?? 'prefer_ipv4');
@@ -4444,6 +4564,14 @@ function renderSystem() {
   setSw('dnsOptimisticChk', dns.optimistic_cache !== false);
   setSw('dnsHijackChk', !!dns.hijack_dns);
   setSw('dnsResolveIPChk', !!dns.resolve_for_ip_rules);
+  const dnsAdvBadge = document.getElementById('dnsAdvSummaryBadge');
+  if (dnsAdvBadge) {
+    const stratLabels = { prefer_ipv4: '优先 IPv4', ipv4_only: '仅 IPv4', prefer_ipv6: '优先 IPv6', '': '自动' };
+    const parts = [stratLabels[dns.strategy ?? 'prefer_ipv4'] || '自动'];
+    if (dns.optimistic_cache !== false) parts.push('乐观缓存');
+    if (dns.auto_failover !== false) parts.push('自动切备');
+    dnsAdvBadge.textContent = parts.join(' · ');
+  }
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.deployment_label || buildModeLabel(status.build_mode)}`;
 
   const allBadge = document.getElementById('backupAllSummaryBadge');
@@ -4635,7 +4763,7 @@ function renderDNSProviders() {
           ${isActive ? '<span class="pill-badge ok">当前生效</span>' : ''}
         </div>
         <div class="dns-row-right">
-          <span class="lat-pill mono ${latCls}" title="经代理出口真实 DNS 解析耗时">${esc(latText)}</span>
+          <span class="lat-pill mono ${latCls}" title="${esc('经代理出口预热多采样稳态 DNS 解析耗时' + (srv.jitter_ms > 0 ? '（抖动 ±' + srv.jitter_ms + 'ms）' : ''))}">${esc(latText)}</span>
           ${isActive ? '' : `<button type="button" class="ghost-text" data-dns-select="${esc(srv.address)}">设为主用</button>`}
           ${canRemove ? `<button type="button" class="ghost-text danger" data-dns-remove="${esc(srv.address)}">移除</button>` : ''}
         </div>
@@ -4739,9 +4867,32 @@ async function refreshDaemonStatus() {
   } catch {}
 }
 
+function updateNotifyEventsSummaryBadge() {
+  const badge = document.getElementById('notifyEventsSummaryBadge');
+  if (!badge) return;
+  let onCount = 0;
+  NOTIFY_EVENT_FIELDS.forEach(f => {
+    const el = document.getElementById(f.id);
+    if (el && el.checked) onCount++;
+  });
+  const total = NOTIFY_EVENT_FIELDS.length;
+  if (onCount === total) {
+    badge.textContent = '全部开启';
+    badge.className = 'pill-badge ok mono';
+  } else if (onCount === 0) {
+    badge.textContent = '已全部关闭';
+    badge.className = 'pill-badge warn mono';
+  } else {
+    badge.textContent = `已开 ${onCount}/${total}`;
+    badge.className = 'pill-badge mono';
+  }
+}
+
 function renderEvents() {
   const el = document.getElementById('eventsList');
   const evs = status.recent_events || [];
+  const cntBadge = document.getElementById('eventsCountBadge');
+  if (cntBadge) cntBadge.textContent = `${evs.length} 条`;
   if (!evs.length) {
     el.innerHTML = `<div class="empty">暂无运行事件</div>`;
     return;
@@ -5233,6 +5384,7 @@ function showGroupModal(group) {
   }).join('');
 
   const initialStrategy = (isEdit && group.strategy === 'fastest') ? 'fastest' : 'order';
+  const initialFastestNotify = !(status && status.alert_config && status.alert_config.notify_events && status.alert_config.notify_events.fastest_switch === false);
 
   openModal(isEdit ? `编辑分组 · ${group.name}` : '新建节点分组', `
     <form id="groupForm" class="stack-sm">
@@ -5244,16 +5396,27 @@ function showGroupModal(group) {
         <div class="modal-section-head">
           <span>节点路由策略</span>
           <div class="seg" id="groupStrategySeg">
-            <button type="button" class="seg-btn ${initialStrategy === 'order' ? 'active' : ''}" data-group-strategy="order">按顺序故障转移</button>
-            <button type="button" class="seg-btn ${initialStrategy === 'fastest' ? 'active' : ''}" data-group-strategy="fastest">自动切换最快节点</button>
+            <button type="button" class="seg-btn ${initialStrategy === 'order' ? 'active' : ''}" data-group-strategy="order">顺序转移</button>
+            <button type="button" class="seg-btn ${initialStrategy === 'fastest' ? 'active' : ''}" data-group-strategy="fastest">最快节点</button>
           </div>
         </div>
         <div class="modal-section-tip" id="groupStrategyTip">
           ${initialStrategy === 'fastest'
-            ? '定期比较组内在线节点的真实代理延迟，当更快的节点延迟优势达到 30ms 以上时自动平滑切换（故障时立即回落）。'
+            ? '基于预热多采样真实代理延迟与抖动评估，发现明显更快节点时自动平滑切换（故障时立即回落）。'
             : '按下方节点顺序依次使用主节点，主节点异常时自动故障转移到下一个可用节点。'}
         </div>
       </div>
+      ${isDesktopClient() ? `
+      <div class="group-notify-opt ${initialStrategy === 'fastest' ? '' : 'hidden'}" id="groupFastestNotifyWrap">
+        <div class="group-notify-opt-meta">
+          <div class="group-notify-opt-title">自动切换最快节点时发送通知（全局）</div>
+          <div class="group-notify-opt-sub">作用于所有「最快节点」分组；关闭后将静默切换（保留事件流记录，也可在设置页调整）</div>
+        </div>
+        <label class="switch ${initialFastestNotify ? 'is-on' : ''}">
+          <input type="checkbox" id="groupFastestNotifyChk" ${initialFastestNotify ? 'checked' : ''} />
+          <span class="switch-track"></span>
+        </label>
+      </div>` : ''}
       ${nodes.length ? `
       <div class="field">
         <div class="modal-section-head">
@@ -5272,6 +5435,7 @@ function showGroupModal(group) {
   let chosenStrategy = initialStrategy;
   const strategySeg = document.getElementById('groupStrategySeg');
   const strategyTip = document.getElementById('groupStrategyTip');
+  const fastestNotifyWrap = document.getElementById('groupFastestNotifyWrap');
   if (strategySeg) {
     strategySeg.addEventListener('click', e => {
       const btn = e.target.closest('[data-group-strategy]');
@@ -5280,8 +5444,11 @@ function showGroupModal(group) {
       strategySeg.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b === btn));
       if (strategyTip) {
         strategyTip.textContent = chosenStrategy === 'fastest'
-          ? '定期比较组内在线节点的真实代理延迟，当更快的节点延迟优势达到 30ms 以上时自动平滑切换（故障时立即回落）。'
+          ? '基于预热多采样真实代理延迟与抖动评估，发现明显更快节点时自动平滑切换（故障时立即回落）。'
           : '按下方节点顺序依次使用主节点，主节点异常时自动故障转移到下一个可用节点。';
+      }
+      if (fastestNotifyWrap) {
+        fastestNotifyWrap.classList.toggle('hidden', chosenStrategy !== 'fastest');
       }
     });
   }
@@ -5365,13 +5532,26 @@ function showGroupModal(group) {
       });
     }
     try {
+      const fastNotifyChk = document.getElementById('groupFastestNotifyChk');
+      const wantMuteFirst = isDesktopClient() && chosenStrategy === 'fastest' && fastNotifyChk && !fastNotifyChk.checked && initialFastestNotify;
+      const wantEnableAfter = isDesktopClient() && chosenStrategy === 'fastest' && fastNotifyChk && fastNotifyChk.checked && !initialFastestNotify;
+      // Apply mute BEFORE switching group strategy so immediate EvaluateNow never fires an unwanted alert.
+      if (wantMuteFirst) {
+        await api('PUT', '/api/alerts', {
+          notify_events: { fastest_switch: false }
+        });
+      }
       if (isEdit) {
         await api('PUT', `/api/groups/${encodeURIComponent(group.id)}`, { name, strategy: chosenStrategy, node_ids: ordered });
-        toast(`已保存分组「${name}」`);
       } else {
         await api('POST', '/api/groups', { name, strategy: chosenStrategy, node_ids: ordered });
-        toast(`已创建分组「${name}」`);
       }
+      if (wantEnableAfter) {
+        await api('PUT', '/api/alerts', {
+          notify_events: { fastest_switch: true }
+        });
+      }
+      toast(isEdit ? `已保存分组「${name}」` : `已创建分组「${name}」`);
       closeModal();
       await refresh();
     } catch (err) {
@@ -5927,6 +6107,8 @@ document.getElementById('popPortsWrap').addEventListener('click', async e => {
       if (card) card.classList.add('is-expanded');
       toggleHead.setAttribute('aria-expanded', 'true');
     }
+    schedulePopoverResize();
+    setTimeout(schedulePopoverResize, 240);
     return;
   }
   const row = e.target.closest('[data-pop-select-ep]');
@@ -6927,6 +7109,28 @@ document.getElementById('nodesList').addEventListener('click', async e => {
     return;
   }
 
+  const stratBtn = e.target.closest('[data-toggle-group-strategy]');
+  if (stratBtn) {
+    e.stopPropagation();
+    const gid = stratBtn.dataset.toggleGroupStrategy;
+    const g = (status.groups || []).find(x => x.id === gid);
+    if (!g) return;
+    const nextStrategy = g.strategy === 'fastest' ? 'order' : 'fastest';
+    const nextLabel = nextStrategy === 'fastest' ? '最快节点' : '顺序转移';
+    stratBtn.disabled = true;
+    try {
+      await api('PUT', `/api/groups/${encodeURIComponent(g.id)}`, {
+        strategy: nextStrategy
+      });
+      toast(`分组「${g.name}」已切换为「${nextLabel}」`);
+      await refresh();
+    } catch (err) {
+      toast(err.message);
+      stratBtn.disabled = false;
+    }
+    return;
+  }
+
   const editGrpBtn = e.target.closest('[data-edit-group]');
   if (editGrpBtn) {
     const g = (status.groups || []).find(x => x.id === editGrpBtn.dataset.editGroup);
@@ -7092,12 +7296,24 @@ async function saveUpdatesConfig() {
 ['coreAutoChk', 'coreIntervalNum', 'rulesAutoChk', 'rulesIntervalNum'].forEach(id => {
   document.getElementById(id).addEventListener('change', () => saveUpdatesConfig().catch(err => toast(err.message)));
 });
+document.getElementById('saveMirrorBtn')?.addEventListener('click', () => {
+  saveUpdatesConfig().catch(err => toast(err.message));
+});
 
 // Typing in a field marks it dirty so status pushes never overwrite unsaved input (the update
 // interval boxes save on 'change', which fires only on Enter / blur).
-['coreIntervalNum', 'rulesIntervalNum', 'hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'].forEach(id => {
+['coreIntervalNum', 'rulesIntervalNum', 'hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk', ...NOTIFY_EVENT_FIELDS.map(f => f.id)].forEach(id => {
   const el = document.getElementById(id);
   if (el) el.addEventListener('input', () => markSysDirty(id));
+});
+NOTIFY_EVENT_FIELDS.forEach(f => {
+  const el = document.getElementById(f.id);
+  if (el) {
+    el.addEventListener('change', () => {
+      markSysDirty(f.id);
+      updateNotifyEventsSummaryBadge();
+    });
+  }
 });
 
 function buildDNSPayload(overrides = {}) {
@@ -7230,9 +7446,12 @@ document.getElementById('fastestDnsBtn').addEventListener('click', async e => {
   try {
     const res = await api('POST', '/api/dns/select-fastest', {});
     const vendor = guessDNSProviderName(res.active);
-    toast(res.changed
+    const msg = res.changed
       ? `已自动切换至最快加密 DNS：${vendor}（${res.latency_ms} ms）`
-      : `当前已是解析最快的加密 DNS：${vendor}（${res.latency_ms} ms）`);
+      : (res.kept_current
+          ? `当前 DNS（${vendor}，${res.latency_ms} ms）与最快候选差距小于 10 ms，已保持当前不重载`
+          : `当前已是解析最快的加密 DNS：${vendor}（${res.latency_ms} ms）`);
+    toast(msg);
     await refresh();
   } catch (err) {
     toast(err.message);
@@ -7726,13 +7945,37 @@ document.getElementById('saveHealthBtn').addEventListener('click', async () => {
 document.getElementById('saveAlertsBtn').addEventListener('click', async () => {
   try {
     const snap = sysDirtySnapshot(SYS_FIELDS_ALERTS);
-    await api('PUT', '/api/alerts', {
-      desktop_notify: document.getElementById('aDesktopChk').checked,
-      critical_popup: document.getElementById('aCriticalChk').checked,
-      webhook_url: document.getElementById('aWebhook').value.trim()
-    });
+    const payload = {};
+    const deskClient = isDesktopClient();
+    if (deskClient && sysDirtyIds.has('aDesktopChk')) {
+      payload.desktop_notify = document.getElementById('aDesktopChk').checked;
+    }
+    if (deskClient && sysDirtyIds.has('aCriticalChk')) {
+      payload.critical_popup = document.getElementById('aCriticalChk').checked;
+    }
+    if (sysDirtyIds.has('aWebhook')) {
+      payload.webhook_url = document.getElementById('aWebhook').value.trim();
+    }
+    if (deskClient) {
+      const notifyEvents = {};
+      NOTIFY_EVENT_FIELDS.forEach(f => {
+        if (sysDirtyIds.has(f.id)) {
+          const el = document.getElementById(f.id);
+          if (el) notifyEvents[f.key] = !!el.checked;
+        }
+      });
+      if (Object.keys(notifyEvents).length > 0) {
+        payload.notify_events = notifyEvents;
+      }
+    }
+    if (Object.keys(payload).length === 0) {
+      toast('通知设置无未保存的更改');
+      return;
+    }
+    await api('PUT', '/api/alerts', payload);
     clearSysDirty(SYS_FIELDS_ALERTS, snap);
-    await saveUpdatesConfig();
+    toast(t('msg.saved'));
+    await refresh();
   } catch (err) {
     toast(err.message);
   }
@@ -7789,7 +8032,7 @@ function connectSSE() {
   es.addEventListener('alert', ev => {
     try {
       const alert = JSON.parse(ev.data);
-      if (alert.message) toast(alert.message);
+      if (!alert.muted && alert.message) toast(alert.message);
     } catch {}
   });
   es.onerror = () => {

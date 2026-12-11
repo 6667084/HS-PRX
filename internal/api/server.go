@@ -1153,6 +1153,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			next.Desktop = c.Desktop
 			next.Alerts.DesktopNotify = c.Alerts.DesktopNotify
 			next.Alerts.CriticalPopup = c.Alerts.CriticalPopup
+			next.Alerts.NotifyEvents = c.Alerts.NotifyEvents
 		}
 		// Never allow clearing all auth credentials while the live server socket is bound non-loopback.
 		if s.addr != "" && !isLoopbackAddr(s.addr) && !next.API.HasAuth() {
@@ -2701,19 +2702,62 @@ func (s *Server) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutAlerts(w http.ResponseWriter, r *http.Request) {
-	var ac config.AlertConfig
-	if err := decodeJSON(r, &ac); err != nil {
+	var req struct {
+		DesktopNotify *bool                      `json:"desktop_notify"`
+		CriticalPopup *bool                      `json:"critical_popup"`
+		WebhookURL    *string                    `json:"webhook_url"`
+		NotifyEvents  *config.AlertEventSwitches `json:"notify_events"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	isExtWeb := s.isExternalWebRequest(r)
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		if isExtWeb {
-			// External Web sessions may only update WebhookURL; host desktop/popup flags stay unchanged.
-			ac.DesktopNotify = c.Alerts.DesktopNotify
-			ac.CriticalPopup = c.Alerts.CriticalPopup
+		next := c.Alerts
+		if !isExtWeb {
+			if req.DesktopNotify != nil {
+				next.DesktopNotify = *req.DesktopNotify
+			}
+			if req.CriticalPopup != nil {
+				next.CriticalPopup = *req.CriticalPopup
+			}
+			if req.NotifyEvents != nil {
+				ev := req.NotifyEvents
+				if ev.AllDown != nil {
+					v := *ev.AllDown
+					next.NotifyEvents.AllDown = &v
+				}
+				if ev.Failover != nil {
+					v := *ev.Failover
+					next.NotifyEvents.Failover = &v
+				}
+				if ev.Recovered != nil {
+					v := *ev.Recovered
+					next.NotifyEvents.Recovered = &v
+				}
+				if ev.FastestSwitch != nil {
+					v := *ev.FastestSwitch
+					next.NotifyEvents.FastestSwitch = &v
+				}
+				if ev.DNSSwitch != nil {
+					v := *ev.DNSSwitch
+					next.NotifyEvents.DNSSwitch = &v
+				}
+				if ev.Updates != nil {
+					v := *ev.Updates
+					next.NotifyEvents.Updates = &v
+				}
+				if ev.System != nil {
+					v := *ev.System
+					next.NotifyEvents.System = &v
+				}
+			}
 		}
-		c.Alerts = ac
+		if req.WebhookURL != nil {
+			next.WebhookURL = strings.TrimSpace(*req.WebhookURL)
+		}
+		c.Alerts = next
 		return nil
 	}, false)
 	if err != nil {
@@ -3027,17 +3071,23 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 type sseAlert struct {
 	notify.Event
 	AlertConfig sseAlertConfig `json:"alert_config"`
+	Muted       bool           `json:"muted,omitempty"`
 }
 
-// sseAlertConfig carries only the desktop switches (never the webhook URL).
+// sseAlertConfig carries only the desktop & event switches (never the webhook URL).
 type sseAlertConfig struct {
-	DesktopNotify bool `json:"desktop_notify"`
-	CriticalPopup bool `json:"critical_popup"`
+	DesktopNotify bool                      `json:"desktop_notify"`
+	CriticalPopup bool                      `json:"critical_popup"`
+	NotifyEvents  config.AlertEventSwitches `json:"notify_events"`
 }
 
-func (s *Server) sseAlertSettings() sseAlertConfig {
-	a := s.engine.Config().Alerts
-	return sseAlertConfig{DesktopNotify: a.DesktopNotify, CriticalPopup: a.CriticalPopup}
+func sseAlertConfigFrom(a config.AlertConfig) sseAlertConfig {
+	a.NotifyEvents.Normalize()
+	return sseAlertConfig{
+		DesktopNotify: a.DesktopNotify,
+		CriticalPopup: a.CriticalPopup,
+		NotifyEvents:  a.NotifyEvents,
+	}
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -3051,7 +3101,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 
-		ch, unsub := s.engine.Notifier().Subscribe()
+		ch, unsub := s.engine.Notifier().SubscribeDispatched()
 		defer unsub()
 		changeCh, unsubChanges := s.engine.SubscribeChanges()
 		defer unsubChanges()
@@ -3096,11 +3146,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
-			case ev, open := <-ch:
+			case dispatched, open := <-ch:
 				if !open {
 					return
 				}
-				if b, err := json.Marshal(sseAlert{Event: ev, AlertConfig: s.sseAlertSettings()}); err == nil {
+				ev := dispatched.Event
+				evAlerts := dispatched.Alerts
+				if b, err := json.Marshal(sseAlert{
+					Event:       ev,
+					AlertConfig: sseAlertConfigFrom(evAlerts),
+					Muted:       notify.IsEventMuted(ev, evAlerts),
+				}); err == nil {
 					if !writeSSE("alert", b) {
 						return
 					}

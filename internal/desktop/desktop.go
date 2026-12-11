@@ -247,22 +247,14 @@ func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out
 }
 
 // dispatchAttachedAlert shows a daemon alert on this desktop exactly like the in-process
-// notifier would (notify.Dispatcher.Emit): native notifications only when desktop_notify is on,
-// the modal popup only when critical_popup is on.
+// notifier would (notify.Dispatcher.Emit): native notifications only when desktop_notify and
+// the matching event switch are on, the modal popup only when critical_popup and the event switch are on.
 func dispatchAttachedAlert(ev notify.Event, alerts config.AlertConfig, onCritical func(title, message string), onNotify func(title, message string, urgent bool)) {
-	switch ev.Severity {
-	case notify.SeverityCritical:
-		if alerts.DesktopNotify && onNotify != nil {
-			onNotify(ev.Title, ev.Message, true)
-		}
-		if alerts.CriticalPopup && onCritical != nil {
-			onCritical(ev.Title, ev.Message)
-		}
-	case notify.SeverityWarning, notify.SeverityInfo:
-		if alerts.DesktopNotify && onNotify != nil &&
-			(ev.Type == notify.TypeFailover || ev.Type == notify.TypeRecovered || ev.Type == notify.TypeTest) {
-			onNotify(ev.Title, ev.Message, false)
-		}
+	if notify.ShouldDesktopNotify(ev, alerts) && onNotify != nil {
+		onNotify(ev.Title, ev.Message, ev.Severity == notify.SeverityCritical)
+	}
+	if notify.ShouldCriticalPopup(ev, alerts) && onCritical != nil {
+		onCritical(ev.Title, ev.Message)
 	}
 }
 

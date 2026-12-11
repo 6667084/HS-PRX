@@ -69,3 +69,56 @@ func TestRemoteDNSWireProbeAndProviderNames(t *testing.T) {
 		t.Fatal("expected error on 503 DoH server")
 	}
 }
+
+func TestDoHProbeWarmupExcludesColdHandshakeSkew(t *testing.T) {
+	var hits int
+	dohSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		q, _ := io.ReadAll(r.Body)
+		if hits == 1 {
+			// Simulate slow cold TLS/connection handshake on first request.
+			time.Sleep(110 * time.Millisecond)
+		} else {
+			// Steady-state warm queries are fast (~5ms).
+			time.Sleep(5 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildMockDNSAnswer(q))
+	}))
+	defer dohSrv.Close()
+
+	pkt := buildDNSQueryPacket(0x4321, "www.gstatic.com")
+	ms, jitter, err := probeDoHViaProxyDetailed(context.Background(), dohSrv.URL+"/dns-query", nil, 4*time.Second, pkt, 0x4321)
+	if err != nil {
+		t.Fatalf("expected healthy DoH probe, got err=%v", err)
+	}
+	if hits < 3 {
+		t.Fatalf("expected warmup + at least 2 warm queries, got %d hits", hits)
+	}
+	if ms >= 80 {
+		t.Fatalf("expected warm steady-state latency (<80ms, excluding 110ms cold warmup), got %dms (jitter=%dms)", ms, jitter)
+	}
+
+	med, jit := summarizeDNSSamples([]int64{18, 22, 180})
+	if med != 22 || jit <= 0 {
+		t.Fatalf("expected median 22 with positive jitter, got med=%d jit=%d", med, jit)
+	}
+
+	// Follow-up HTTP 503 failure on warm queries must NOT be masked as healthy.
+	var failHits int
+	flakySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failHits++
+		q, _ := io.ReadAll(r.Body)
+		if failHits == 1 {
+			w.Header().Set("Content-Type", "application/dns-message")
+			_, _ = w.Write(buildMockDNSAnswer(q))
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer flakySrv.Close()
+
+	if _, _, err := probeDoHViaProxyDetailed(context.Background(), flakySrv.URL+"/dns-query", nil, 3*time.Second, pkt, 0x4321); err == nil {
+		t.Fatal("expected error when follow-up warm DoH queries return 503")
+	}
+}

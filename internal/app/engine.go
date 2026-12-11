@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.13.0"
+	Version   = "1.14.0"
 	BuildMode = "cli"
 )
 
@@ -213,7 +213,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，可在 Web「设置 → HS-PRX 应用程序」升级或执行 hs-prx update app", latest)
 		}
 		notifier.Emit(notify.Event{
-			Type:     notify.TypeSystem,
+			Type:     notify.TypeAppUpdate,
 			Severity: notify.SeverityInfo,
 			Title:    "HS-PRX 发现新版本",
 			Message:  msg,

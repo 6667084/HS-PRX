@@ -265,6 +265,7 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @property (assign, nonatomic) BOOL alertOpen;
 @property (assign, nonatomic) NSInteger windowReloadAttempts;
 @property (assign, nonatomic) NSInteger popoverReloadAttempts;
+@property (assign, nonatomic) CGFloat desiredPopoverHeight;
 
 - (void)showMainUI:(id)sender;
 - (void)toggleMainUI:(id)sender;
@@ -831,18 +832,34 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
 - (NSSize)computePopoverSize {
     NSScreen *scr = self.statusItem.button.window.screen ?: [NSScreen mainScreen];
-    CGFloat w = 424.0;
-    CGFloat h = 568.0;
+    CGFloat maxW = 424.0;
+    CGFloat maxH = 620.0;
     if (scr) {
         NSRect vis = scr.visibleFrame;
-        if (vis.size.width > 320.0) {
-            w = MIN(w, vis.size.width - 24.0);
+        if (vis.size.width > 0.0) {
+            maxW = MAX(240.0, MIN(424.0, vis.size.width - 24.0));
         }
-        if (vis.size.height > 320.0) {
-            h = MIN(h, vis.size.height - 28.0);
+        if (vis.size.height > 0.0) {
+            maxH = MAX(180.0, MIN(620.0, vis.size.height - 28.0));
         }
     }
-    return NSMakeSize(MAX(w, 360.0), MAX(h, 380.0));
+    CGFloat minW = MIN(360.0, maxW);
+    CGFloat minH = MIN(180.0, maxH);
+    CGFloat w = MAX(minW, MIN(424.0, maxW));
+    CGFloat h = self.desiredPopoverHeight > 0.0 ? self.desiredPopoverHeight : MIN(568.0, maxH);
+    h = MAX(minH, MIN(h, maxH));
+    return NSMakeSize(w, h);
+}
+
+- (void)updatePopoverContentHeight:(CGFloat)requestedHeight {
+    if (requestedHeight <= 0.0) return;
+    self.desiredPopoverHeight = requestedHeight;
+    if (!self.popover) return;
+    NSSize sz = [self computePopoverSize];
+    if (fabs(self.popover.contentSize.height - sz.height) >= 1.5 ||
+        fabs(self.popover.contentSize.width - sz.width) >= 1.5) {
+        self.popover.contentSize = sz;
+    }
 }
 
 - (void)showPopover {
@@ -1210,6 +1227,10 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
         [self showPopover];
     } else if ([action isEqualToString:@"closePopover"]) {
         [self closePopover];
+    } else if ([action isEqualToString:@"resizePopover"]) {
+        if ([dict[@"height"] isKindOfClass:[NSNumber class]]) {
+            [self updatePopoverContentHeight:(CGFloat)[dict[@"height"] doubleValue]];
+        }
     } else if ([action isEqualToString:@"setTheme"]) {
         NSString *theme = [dict[@"theme"] isKindOfClass:[NSString class]] ? dict[@"theme"] : @"auto";
         [self applyThemeMode:theme];

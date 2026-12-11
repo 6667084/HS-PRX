@@ -219,10 +219,77 @@ type HealthConfig struct {
 	AutoRecover      bool   `json:"auto_recover"`
 }
 
+type AlertEventSwitches struct {
+	AllDown       *bool `json:"all_down,omitempty"`       // 全部节点故障
+	Failover      *bool `json:"failover,omitempty"`       // 节点故障转移
+	Recovered     *bool `json:"recovered,omitempty"`      // 高优先级节点恢复切回
+	FastestSwitch *bool `json:"fastest_switch,omitempty"` // 分组自动切换最快节点
+	DNSSwitch     *bool `json:"dns_switch,omitempty"`     // 远端加密 DNS 自动切换
+	Updates       *bool `json:"updates,omitempty"`        // 应用 / 内核 / 规则更新
+	System        *bool `json:"system,omitempty"`         // 内核异常与端口监听提醒
+}
+
+func (s *AlertEventSwitches) Normalize() {
+	if s.AllDown == nil {
+		s.AllDown = boolPtr(true)
+	}
+	if s.Failover == nil {
+		s.Failover = boolPtr(true)
+	}
+	if s.Recovered == nil {
+		s.Recovered = boolPtr(true)
+	}
+	if s.FastestSwitch == nil {
+		s.FastestSwitch = boolPtr(true)
+	}
+	if s.DNSSwitch == nil {
+		s.DNSSwitch = boolPtr(true)
+	}
+	if s.Updates == nil {
+		s.Updates = boolPtr(true)
+	}
+	if s.System == nil {
+		s.System = boolPtr(true)
+	}
+}
+
+func boolOrTrue(v *bool) bool {
+	if v == nil {
+		return true
+	}
+	return *v
+}
+
 type AlertConfig struct {
-	DesktopNotify bool   `json:"desktop_notify"`
-	CriticalPopup bool   `json:"critical_popup"`
-	WebhookURL    string `json:"webhook_url,omitempty"`
+	DesktopNotify bool               `json:"desktop_notify"`
+	CriticalPopup bool               `json:"critical_popup"`
+	WebhookURL    string             `json:"webhook_url,omitempty"`
+	NotifyEvents  AlertEventSwitches `json:"notify_events"`
+}
+
+// IsEventEnabled reports whether notifications for the given event type are enabled.
+// Unset (nil) pointers default to true so legacy configs remain fully backward-compatible.
+func (a AlertConfig) IsEventEnabled(eventType string) bool {
+	switch strings.ToLower(strings.TrimSpace(eventType)) {
+	case "all_down":
+		return boolOrTrue(a.NotifyEvents.AllDown)
+	case "failover":
+		return boolOrTrue(a.NotifyEvents.Failover)
+	case "recovered":
+		return boolOrTrue(a.NotifyEvents.Recovered)
+	case "fastest_switch":
+		return boolOrTrue(a.NotifyEvents.FastestSwitch)
+	case "dns_switch":
+		return boolOrTrue(a.NotifyEvents.DNSSwitch)
+	case "core_updated", "rules_updated", "app_update":
+		return boolOrTrue(a.NotifyEvents.Updates)
+	case "system":
+		return boolOrTrue(a.NotifyEvents.System)
+	case "test":
+		return true
+	default:
+		return true
+	}
 }
 
 type UpdateConfig struct {
@@ -326,6 +393,15 @@ func DefaultConfig() Config {
 		Alerts: AlertConfig{
 			DesktopNotify: true,
 			CriticalPopup: true,
+			NotifyEvents: AlertEventSwitches{
+				AllDown:       boolPtr(true),
+				Failover:      boolPtr(true),
+				Recovered:     boolPtr(true),
+				FastestSwitch: boolPtr(true),
+				DNSSwitch:     boolPtr(true),
+				Updates:       boolPtr(true),
+				System:        boolPtr(true),
+			},
 		},
 		Updates: UpdateConfig{
 			CoreAutoUpdate:     true,
@@ -546,6 +622,7 @@ func (c *Config) Normalize() {
 	if strings.TrimSpace(c.Health.ProbeURL) == "" {
 		c.Health.ProbeURL = "https://www.gstatic.com/generate_204"
 	}
+	c.Alerts.NotifyEvents.Normalize()
 	if c.Updates.CoreIntervalHours <= 0 {
 		c.Updates.CoreIntervalHours = 24
 	}
@@ -751,6 +828,9 @@ func (c Config) Validate() error {
 
 	if err := validateDNSAddress(c.DNS.RemoteDNS, false); err != nil {
 		return fmt.Errorf("远端加密 DNS 无效：%w", err)
+	}
+	if len(c.DNS.RemoteDNSList) > 16 {
+		return fmt.Errorf("候选远端加密 DNS 最多支持 16 个")
 	}
 	for _, r := range c.DNS.RemoteDNSList {
 		if err := validateDNSAddress(r, false); err != nil {
@@ -1302,6 +1382,45 @@ func (s *Store) Save(cfg Config) error {
 	return s.withFileLock(true, func() error {
 		return writeAtomic(s.paths.ConfigFile, cfg)
 	})
+}
+
+// Update atomically loads, mutates, validates, and persists the config under a single
+// cross-process exclusive file lock so concurrent offline CLI writes never overwrite each other.
+func (s *Store) Update(fn func(*Config) error) (Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out Config
+	err := s.withFileLock(true, func() error {
+		var cfg Config
+		data, err := os.ReadFile(s.paths.ConfigFile)
+		if errors.Is(err, os.ErrNotExist) {
+			cfg = DefaultConfig()
+		} else if err != nil {
+			return fmt.Errorf("read config: %w", err)
+		} else {
+			cfg = DefaultConfig()
+			cfg.Groups = nil
+			cfg.Endpoints = nil
+			cfg.Routing.IPv6Mode = ""
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				return fmt.Errorf("parse config %s: %w", s.paths.ConfigFile, err)
+			}
+			cfg.Normalize()
+		}
+		if err := fn(&cfg); err != nil {
+			return err
+		}
+		cfg.Normalize()
+		if err := cfg.Validate(); err != nil {
+			return err
+		}
+		if err := writeAtomic(s.paths.ConfigFile, cfg); err != nil {
+			return err
+		}
+		out = cfg
+		return nil
+	})
+	return out, err
 }
 
 func writeAtomic(path string, v any) error {

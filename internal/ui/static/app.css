@@ -1403,8 +1403,8 @@ body.is-popover .toast {
    Magpie-Style Menu Bar Popover (?view=popover, 424 x 468)
    ============================================================ */
 body.is-popover {
-  height: 100vh;
-  min-height: 100vh;
+  height: auto;
+  min-height: 0;
   overflow: hidden;
   background-color: var(--bg);
   background-image: none;
@@ -1413,7 +1413,9 @@ body.is-popover {
   display: flex;
   flex-direction: column;
   width: 100%;
-  height: 100vh;
+  height: auto;
+  max-height: 100vh;
+  max-height: 100dvh;
   background: var(--bg);
   overflow: hidden;
 }
@@ -1468,9 +1470,13 @@ body.ui-ready .pop-icon-btn {
 }
 
 .pop-body {
-  flex: 1;
+  flex: 0 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: 9px 12px 10px;
+  overscroll-behavior: contain;
+  padding: 9px 12px 8px;
+}
+.pop-body-inner {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1897,6 +1903,10 @@ body.ui-ready .pop-heat-card {
   border-radius: 12px;
   border: 1px dashed var(--border-strong);
   background: color-mix(in srgb, var(--surface) 45%, transparent);
+}
+.pop-card.is-single-row .pop-service-row {
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 .pop-card.is-single-row .pop-route-row {
   margin-top: 0;
@@ -4142,7 +4152,247 @@ body.ui-ready .node-group-body {
   transition: width 100ms linear;
 }
 
+/* ============================================================
+   Node Group Strategy Badge & Active In-Use Node Highlights
+   ============================================================ */
+.node-strategy-badge {
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 120ms ease, background-color 120ms ease, transform 90ms ease;
+}
+.node-strategy-badge:hover {
+  border-color: var(--border-strong);
+  filter: brightness(0.96);
+}
+.node-strategy-badge:active {
+  transform: scale(0.97);
+}
+.node-group-active-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+  max-width: 220px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-group-active-chip strong {
+  color: var(--ink);
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.node-item-row.is-active-node {
+  background: color-mix(in srgb, var(--ok-bg) 52%, var(--surface));
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+.node-item-row.is-active-node:hover {
+  background: color-mix(in srgb, var(--ok-bg) 72%, var(--surface));
+}
+.node-inuse-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+}
+.node-inuse-badge .dot {
+  width: 5.5px;
+  height: 5.5px;
+}
+
+/* Group modal inline notification toggle for fastest strategy */
+.group-notify-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+.group-notify-opt-meta {
+  min-width: 0;
+  flex: 1;
+}
+.group-notify-opt-title {
+  font-size: 12.5px;
+  font-weight: 580;
+  color: var(--ink);
+}
+.group-notify-opt-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+/* ============================================================
+   Settings Page Balanced Two-Column Flow & Native Collapsible Details
+   ============================================================ */
+.sys-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+.sys-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+@media (max-width: 860px) {
+  .sys-columns {
+    grid-template-columns: 1fr;
+  }
+}
+.sys-card {
+  overflow: hidden;
+}
+.sys-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 18px 11px;
+  border-bottom: 1px solid var(--divider);
+}
+.sys-card-list {
+  border-radius: 0;
+}
+
+.stack-xs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sys-fold {
+  border-top: 1px solid var(--divider);
+}
+.sys-fold.sys-fold-inset {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.sys-card-fold {
+  overflow: hidden;
+}
+.sys-fold-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  font-size: 12.5px;
+  font-weight: 580;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+.sys-fold-summary::-webkit-details-marker {
+  display: none;
+}
+.sys-fold-summary:hover {
+  background: var(--surface-hover);
+}
+.sys-fold-summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-right: 1.7px solid var(--muted);
+  border-bottom: 1.7px solid var(--muted);
+  transform: rotate(-45deg);
+  margin-right: 2px;
+  transition: transform 180ms ease, border-color 120ms ease;
+}
+details[open] > .sys-fold-summary::before {
+  transform: rotate(45deg);
+  border-color: var(--ink);
+}
+.sys-fold-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.sys-card-fold-summary {
+  padding: 12px 18px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.sys-card-fold[open] > .sys-card-fold-summary {
+  border-bottom: 1px solid var(--divider);
+}
+.sys-fold-inset > .sys-fold-summary {
+  padding: 9px 12px;
+}
+.sys-fold-inset[open] > .sys-fold-summary {
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface-subtle);
+}
+.sys-fold-body {
+  background: var(--surface);
+}
+.sys-fold-pad {
+  padding: 11px 14px 12px;
+}
+details.sys-fold::details-content,
+details.sys-card-fold::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+details.sys-fold:not([open])::details-content,
+details.sys-card-fold:not([open])::details-content {
+  block-size: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  details.sys-fold::details-content,
+  details.sys-card-fold::details-content {
+    transition: block-size 220ms ease, content-visibility 220ms ease allow-discrete;
+  }
+}
+
+.notify-event-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--divider);
+}
+.notify-event-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.notify-event-row:first-child {
+  padding-top: 0;
+}
+.notify-event-meta {
+  min-width: 0;
+  flex: 1;
+}
+.notify-event-title {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--ink);
+  line-height: 1.3;
+}
+.notify-event-sub {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .sys-fold-summary::before {
+    transition: none !important;
+  }
   .flow-line-moving-in,
   .flow-line-moving-out,
   .flow-hub.is-live,

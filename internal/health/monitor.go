@@ -8,7 +8,9 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,9 +35,14 @@ const (
 	ProbeModeSpeed   = "speed" // Real download throughput test only
 	ProbeModeAll     = "all"   // Sequential per-node: Real Latency -> TCP Ping -> Real Speed
 
-	maxProbeConcurrency    = 16
+	maxProbeConcurrency    = 8
+	maxTCPProbeConcurrency = 10
 	defaultSpeedTestMaxB   = 10 << 20 // 10 MiB cap per node speed test
 	defaultSpeedTestWindow = 8 * time.Second
+
+	latencyWindowSize     = 3
+	latencyWindowMaxAge   = 3 * time.Minute
+	fastestSwitchCooldown = 20 * time.Second
 )
 
 var DefaultSpeedTestURLs = []string{
@@ -47,10 +54,12 @@ var DefaultSpeedTestURLs = []string{
 var ErrCoreNotRunning = errors.New("sing-box 内核未运行")
 
 type NodeStatus struct {
-	NodeID           string    `json:"node_id"`
-	Status           string    `json:"status"`
-	LatencyMS        int64     `json:"latency_ms"`
-	TCPPingMS        int64     `json:"tcp_ping_ms"`
+	NodeID            string    `json:"node_id"`
+	Status            string    `json:"status"`
+	LatencyMS         int64     `json:"latency_ms"`
+	SmoothedLatencyMS int64     `json:"smoothed_latency_ms,omitempty"`
+	LatencyJitterMS   int64     `json:"latency_jitter_ms,omitempty"`
+	TCPPingMS         int64     `json:"tcp_ping_ms"`
 	TCPPingError     string    `json:"tcp_ping_error,omitempty"`
 	SpeedBPS         int64     `json:"speed_bps"`
 	SpeedMbps        float64   `json:"speed_mbps"`
@@ -143,6 +152,9 @@ func (p *SingboxProber) TCPPing(ctx context.Context, server string, port int, ti
 }
 
 // MeasureTCPPing measures the direct TCP 3-way handshake RTT to server:port.
+// It resolves the host first (so local DNS lookup latency does not skew TCP RTT)
+// and performs adaptive multi-sampling (2 handshakes, plus a 3rd median tie-breaker
+// when variance is high) to return a stable, accurate latency reading.
 func MeasureTCPPing(ctx context.Context, server string, port int, timeout time.Duration) (int64, error) {
 	host := strings.TrimSpace(server)
 	if host == "" || port < 1 || port > 65535 {
@@ -151,21 +163,95 @@ func MeasureTCPPing(ctx context.Context, server string, port int, timeout time.D
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	overallCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	dialer := &net.Dialer{Timeout: timeout}
-	start := time.Now()
-	conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
-	if err != nil {
-		return 0, err
+	// Pre-resolve hostname outside the TCP RTT timer when host is not an IP literal.
+	// Keep all resolved addresses (IPv4 first, then IPv6) so a dead primary IP still falls back cleanly.
+	var candidates []string
+	if net.ParseIP(strings.Trim(host, "[]")) == nil {
+		resTimeout := timeout / 2
+		if resTimeout > 2*time.Second {
+			resTimeout = 2 * time.Second
+		}
+		if resTimeout < 400*time.Millisecond {
+			resTimeout = timeout
+		}
+		resCtx, resCancel := context.WithTimeout(overallCtx, resTimeout)
+		ips, err := net.DefaultResolver.LookupIPAddr(resCtx, host)
+		resCancel()
+		if err != nil {
+			return 0, err
+		}
+		var v4s, v6s []string
+		for _, ipAddr := range ips {
+			if v4 := ipAddr.IP.To4(); v4 != nil {
+				v4s = append(v4s, v4.String())
+			} else if len(ipAddr.IP) > 0 {
+				v6s = append(v6s, ipAddr.IP.String())
+			}
+		}
+		candidates = append(v4s, v6s...)
 	}
-	ms := time.Since(start).Milliseconds()
-	_ = conn.Close()
-	if ms < 1 {
-		ms = 1
+	if len(candidates) == 0 {
+		candidates = []string{host}
 	}
-	return ms, nil
+
+	portStr := strconv.Itoa(port)
+	dialTarget := func(target string) (int64, error) {
+		rem := remainingBudget(overallCtx, timeout)
+		if rem < 80*time.Millisecond {
+			return 0, context.DeadlineExceeded
+		}
+		d := &net.Dialer{Timeout: rem}
+		start := time.Now()
+		conn, err := d.DialContext(overallCtx, "tcp", target)
+		if err != nil {
+			return 0, err
+		}
+		ms := time.Since(start).Milliseconds()
+		_ = conn.Close()
+		if ms < 1 {
+			ms = 1
+		}
+		return ms, nil
+	}
+
+	var first int64
+	var connectedTarget string
+	var lastErr error
+	for _, cand := range candidates {
+		t := net.JoinHostPort(cand, portStr)
+		ms, err := dialTarget(t)
+		if err == nil {
+			first = ms
+			connectedTarget = t
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		if overallCtx.Err() != nil {
+			break
+		}
+	}
+	if lastErr != nil {
+		return 0, lastErr
+	}
+	samples := []int64{first}
+
+	if remainingBudget(overallCtx, timeout) > maxInt64Dur(first*2+120, 250) {
+		if second, err2 := dialTarget(connectedTarget); err2 == nil {
+			samples = append(samples, second)
+			diff := absInt64(first - second)
+			base := minInt64(first, second)
+			if diff > maxInt64(15, base/4) && remainingBudget(overallCtx, timeout) > maxInt64Dur(base*2+120, 250) {
+				if third, err3 := dialTarget(connectedTarget); err3 == nil {
+					samples = append(samples, third)
+				}
+			}
+		}
+	}
+	return stableLatencyValue(samples), nil
 }
 
 func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL string, timeout time.Duration) (int64, error) {
@@ -173,14 +259,21 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 	if !ok {
 		return 0, ErrCoreNotRunning
 	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	proxyURL := &url.URL{
 		Scheme: "http",
 		User:   url.UserPassword(singbox.NodeTag(nodeID), secret),
 		Host:   addr,
 	}
+	// Keep-Alive transport: request #1 warms up the AnyTLS tunnel + upstream TLS handshake,
+	// then requests #2/#3 measure steady-state round-trip proxy latency when the connection is truly reused.
 	tr := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
-		DisableKeepAlives:     true,
+		DisableKeepAlives:     false,
+		MaxIdleConns:          2,
+		MaxIdleConnsPerHost:   2,
 		ForceAttemptHTTP2:     false,
 		ResponseHeaderTimeout: timeout,
 		TLSHandshakeTimeout:   timeout,
@@ -189,46 +282,191 @@ func (p *SingboxProber) Probe(ctx context.Context, nodeID string, probeURL strin
 
 	client := &http.Client{
 		Transport: tr,
-		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	// Give multi-sample probing slightly more total budget than a single cold request while keeping it bounded.
+	totalBudget := timeout + minDuration(timeout/2, 2500*time.Millisecond)
+	overallCtx, cancel := context.WithTimeout(ctx, totalBudget)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("User-Agent", "HS-PRX-Probe/1.6")
+	const maxDrainBytes = 64 << 10
+	doOnce := func(stepTimeout time.Duration) (ms int64, reusable bool, reused bool, err error) {
+		reqCtx, reqCancel := context.WithTimeout(overallCtx, stepTimeout)
+		defer reqCancel()
 
-	start := time.Now()
-	p.probeBytesUp.Add(256)
-	resp, err := client.Do(req)
-	if err != nil {
-		// If core stopped or reloaded mid-probe, mark as ErrCoreNotRunning so it never poisons node health.
-		if _, _, curGen, stillOK := p.Manager.ProbeEndpoint(); !stillOK || curGen != gen {
-			return 0, ErrCoreNotRunning
+		var gotReused bool
+		trace := &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				gotReused = info.Reused
+			},
 		}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, trace), http.MethodGet, probeURL, nil)
+		if err != nil {
+			return 0, false, false, err
+		}
+		req.Header.Set("User-Agent", "HS-PRX-Probe/1.6")
+
+		start := time.Now()
+		p.probeBytesUp.Add(256)
+		resp, err := client.Do(req)
+		if err != nil {
+			// If core stopped or reloaded mid-probe, mark as ErrCoreNotRunning so it never poisons node health.
+			if _, _, curGen, stillOK := p.Manager.ProbeEndpoint(); !stillOK || curGen != gen {
+				return 0, false, false, ErrCoreNotRunning
+			}
+			return 0, false, false, err
+		}
+		nRead, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes+1))
+		_ = resp.Body.Close()
+		p.probeBytesDown.Add(nRead + 256)
+
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return 0, false, gotReused, fmt.Errorf("探测读取响应失败: %w", readErr)
+		}
+		if resp.StatusCode >= 400 {
+			return 0, false, gotReused, fmt.Errorf("探测返回 HTTP %d", resp.StatusCode)
+		}
+		ms = time.Since(start).Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		// Only mark reusable when the server kept the connection alive AND the body was drained to EOF.
+		fullyDrained := nRead <= maxDrainBytes
+		return ms, !resp.Close && fullyDrained, gotReused, nil
+	}
+
+	// 1. Warmup + liveness request.
+	coldMS, canReuse, _, err := doOnce(timeout)
+	if err != nil {
 		return 0, err
 	}
-	nRead, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	p.probeBytesDown.Add(nRead + 256)
 
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		return 0, fmt.Errorf("探测读取响应失败: %w", readErr)
+	// 2. Steady-state follow-up samples on the warmed tunnel (only counted as warm when truly reused).
+	warmSamples := make([]int64, 0, 3)
+	coldSamples := []int64{coldMS}
+	perWarmBudget := minDuration(timeout, 2500*time.Millisecond)
+	if canReuse && remainingBudget(overallCtx, totalBudget) > 300*time.Millisecond {
+		if w1, canReuse1, reused1, err1 := doOnce(minDuration(perWarmBudget, remainingBudget(overallCtx, totalBudget))); err1 == nil {
+			if reused1 {
+				warmSamples = append(warmSamples, w1)
+			} else {
+				coldSamples = append(coldSamples, w1)
+			}
+			if canReuse1 && reused1 && remainingBudget(overallCtx, totalBudget) > maxInt64Dur(w1*2+120, 280) {
+				if w2, canReuse2, reused2, err2 := doOnce(minDuration(perWarmBudget, remainingBudget(overallCtx, totalBudget))); err2 == nil {
+					if reused2 {
+						warmSamples = append(warmSamples, w2)
+					} else {
+						coldSamples = append(coldSamples, w2)
+					}
+					if len(warmSamples) == 2 {
+						diff := absInt64(warmSamples[0] - warmSamples[1])
+						base := minInt64(warmSamples[0], warmSamples[1])
+						if canReuse2 && diff > maxInt64(20, base/4) && remainingBudget(overallCtx, totalBudget) > maxInt64Dur(base*2+120, 280) {
+							if w3, _, reused3, err3 := doOnce(minDuration(perWarmBudget, remainingBudget(overallCtx, totalBudget))); err3 == nil && reused3 {
+								warmSamples = append(warmSamples, w3)
+							} else if errors.Is(err3, ErrCoreNotRunning) {
+								return 0, err3
+							}
+						}
+					}
+				} else if errors.Is(err2, ErrCoreNotRunning) {
+					return 0, err2
+				}
+			}
+		} else if errors.Is(err1, ErrCoreNotRunning) {
+			return 0, err1
+		}
 	}
-	if resp.StatusCode >= 400 {
-		return 0, fmt.Errorf("探测返回 HTTP %d", resp.StatusCode)
+
+	if len(warmSamples) == 0 {
+		// Server closed connection or body prevented reuse: take one more cold sample if budget allows.
+		if len(coldSamples) == 1 && remainingBudget(overallCtx, totalBudget) > maxInt64Dur(coldMS+250, 400) {
+			if s2, _, _, err2 := doOnce(minDuration(perWarmBudget, remainingBudget(overallCtx, totalBudget))); err2 == nil {
+				coldSamples = append(coldSamples, s2)
+			} else if errors.Is(err2, ErrCoreNotRunning) {
+				return 0, err2
+			}
+		}
+		return stableLatencyValue(coldSamples), nil
 	}
-	ms := time.Since(start).Milliseconds()
-	if ms < 1 {
-		ms = 1
+
+	steadyMS := stableLatencyValue(warmSamples)
+	// Mild cold-connect penalty only when tunnel establishment was disproportionately sluggish
+	// (e.g. severe packet loss during handshake), so lossy nodes don't hide behind a lucky warm RTT.
+	if coldMS > 1200 && coldMS > steadyMS*5 {
+		penalty := (coldMS - steadyMS*4) / 5
+		if penalty > 150 {
+			penalty = 150
+		}
+		steadyMS += penalty
 	}
-	return ms, nil
+	if steadyMS < 1 {
+		steadyMS = 1
+	}
+	return steadyMS, nil
+}
+
+func remainingBudget(ctx context.Context, fallback time.Duration) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return time.Until(deadline)
+	}
+	return fallback
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt64Dur(msA, msB int64) time.Duration {
+	if msA > msB {
+		return time.Duration(msA) * time.Millisecond
+	}
+	return time.Duration(msB) * time.Millisecond
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func minInt64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// stableLatencyValue computes a spike-resistant latency estimate from 1..N samples.
+// For 2 samples it returns their rounded mean; for 3+ samples it returns the median.
+func stableLatencyValue(samples []int64) int64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	if len(samples) == 1 {
+		return samples[0]
+	}
+	cp := append([]int64(nil), samples...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	if len(cp) == 2 {
+		return (cp[0] + cp[1] + 1) / 2
+	}
+	return cp[len(cp)/2]
 }
 
 // SpeedTest measures real download throughput over the specified AnyTLS node via sing-box's
@@ -389,6 +627,11 @@ func (p *SingboxProber) LookupNodeGeo(ctx context.Context, nodeID string, server
 	return geoip.LookupServerHost(ctx, server, timeout)
 }
 
+type timedLatency struct {
+	ms int64
+	at time.Time
+}
+
 type Monitor struct {
 	mu           sync.RWMutex
 	cfg          config.Config
@@ -402,7 +645,9 @@ type Monitor struct {
 	wakeGraceEnd time.Time
 	startupGrace time.Time
 	nodes        map[string]*NodeStatus
+	latHistory   map[string][]timedLatency
 	endpoints    map[string]*EndpointStatus
+	lastFastAt   map[string]time.Time
 	onStateDelta func()
 	paused       bool
 	progress     ProbeProgress
@@ -431,7 +676,9 @@ func NewMonitor(cfg config.Config, prober Prober, switcher Switcher, notifier *n
 		notifier:    notifier,
 		network:     NetworkState{Online: true},
 		nodes:       map[string]*NodeStatus{},
+		latHistory:  map[string][]timedLatency{},
 		endpoints:   map[string]*EndpointStatus{},
+		lastFastAt:  map[string]time.Time{},
 		wakeSignal:  make(chan struct{}, 1),
 		geoSem:      make(chan struct{}, 4),
 		geoInFlight: map[string]bool{},
@@ -849,6 +1096,11 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 				Status: StatusUnknown,
 			}
 			m.nodes[n.ID] = st
+		} else if prev, hadPrev := prevValidNodes[n.ID]; hadPrev && nodeConnectionChanged(prev, n) {
+			// Reset latency history when the node's upstream server/port/TLS parameters changed.
+			delete(m.latHistory, n.ID)
+			st.SmoothedLatencyMS = 0
+			st.LatencyJitterMS = 0
 		}
 		if info, manual := geoip.ManualInfo(n.CountryCode); manual {
 			applyGeoToStatus(st, info)
@@ -875,6 +1127,7 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 	for id := range m.nodes {
 		if _, ok := validNodes[id]; !ok {
 			delete(m.nodes, id)
+			delete(m.latHistory, id)
 		}
 	}
 
@@ -923,6 +1176,7 @@ func (m *Monitor) UpdateConfig(cfg config.Config) {
 	for id := range m.endpoints {
 		if _, ok := validEps[id]; !ok {
 			delete(m.endpoints, id)
+			delete(m.lastFastAt, id)
 		}
 	}
 	m.mu.Unlock()
@@ -944,7 +1198,15 @@ func stringSlicesEqual(a, b []string) bool {
 	return true
 }
 
-const fastestSwitchToleranceMS int64 = 30
+const fastestSwitchToleranceMS int64 = 25
+
+func fastestSwitchMargin(curScore int64) int64 {
+	rel := curScore * 15 / 100
+	if rel > fastestSwitchToleranceMS {
+		return rel
+	}
+	return fastestSwitchToleranceMS
+}
 
 func endpointGroupStrategy(cfg config.Config, ep config.Endpoint) string {
 	if ep.GroupID != "" {
@@ -955,18 +1217,39 @@ func endpointGroupStrategy(cfg config.Config, ep config.Endpoint) string {
 	return config.GroupStrategyOrder
 }
 
-func (m *Monitor) nodeLatencyLocked(nodeID string) int64 {
-	if st, ok := m.nodes[nodeID]; ok && st != nil {
-		return st.LatencyMS
-	}
-	return 0
+func nodeConnectionChanged(a, b config.Node) bool {
+	return a.Server != b.Server || a.Port != b.Port || a.SNI != b.SNI ||
+		a.Password != b.Password || a.Insecure != b.Insecure || a.Fingerprint != b.Fingerprint
 }
 
-// pickFastestHealthyLocked returns the healthy node in queue with the lowest measured real proxy latency.
-// Ties preserve queue order. If healthy nodes exist without a latency reading, falls back to the first healthy node.
+// nodeEffectiveScoreLocked returns a latency score based on the node's smoothed latency
+// (median over the recent window, rejecting single-sample spikes) plus a bounded jitter penalty
+// so consistently fast nodes beat spiky ones.
+func (m *Monitor) nodeEffectiveScoreLocked(nodeID string) int64 {
+	st, ok := m.nodes[nodeID]
+	if !ok || st == nil {
+		return 0
+	}
+	base := st.SmoothedLatencyMS
+	if base <= 0 {
+		base = st.LatencyMS
+	}
+	if base <= 0 {
+		return 0
+	}
+	penalty := st.LatencyJitterMS / 4
+	if penalty > 25 {
+		penalty = 25
+	}
+	return base + penalty
+}
+
+// pickFastestHealthyLocked returns the healthy node in queue with the lowest effective latency score
+// and its display latency (LatencyMS). Ties preserve queue order.
 func (m *Monitor) pickFastestHealthyLocked(queue []string) (string, int64) {
 	bestID := ""
-	var bestMS int64
+	var bestScore int64
+	var bestDisplayMS int64
 	firstHealthy := ""
 	for _, nid := range queue {
 		st, ok := m.nodes[nid]
@@ -976,13 +1259,15 @@ func (m *Monitor) pickFastestHealthyLocked(queue []string) (string, int64) {
 		if firstHealthy == "" {
 			firstHealthy = nid
 		}
-		if st.LatencyMS > 0 && (bestID == "" || st.LatencyMS < bestMS) {
+		score := m.nodeEffectiveScoreLocked(nid)
+		if score > 0 && (bestID == "" || score < bestScore) {
 			bestID = nid
-			bestMS = st.LatencyMS
+			bestScore = score
+			bestDisplayMS = st.LatencyMS
 		}
 	}
 	if bestID != "" {
-		return bestID, bestMS
+		return bestID, bestDisplayMS
 	}
 	return firstHealthy, 0
 }
@@ -1181,7 +1466,7 @@ func (m *Monitor) Start(ctx context.Context) {
 				lastMono = time.Now()
 				lastWall = lastMono.Round(0)
 				if !m.isSystemSleeping() {
-					m.ProbeAll(runCtx)
+					m.probeAllBackground(runCtx)
 					if m.NetworkState().Online {
 						m.RefreshGeoForAll()
 					}
@@ -1204,7 +1489,7 @@ func (m *Monitor) Start(ctx context.Context) {
 				lastWall = lastMono.Round(0)
 				if !m.isSystemSleeping() {
 					wasOffline := !m.NetworkState().Online
-					m.ProbeAll(runCtx)
+					m.probeAllBackground(runCtx)
 					if wasOffline && m.NetworkState().Online {
 						m.RefreshGeoForAll()
 					}
@@ -1421,7 +1706,7 @@ func (m *Monitor) ProbeNodeWithMode(ctx context.Context, nodeID, rawMode string)
 			return m.snapshotNode(n.ID), realErr
 		}
 		m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
-		m.evaluateEndpoints(ctx, gen)
+		m.evaluateEndpoints(ctx, gen, false)
 		m.fireDelta()
 		return m.snapshotNode(n.ID), realErr
 
@@ -1460,11 +1745,11 @@ func (m *Monitor) ProbeNodeWithMode(ctx context.Context, nodeID, rawMode string)
 				if realErr == nil {
 					m.markHostOnline()
 					m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
-					m.evaluateEndpoints(ctx, gen)
+					m.evaluateEndpoints(ctx, gen, false)
 					realOK = true
 				} else if !m.shouldSuppressFaultsAfterAllFailed(ctx) {
 					m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
-					m.evaluateEndpoints(ctx, gen)
+					m.evaluateEndpoints(ctx, gen, false)
 				}
 			}
 			if realErr != nil {
@@ -1567,15 +1852,19 @@ func (m *Monitor) ProbeNodeWithMode(ctx context.Context, nodeID, rawMode string)
 	}
 
 	m.recordProbeResult(sample, cfg.Health, gen)
-	m.evaluateEndpoints(ctx, gen)
+	m.evaluateEndpoints(ctx, gen, false)
 	m.fireDelta()
 	return m.snapshotNode(n.ID), sample.realErr
 }
 
 // ProbeAll probes every enabled node (real proxy latency + direct TCP ping) with bounded concurrency
-// and evaluates failover/recovery.
+// and evaluates failover/recovery immediately.
 func (m *Monitor) ProbeAll(ctx context.Context) map[string]NodeStatus {
-	return m.ProbeAllWithMode(ctx, ProbeModeDefault)
+	return m.probeNodesWithMode(ctx, nil, ProbeModeDefault, false)
+}
+
+func (m *Monitor) probeAllBackground(ctx context.Context) map[string]NodeStatus {
+	return m.probeNodesWithMode(ctx, nil, ProbeModeDefault, true)
 }
 
 // EvaluateNow re-evaluates all endpoint routing strategies immediately against current health metrics
@@ -1588,7 +1877,7 @@ func (m *Monitor) EvaluateNow(ctx context.Context) {
 	}
 	gen := m.cfgGen
 	m.mu.RUnlock()
-	m.evaluateEndpoints(ctx, gen)
+	m.evaluateEndpoints(ctx, gen, false)
 	m.fireDelta()
 }
 
@@ -1599,12 +1888,16 @@ func (m *Monitor) EvaluateNow(ctx context.Context) {
 //   - "all": sequential one-by-one full test per node (real -> tcp -> speed)
 //   - "": concurrent real latency + TCP Ping
 func (m *Monitor) ProbeAllWithMode(ctx context.Context, rawMode string) map[string]NodeStatus {
-	return m.ProbeNodesWithMode(ctx, nil, rawMode)
+	return m.probeNodesWithMode(ctx, nil, rawMode, false)
 }
 
 // ProbeNodesWithMode probes either the specified subset of enabled nodes (when nodeIDs is non-empty)
 // or all enabled nodes (when nodeIDs is empty), preserving configured node order.
 func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawMode string) map[string]NodeStatus {
+	return m.probeNodesWithMode(ctx, nodeIDs, rawMode, false)
+}
+
+func (m *Monitor) probeNodesWithMode(ctx context.Context, nodeIDs []string, rawMode string, background bool) map[string]NodeStatus {
 	mode, err := NormalizeProbeMode(rawMode)
 	if err != nil {
 		return m.NodeStatuses()
@@ -1614,6 +1907,12 @@ func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawM
 	paused := m.paused
 	cfg := m.cfg.Clone()
 	gen := m.cfgGen
+	activeIDs := make(map[string]struct{}, len(m.endpoints))
+	for _, epSt := range m.endpoints {
+		if epSt != nil && epSt.ActiveNodeID != "" {
+			activeIDs[epSt.ActiveNodeID] = struct{}{}
+		}
+	}
 	m.mu.RUnlock()
 
 	var filterSet map[string]struct{}
@@ -1627,7 +1926,8 @@ func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawM
 		}
 	}
 
-	enabled := make([]config.Node, 0, len(cfg.Nodes))
+	enabledActive := make([]config.Node, 0, len(activeIDs))
+	enabledOther := make([]config.Node, 0, len(cfg.Nodes))
 	for _, n := range cfg.Nodes {
 		if !n.Enabled {
 			continue
@@ -1637,8 +1937,13 @@ func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawM
 				continue
 			}
 		}
-		enabled = append(enabled, n)
+		if _, isAct := activeIDs[n.ID]; isAct && (mode == ProbeModeDefault || mode == ProbeModeReal) {
+			enabledActive = append(enabledActive, n)
+		} else {
+			enabledOther = append(enabledOther, n)
+		}
 	}
+	enabled := append(enabledActive, enabledOther...)
 	if len(enabled) == 0 {
 		return m.NodeStatuses()
 	}
@@ -1654,7 +1959,7 @@ func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawM
 			err error
 		}
 		results := make([]tcpRes, len(enabled))
-		sem := make(chan struct{}, maxProbeConcurrency)
+		sem := make(chan struct{}, maxTCPProbeConcurrency)
 		var wg sync.WaitGroup
 		for i, n := range enabled {
 			wg.Add(1)
@@ -1748,7 +2053,7 @@ func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawM
 			applied = true
 		}
 		if applied {
-			m.evaluateEndpoints(ctx, gen)
+			m.evaluateEndpoints(ctx, gen, background)
 			m.fireDelta()
 		}
 		return m.NodeStatuses()
@@ -1819,11 +2124,11 @@ func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawM
 					if realErr == nil {
 						m.markHostOnline()
 						m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
-						m.evaluateEndpoints(bCtx, gen)
+						m.evaluateEndpoints(bCtx, gen, false)
 						realOK = true
 					} else if !m.shouldSuppressFaultsAfterAllFailed(bCtx) {
 						m.recordProbeResult(probeSample{nodeID: n.ID, realMS: realMS, realErr: realErr}, cfg.Health, gen)
-						m.evaluateEndpoints(bCtx, gen)
+						m.evaluateEndpoints(bCtx, gen, false)
 					}
 				}
 			}
@@ -1959,7 +2264,7 @@ func (m *Monitor) ProbeNodesWithMode(ctx context.Context, nodeIDs []string, rawM
 	}
 
 	if appliedReal {
-		m.evaluateEndpoints(ctx, gen)
+		m.evaluateEndpoints(ctx, gen, background)
 	}
 
 	m.fireDelta()
@@ -2048,11 +2353,45 @@ func (m *Monitor) recordProbeResult(sample probeSample, hcfg config.HealthConfig
 	}
 
 	if sample.realErr == nil {
+		wasDown := st.Status == StatusDown
 		st.ConsecutiveFails = 0
 		st.ConsecutiveOK++
 		st.LatencyMS = sample.realMS
 		st.LastError = ""
 		st.LastOKAt = now
+
+		// Update bounded latency history to derive smoothed latency and jitter for stability-aware selection.
+		if m.latHistory == nil {
+			m.latHistory = map[string][]timedLatency{}
+		}
+		var hist []timedLatency
+		if !wasDown {
+			cutoff := now.Add(-latencyWindowMaxAge)
+			for _, item := range m.latHistory[sample.nodeID] {
+				if item.at.After(cutoff) {
+					hist = append(hist, item)
+				}
+			}
+		}
+		hist = append(hist, timedLatency{ms: sample.realMS, at: now})
+		if len(hist) > latencyWindowSize {
+			hist = hist[len(hist)-latencyWindowSize:]
+		}
+		m.latHistory[sample.nodeID] = hist
+		vals := make([]int64, len(hist))
+		for i, item := range hist {
+			vals[i] = item.ms
+		}
+		st.SmoothedLatencyMS = stableLatencyValue(vals)
+		if len(vals) >= 2 {
+			var sumDev int64
+			for _, v := range vals {
+				sumDev += absInt64(v - st.SmoothedLatencyMS)
+			}
+			st.LatencyJitterMS = sumDev / int64(len(vals))
+		} else {
+			st.LatencyJitterMS = 0
+		}
 
 		if st.Status == StatusUnknown || st.Status == StatusDegraded || st.ConsecutiveOK >= hcfg.RecoverThreshold {
 			st.Status = StatusHealthy
@@ -2066,6 +2405,9 @@ func (m *Monitor) recordProbeResult(sample probeSample, hcfg config.HealthConfig
 	st.ConsecutiveOK = 0
 	st.ConsecutiveFails++
 	st.LatencyMS = 0
+	st.SmoothedLatencyMS = 0
+	st.LatencyJitterMS = 0
+	delete(m.latHistory, sample.nodeID)
 	st.LastError = formatProbeErrorZH(sample.realErr, false)
 	// Hysteresis protection: a node already marked Down MUST stay Down until RecoverThreshold
 	// consecutive successes are reached (never downgrade Down -> Degraded on intermittent flap).
@@ -2115,7 +2457,7 @@ func formatProbeErrorZH(err error, isTCP bool) string {
 	}
 }
 
-func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
+func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64, background bool) {
 	m.evalMu.Lock()
 	defer m.evalMu.Unlock()
 
@@ -2230,17 +2572,31 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 		if isFastest {
 			if !epSt.ManualPinned && fastestHealthy != "" && fastestHealthy != current &&
 				(curHealth == StatusHealthy || curHealth == StatusUnknown) {
-				curMS := m.nodeLatencyLocked(current)
-				betterByMargin := fastestMS > 0 && (curMS <= 0 || curMS-fastestMS >= fastestSwitchToleranceMS)
+				curScore := m.nodeEffectiveScoreLocked(current)
+				candScore := m.nodeEffectiveScoreLocked(fastestHealthy)
+				margin := fastestSwitchMargin(curScore)
+				betterByMargin := candScore > 0 && (curScore <= 0 || curScore-candScore >= margin)
 				if curHealth == StatusUnknown || betterByMargin {
-					actions = append(actions, action{
-						endpoint:     ep,
-						fromNodeID:   current,
-						targetNodeID: fastestHealthy,
-						eventType:    notify.TypeRecovered,
-						reason:       "fastest",
-						targetMS:     fastestMS,
-					})
+					// Background ticks apply a brief cooldown to avoid ping-pong switching on volatile links,
+					// unless the candidate is drastically faster (>=80ms or 2x faster).
+					cooling := false
+					if background && curHealth == StatusHealthy {
+						if lastAt, ok := m.lastFastAt[ep.ID]; ok && time.Since(lastAt) < fastestSwitchCooldown {
+							if curScore-candScore < 80 && candScore*2 > curScore {
+								cooling = true
+							}
+						}
+					}
+					if !cooling {
+						actions = append(actions, action{
+							endpoint:     ep,
+							fromNodeID:   current,
+							targetNodeID: fastestHealthy,
+							eventType:    notify.TypeFastestSwitch,
+							reason:       "fastest",
+							targetMS:     fastestMS,
+						})
+					}
 				}
 			}
 			continue
@@ -2329,6 +2685,10 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 			st.AllDownAlerted = false
 			st.LastSwitchAt = time.Now()
 			if act.reason == "fastest" {
+				if m.lastFastAt == nil {
+					m.lastFastAt = map[string]time.Time{}
+				}
+				m.lastFastAt[act.endpoint.ID] = time.Now()
 				if act.targetMS > 0 {
 					st.LastSwitchMsg = fmt.Sprintf("自动优选最快 → %s (%dms)", toName, act.targetMS)
 				} else {
@@ -2356,7 +2716,7 @@ func (m *Monitor) evaluateEndpoints(ctx context.Context, expectedGen uint64) {
 			} else if act.reason == "fastest" {
 				title, msg := formatFastestSwitchMessage(cfg.Language, act.endpoint, fromName, toName, act.targetMS)
 				m.notifier.Emit(notify.Event{
-					Type:       notify.TypeRecovered,
+					Type:       notify.TypeFastestSwitch,
 					Severity:   notify.SeverityInfo,
 					Title:      title,
 					Message:    msg,

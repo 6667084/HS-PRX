@@ -754,11 +754,16 @@ func TestGroupFastestStrategyAndHysteresis(t *testing.T) {
 		t.Fatalf("hysteresis violated: switched on 15ms diff, got %s", got)
 	}
 
-	// 3. Significant improvement: n3 drops to 10ms (diff 35ms >= 30ms) -> auto-switch to n3!
+	// 3. Single transient spike on n3 (10ms after 80ms & 30ms -> smoothed median 30ms) must NOT cause hasty flap,
+	//    but a second confirmed low reading (10ms -> smoothed median 10ms) immediately switches to n3!
 	prober.set("n3", true, 10)
 	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n2" {
+		t.Fatalf("single spike should be smoothed out by median window, got %s", got)
+	}
+	mon.ProbeAll(ctx)
 	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n3" {
-		t.Fatalf("expected switch to n3 (10ms vs 45ms), got %s", got)
+		t.Fatalf("expected switch to n3 after confirmed 10ms vs 45ms, got %s", got)
 	}
 
 	// 4. Manual pin to n1 stays pinned even though n3 is much faster.
@@ -805,5 +810,57 @@ func TestProbeNodesWithModeSubset(t *testing.T) {
 	}
 	if st["n-b1"].Status != StatusUnknown || st["n-b1"].LatencyMS != 0 {
 		t.Fatalf("collapsed group node n-b1 must not be probed, got %+v", st["n-b1"])
+	}
+}
+
+func TestFastestSwitchEmitsFastestEventTypeAndStableLatency(t *testing.T) {
+	if got := stableLatencyValue([]int64{45, 220, 48}); got != 48 {
+		t.Fatalf("expected median 48 rejecting 220ms spike, got %d", got)
+	}
+	if got := stableLatencyValue([]int64{40, 44}); got != 42 {
+		t.Fatalf("expected rounded mean 42 for 2 samples, got %d", got)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Groups = []config.NodeGroup{
+		{ID: "grp-fast", Name: "极速组", Strategy: config.GroupStrategyFastest},
+	}
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "Node-1", GroupID: "grp-fast", Server: "1.1.1.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n2", Name: "Node-2", GroupID: "grp-fast", Server: "2.2.2.2", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].GroupID = "grp-fast"
+	cfg.Health.FailThreshold = 1
+	cfg.Health.RecoverThreshold = 1
+	cfg.Normalize()
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n1": true, "n2": true},
+		lat: map[string]int64{"n1": 140, "n2": 40},
+	}
+	switcher := &fakeSwitcher{selected: map[string]string{}}
+	disp := notify.NewDispatcher()
+	disp.SetSuppressOS(true)
+	mon := NewMonitor(cfg, prober, switcher, disp)
+	mon.ProbeAll(context.Background())
+
+	evs := disp.Events(10)
+	foundFastest := false
+	for _, ev := range evs {
+		if ev.Type == notify.TypeFastestSwitch {
+			foundFastest = true
+			break
+		}
+	}
+	if !foundFastest {
+		t.Fatalf("expected fastest_switch event type, got events: %+v", evs)
+	}
+
+	// Verify jitter computation across multiple samples.
+	prober.set("n1", true, 240)
+	mon.ProbeAll(context.Background())
+	st := mon.NodeStatuses()["n1"]
+	if st.LatencyJitterMS <= 0 || st.SmoothedLatencyMS <= 0 {
+		t.Fatalf("expected non-zero jitter and smoothed latency after varying samples, got %+v", st)
 	}
 }

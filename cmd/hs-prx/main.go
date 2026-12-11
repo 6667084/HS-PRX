@@ -2433,10 +2433,194 @@ func cmdUpdateAppViaPackage(ctx *cliContext) int {
 
 func cmdAlerts(ctx *cliContext, args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hs-prx alerts <test|events>")
+		fmt.Fprintln(os.Stderr, "usage: hs-prx alerts <get|set|test|events>")
 		return 2
 	}
 	switch args[0] {
+	case "get", "status":
+		var ac config.AlertConfig
+		if err := ctx.apiDo(http.MethodGet, "/api/alerts", nil, &ac); err != nil {
+			if !isDaemonUnreachable(err) {
+				return fail(err)
+			}
+			cfg, lerr := ctx.store.Load()
+			if lerr != nil {
+				return fail(lerr)
+			}
+			ac = cfg.Alerts
+		}
+		if ctx.jsonOut {
+			return printJSON(ac)
+		}
+		onOff := func(v bool) string {
+			if v {
+				return "开"
+			}
+			return "关"
+		}
+		fmt.Printf("系统通知: %s · 强提醒弹窗: %s\n", onOff(ac.DesktopNotify), onOff(ac.CriticalPopup))
+		if ac.WebhookURL != "" {
+			fmt.Printf("Webhook: %s\n", ac.WebhookURL)
+		}
+		fmt.Printf("通知分类: 全节点故障=%s 故障转移=%s 恢复切回=%s 自动最快=%s DNS切换=%s 更新=%s 系统异常=%s\n",
+			onOff(ac.IsEventEnabled(notify.TypeAllDown)),
+			onOff(ac.IsEventEnabled(notify.TypeFailover)),
+			onOff(ac.IsEventEnabled(notify.TypeRecovered)),
+			onOff(ac.IsEventEnabled(notify.TypeFastestSwitch)),
+			onOff(ac.IsEventEnabled(notify.TypeDNSSwitch)),
+			onOff(ac.IsEventEnabled(notify.TypeCoreUpdated)),
+			onOff(ac.IsEventEnabled(notify.TypeSystem)),
+		)
+		return 0
+
+	case "set":
+		fs := flag.NewFlagSet("alerts set", flag.ContinueOnError)
+		desktopStr := fs.String("desktop", "", "on|off：系统通知总开关")
+		criticalStr := fs.String("critical", "", "on|off：全部节点故障置顶强提醒弹窗")
+		webhookStr := fs.String("webhook", "", "Webhook 回调地址（传 clear 清空）")
+		evAllDown := fs.String("event-all-down", "", "on|off：全部节点故障通知")
+		evFailover := fs.String("event-failover", "", "on|off：节点故障转移通知")
+		evRecovered := fs.String("event-recovered", "", "on|off：高优先级节点恢复切回通知")
+		evFastest := fs.String("event-fastest", "", "on|off：分组自动切换最快节点通知")
+		evDNS := fs.String("event-dns", "", "on|off：远端加密 DNS 自动切换通知")
+		evUpdates := fs.String("event-updates", "", "on|off：应用/内核/规则更新通知")
+		evSystem := fs.String("event-system", "", "on|off：内核异常与端口监听提醒")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		parseOptBool := func(name, raw string) (*bool, error) {
+			raw = strings.ToLower(strings.TrimSpace(raw))
+			if raw == "" {
+				return nil, nil
+			}
+			switch raw {
+			case "on", "true", "1", "yes":
+				v := true
+				return &v, nil
+			case "off", "false", "0", "no":
+				v := false
+				return &v, nil
+			default:
+				return nil, fmt.Errorf("--%s 仅支持 on/off（收到 %q）", name, raw)
+			}
+		}
+		reqBody := map[string]any{}
+		evBody := map[string]bool{}
+		var deskPtr, critPtr *bool
+		var whPtr *string
+		var err error
+		if deskPtr, err = parseOptBool("desktop", *desktopStr); err != nil {
+			return fail(err)
+		}
+		if deskPtr != nil {
+			reqBody["desktop_notify"] = *deskPtr
+		}
+		if critPtr, err = parseOptBool("critical", *criticalStr); err != nil {
+			return fail(err)
+		}
+		if critPtr != nil {
+			reqBody["critical_popup"] = *critPtr
+		}
+		if strings.TrimSpace(*webhookStr) != "" {
+			v := strings.TrimSpace(*webhookStr)
+			if strings.EqualFold(v, "clear") || strings.EqualFold(v, "none") {
+				v = ""
+			}
+			whPtr = &v
+			reqBody["webhook_url"] = v
+		}
+		evSpecs := []struct {
+			flagName string
+			jsonKey  string
+			raw      string
+		}{
+			{"event-all-down", "all_down", *evAllDown},
+			{"event-failover", "failover", *evFailover},
+			{"event-recovered", "recovered", *evRecovered},
+			{"event-fastest", "fastest_switch", *evFastest},
+			{"event-dns", "dns_switch", *evDNS},
+			{"event-updates", "updates", *evUpdates},
+			{"event-system", "system", *evSystem},
+		}
+		for _, sp := range evSpecs {
+			ptr, perr := parseOptBool(sp.flagName, sp.raw)
+			if perr != nil {
+				return fail(perr)
+			}
+			if ptr != nil {
+				evBody[sp.jsonKey] = *ptr
+			}
+		}
+		if len(evBody) > 0 {
+			reqBody["notify_events"] = evBody
+		}
+		if len(reqBody) == 0 {
+			return fail(errors.New("请至少指定一个要修改的通知选项（例如 --event-fastest off）"))
+		}
+		var saved config.AlertConfig
+		var rawCur map[string]any
+		getErr := ctx.apiDo(http.MethodGet, "/api/alerts", nil, &rawCur)
+		if getErr == nil {
+			_, supportsEvents := rawCur["notify_events"]
+			if !supportsEvents {
+				if len(evBody) > 0 {
+					return fail(errors.New("当前运行中的服务端版本不支持通知分类开关，请先升级服务端"))
+				}
+				// Legacy server decodes full AlertConfig; merge untouched fields to avoid wiping them.
+				if _, ok := reqBody["desktop_notify"]; !ok {
+					if v, ok2 := rawCur["desktop_notify"]; ok2 {
+						reqBody["desktop_notify"] = v
+					}
+				}
+				if _, ok := reqBody["critical_popup"]; !ok {
+					if v, ok2 := rawCur["critical_popup"]; ok2 {
+						reqBody["critical_popup"] = v
+					}
+				}
+				if _, ok := reqBody["webhook_url"]; !ok {
+					if v, ok2 := rawCur["webhook_url"]; ok2 {
+						reqBody["webhook_url"] = v
+					}
+				}
+			}
+			if err := ctx.apiDo(http.MethodPut, "/api/alerts", reqBody, &saved); err != nil {
+				return fail(err)
+			}
+		} else {
+			if !isDaemonUnreachable(getErr) {
+				return fail(getErr)
+			}
+			if lerr := ctx.mutateOffline(func(c *config.Config) error {
+				if deskPtr != nil {
+					c.Alerts.DesktopNotify = *deskPtr
+				}
+				if critPtr != nil {
+					c.Alerts.CriticalPopup = *critPtr
+				}
+				if whPtr != nil {
+					c.Alerts.WebhookURL = *whPtr
+				}
+				setBoolPtr := func(dst **bool, key string) {
+					if v, ok := evBody[key]; ok {
+						cp := v
+						*dst = &cp
+					}
+				}
+				setBoolPtr(&c.Alerts.NotifyEvents.AllDown, "all_down")
+				setBoolPtr(&c.Alerts.NotifyEvents.Failover, "failover")
+				setBoolPtr(&c.Alerts.NotifyEvents.Recovered, "recovered")
+				setBoolPtr(&c.Alerts.NotifyEvents.FastestSwitch, "fastest_switch")
+				setBoolPtr(&c.Alerts.NotifyEvents.DNSSwitch, "dns_switch")
+				setBoolPtr(&c.Alerts.NotifyEvents.Updates, "updates")
+				setBoolPtr(&c.Alerts.NotifyEvents.System, "system")
+				saved = c.Alerts
+				return nil
+			}); lerr != nil {
+				return fail(lerr)
+			}
+		}
+		return printResult(ctx, saved, "已更新通知设置")
+
 	case "test":
 		fs := flag.NewFlagSet("alerts test", flag.ContinueOnError)
 		critical := fs.Bool("critical", false, "trigger critical all-nodes-down popup")
@@ -2777,14 +2961,8 @@ func isDaemonUnreachable(err error) bool {
 }
 
 func (c *cliContext) mutateOffline(fn func(*config.Config) error) error {
-	cfg, err := c.store.Load()
-	if err != nil {
-		return err
-	}
-	if err := fn(&cfg); err != nil {
-		return err
-	}
-	return c.store.Save(cfg)
+	_, err := c.store.Update(fn)
+	return err
 }
 
 // writePrivateFileAtomic writes data to path with mode 0600 even when path already exists with
@@ -3273,7 +3451,7 @@ func printHelp() {
   dns <get|set|probe|fastest> 配置多厂商加密 DNS、经代理测速优选与 RFC 8767 乐观缓存
   update <status|app|core|rules>
                               一键在线升级 HS-PRX 应用本身（deb/rpm 安装请用 sudo hs-prx update app），或管理代理内核与 .srs 规则集自动更新
-  alerts <test|events>        测试通知 / 强提醒弹窗或查看告警事件流
+  alerts <get|set|test|events> 查询/设置通知开关、测试通知或查看告警事件流
   daemon <install|uninstall|status|logs|migrate|unit> [--mode serve|app] [--system] [--memory-max 512M]
                               管理系统开机自启（--system 自动弹窗获取管理员权限；Linux root 使用 /etc/hs-prx 与 /var/lib/hs-prx）
   doctor [--json]             一次检查服务、Web 管理、对外域名、代理端口、内核、节点、出口与安装方式，

@@ -24,13 +24,16 @@ const (
 	SeverityWarning  = "warning"
 	SeverityCritical = "critical"
 
-	TypeFailover     = "failover"
-	TypeRecovered    = "recovered"
-	TypeAllDown      = "all_down"
-	TypeCoreUpdated  = "core_updated"
-	TypeRulesUpdated = "rules_updated"
-	TypeSystem       = "system"
-	TypeTest         = "test"
+	TypeFailover      = "failover"
+	TypeRecovered     = "recovered"
+	TypeFastestSwitch = "fastest_switch"
+	TypeDNSSwitch     = "dns_switch"
+	TypeAllDown       = "all_down"
+	TypeCoreUpdated   = "core_updated"
+	TypeRulesUpdated  = "rules_updated"
+	TypeAppUpdate     = "app_update"
+	TypeSystem        = "system"
+	TypeTest          = "test"
 
 	PermAuthorized    = "authorized"
 	PermDenied        = "denied"
@@ -62,11 +65,19 @@ type CriticalDialogFunc func(title, message string)
 type DesktopNotifyFunc func(title, message string, urgent bool) bool
 type NotifyPermissionFunc func(mode string) PermissionInfo // mode: "cached" | "refresh" | "request"
 
+// DispatchedEvent pairs an emitted Event with a sanitized snapshot of the alert switches
+// in effect at the exact moment the event was emitted (never carrying WebhookURL).
+type DispatchedEvent struct {
+	Event  Event
+	Alerts config.AlertConfig
+}
+
 type Dispatcher struct {
 	mu             sync.RWMutex
 	history        []Event
 	maxHistory     int
 	subs           map[chan Event]struct{}
+	dispatchedSubs map[chan DispatchedEvent]struct{}
 	criticalDialog CriticalDialogFunc
 	desktopNotify  DesktopNotifyFunc
 	notifyPerm     NotifyPermissionFunc
@@ -79,10 +90,11 @@ type Dispatcher struct {
 
 func NewDispatcher() *Dispatcher {
 	return &Dispatcher{
-		maxHistory: 200,
-		subs:       map[chan Event]struct{}{},
-		httpClient: &http.Client{Timeout: 8 * time.Second},
-		webhookSem: make(chan struct{}, 16),
+		maxHistory:     200,
+		subs:           map[chan Event]struct{}{},
+		dispatchedSubs: map[chan DispatchedEvent]struct{}{},
+		httpClient:     &http.Client{Timeout: 8 * time.Second},
+		webhookSem:     make(chan struct{}, 16),
 	}
 }
 
@@ -195,6 +207,38 @@ func (d *Dispatcher) Subscribe() (<-chan Event, func()) {
 	return ch, cancel
 }
 
+// SubscribeDispatched subscribes to emitted events together with the alert switches
+// captured at emission time (with WebhookURL stripped).
+func (d *Dispatcher) SubscribeDispatched() (<-chan DispatchedEvent, func()) {
+	ch := make(chan DispatchedEvent, 32)
+	d.mu.Lock()
+	if d.dispatchedSubs == nil {
+		d.dispatchedSubs = map[chan DispatchedEvent]struct{}{}
+	}
+	d.dispatchedSubs[ch] = struct{}{}
+	d.mu.Unlock()
+
+	cancel := func() {
+		d.mu.Lock()
+		if _, ok := d.dispatchedSubs[ch]; ok {
+			delete(d.dispatchedSubs, ch)
+			close(ch)
+		}
+		d.mu.Unlock()
+	}
+	return ch, cancel
+}
+
+func sanitizeAlertSnapshot(cfg config.AlertConfig) config.AlertConfig {
+	snap := config.AlertConfig{
+		DesktopNotify: cfg.DesktopNotify,
+		CriticalPopup: cfg.CriticalPopup,
+		NotifyEvents:  cfg.NotifyEvents,
+	}
+	snap.NotifyEvents.Normalize()
+	return snap
+}
+
 func (d *Dispatcher) Events(limit int) []Event {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -209,6 +253,42 @@ func (d *Dispatcher) Events(limit int) []Event {
 	return out
 }
 
+// ShouldDesktopNotify reports whether ev should trigger a native OS notification under cfg.
+func ShouldDesktopNotify(ev Event, cfg config.AlertConfig) bool {
+	if !cfg.DesktopNotify || !cfg.IsEventEnabled(ev.Type) {
+		return false
+	}
+	switch ev.Severity {
+	case SeverityCritical:
+		return true
+	case SeverityWarning, SeverityInfo:
+		switch ev.Type {
+		case TypeFailover, TypeRecovered, TypeFastestSwitch, TypeDNSSwitch,
+			TypeCoreUpdated, TypeRulesUpdated, TypeAppUpdate, TypeTest:
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// ShouldCriticalPopup reports whether ev should trigger a modal critical popup under cfg.
+func ShouldCriticalPopup(ev Event, cfg config.AlertConfig) bool {
+	return ev.Severity == SeverityCritical && cfg.CriticalPopup && cfg.IsEventEnabled(ev.Type)
+}
+
+// ShouldWebhook reports whether ev should be delivered to the configured webhook URL under cfg.
+func ShouldWebhook(ev Event, cfg config.AlertConfig) bool {
+	return strings.TrimSpace(cfg.WebhookURL) != "" && cfg.IsEventEnabled(ev.Type)
+}
+
+// IsEventMuted reports whether user notification preferences silence ev's interactive alerts.
+func IsEventMuted(ev Event, cfg config.AlertConfig) bool {
+	return !cfg.IsEventEnabled(ev.Type)
+}
+
 func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 	if ev.ID == "" {
 		ev.ID = config.NewID("evt")
@@ -220,6 +300,7 @@ func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 		ev.Severity = SeverityInfo
 	}
 
+	snapAlerts := sanitizeAlertSnapshot(cfg)
 	d.mu.Lock()
 	if len(d.history) >= d.maxHistory {
 		d.history = d.history[1:]
@@ -228,6 +309,12 @@ func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 	for ch := range d.subs {
 		select {
 		case ch <- ev:
+		default:
+		}
+	}
+	for ch := range d.dispatchedSubs {
+		select {
+		case ch <- DispatchedEvent{Event: ev, Alerts: snapAlerts}:
 		default:
 		}
 	}
@@ -243,22 +330,16 @@ func (d *Dispatcher) Emit(ev Event, cfg config.AlertConfig) Event {
 	}
 
 	if !suppressOS {
-		switch ev.Severity {
-		case SeverityCritical:
-			if cfg.DesktopNotify {
-				go d.dispatchDesktopNotification(ev.Title, ev.Message, true, notifyHook)
-			}
-			if cfg.CriticalPopup {
-				go d.showCriticalPopup(ev.Title, ev.Message, dialogHook, notifyHook)
-			}
-		case SeverityWarning, SeverityInfo:
-			if cfg.DesktopNotify && (ev.Type == TypeFailover || ev.Type == TypeRecovered || ev.Type == TypeTest) {
-				go d.dispatchDesktopNotification(ev.Title, ev.Message, false, notifyHook)
-			}
+		if ShouldDesktopNotify(ev, cfg) {
+			urgent := ev.Severity == SeverityCritical
+			go d.dispatchDesktopNotification(ev.Title, ev.Message, urgent, notifyHook)
+		}
+		if ShouldCriticalPopup(ev, cfg) {
+			go d.showCriticalPopup(ev.Title, ev.Message, dialogHook, notifyHook)
 		}
 	}
 
-	if cfg.WebhookURL != "" {
+	if ShouldWebhook(ev, cfg) {
 		go d.postWebhook(cfg.WebhookURL, ev)
 	}
 	return ev
@@ -370,6 +451,12 @@ func (d *Dispatcher) SendWebhookTest(ctx context.Context, webhookURL string, ev 
 	for ch := range d.subs {
 		select {
 		case ch <- ev:
+		default:
+		}
+	}
+	for ch := range d.dispatchedSubs {
+		select {
+		case ch <- DispatchedEvent{Event: ev, Alerts: config.AlertConfig{}}:
 		default:
 		}
 	}

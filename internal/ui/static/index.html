@@ -47,7 +47,8 @@
       </div>
     </header>
 
-    <div class="pop-body">
+    <div class="pop-body" id="popBody">
+      <div class="pop-body-inner" id="popBodyInner">
       <div class="pop-offline hidden" id="popOfflineBar">
         <span class="dot warn"></span>
         <span id="popOfflineText"></span>
@@ -188,6 +189,7 @@
       <div class="pop-body-foot">
         <button type="button" class="pop-organize-btn" id="popOrganizeBtn" title="调整状态卡模块排序或隐藏不需要的显示块">整理</button>
         <button type="button" class="pop-organize-reset hidden" id="popOrganizeResetBtn" title="恢复默认模块顺序并全部显示">恢复默认</button>
+      </div>
       </div>
     </div>
 
@@ -670,119 +672,14 @@
         </div>
       </section>
 
-      <!-- 系统设置 -->
+      <!-- 系统设置（独立双列流 + 语义折叠面板，消除同行高度落差与大片空白） -->
       <section class="view" id="view-system">
-        <div class="section-bar" id="desktopDaemonSectionBar">
-          <div class="section-kicker" id="desktopDaemonSectionTitle">窗口、状态栏与开机自启</div>
+        <div class="section-bar" id="updatesSectionBar">
+          <div class="section-kicker">应用、Web 访问与更新</div>
+          <span class="mono muted small" id="sysPlatform">—</span>
         </div>
 
-        <div class="grid-2" id="desktopDaemonGrid">
-          <div class="surface group-list" id="desktopSettingsCard">
-            <div class="group-row compact">
-              <div class="row-main">
-                <div class="row-title">吸附顶部菜单栏</div>
-                <div class="row-sub">点击顶部菜单栏图标弹出精简状态卡，支持快捷刷新、新窗口打开与设置</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="deskPopoverChk" />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="group-row compact">
-              <div class="row-main">
-                <div class="row-title">隐藏程序坞（Dock）图标</div>
-                <div class="row-sub">仅驻留顶部菜单栏，不占用程序坞空间</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="deskHideDockChk" />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="group-row compact">
-              <div class="row-main">
-                <div class="row-title">隐藏顶部菜单栏图标</div>
-                <div class="row-sub">开启后自动显示程序坞与独立窗口，防止找不到入口</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="deskHideMenuBarChk" />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="group-row compact">
-              <div class="row-main">
-                <div class="row-title">隐藏界面顶部状态信息</div>
-                <div class="row-sub">精简顶栏内核版本与状态点显示</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="deskHideStatusBarChk" />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="group-row compact" data-macos-popover-opt="1">
-              <div class="row-main">
-                <div class="row-title">状态卡显示代理开关</div>
-                <div class="row-sub">关闭后可在状态栏图标右键菜单中启停内核，避免误触</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="deskPopShowSwitchChk" checked />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="group-row compact" data-macos-popover-opt="1">
-              <div class="row-main">
-                <div class="row-title">状态卡显示分流方式</div>
-                <div class="row-sub">关闭后可在状态栏图标右键菜单中切换分流模式，避免误触</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" id="deskPopShowRoutingChk" checked />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="group-row compact" data-macos-popover-opt="1">
-              <div class="row-main">
-                <div class="row-title">状态卡用量展示周期</div>
-                <div class="row-sub">也可在状态卡用量模块右上角随时切换</div>
-              </div>
-              <div class="seg" id="deskPopUsageDaysSeg">
-                <button type="button" class="seg-btn" data-desk-days="7">7 天</button>
-                <button type="button" class="seg-btn active" data-desk-days="14">14 天</button>
-                <button type="button" class="seg-btn" data-desk-days="30">1 个月</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="surface group-list" id="daemonSettingsCard">
-            <div class="group-row">
-              <div class="row-main">
-                <div class="row-title">系统重启自启服务</div>
-                <div class="row-sub" id="daemonDetailLine">正在检查自启状态…</div>
-              </div>
-              <span class="pill-badge" id="daemonBadge">—</span>
-            </div>
-            <div class="group-row compact">
-              <div class="row-main">
-                <div class="row-sub mono" id="daemonMetaLine">—</div>
-                <div class="row-sub" id="daemonHelpSub">点击「开机后台自启」将自动弹出系统授权窗口，同意后自动完成配置</div>
-              </div>
-            </div>
-            <div class="group-row compact hidden" id="daemonWarnRow">
-              <div class="small warn-text" id="daemonWarnLine"></div>
-            </div>
-            <div class="group-row compact">
-              <div class="row-actions">
-                <button class="btn sm primary" id="daemonInstallServeBtn">开机后台自启</button>
-                <button class="btn sm" id="daemonInstallAppBtn">登录后托盘自启</button>
-                <button class="btn sm danger-outline" id="daemonUninstallBtn">卸载自启</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-bar top-gap-lg" id="updatesSectionBar">
-          <div class="section-kicker">应用、内核与规则更新</div>
-        </div>
-
-        <div class="surface group-list" style="margin-bottom:14px;">
+        <div class="surface group-list">
           <div class="group-row" id="appUpdateRow">
             <div class="row-main">
               <div class="row-title">
@@ -819,183 +716,376 @@
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="surface group-list">
-            <div class="group-row">
-              <div class="row-main">
-                <div class="row-title">sing-box 内核</div>
-                <div class="row-sub mono" id="coreMetaLine">—</div>
+        <div class="sys-columns top-gap" id="sysColumns">
+          <!-- 左列：窗口状态栏、健康检测、内核与规则更新 -->
+          <div class="sys-col">
+            <div class="surface sys-card" id="desktopSettingsCard">
+              <div class="sys-card-head">
+                <span class="card-head">窗口与状态栏</span>
               </div>
-              <span class="pill-badge mono" id="sysCoreVer">—</span>
-            </div>
-            <div class="group-row compact">
-              <span class="row-label">自动更新</span>
-              <div class="inline-controls">
-                <div class="input-inline">
-                  <input type="number" id="coreIntervalNum" min="1" max="720" class="num-sm mono" />
-                  <span class="muted small">小时</span>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" id="coreAutoChk" />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-            </div>
-            <div class="group-row compact">
-              <div class="row-actions">
-                <button class="btn sm primary" id="updateCoreBtn">立即更新</button>
-                <button class="btn sm" id="restartCoreBtn">重启内核</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="surface group-list">
-            <div class="group-row">
-              <div class="row-main">
-                <div class="row-title">路由规则集</div>
-                <div class="row-sub mono" id="rulesMetaLine">—</div>
-              </div>
-              <span class="pill-badge mono" id="sysRulesCount">—</span>
-            </div>
-            <div class="group-row compact">
-              <span class="row-label">自动更新</span>
-              <div class="inline-controls">
-                <div class="input-inline">
-                  <input type="number" id="rulesIntervalNum" min="1" max="720" class="num-sm mono" />
-                  <span class="muted small">小时</span>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" id="rulesAutoChk" />
-                  <span class="switch-track"></span>
-                </label>
-              </div>
-            </div>
-            <div class="group-row compact">
-              <div class="row-actions">
-                <button class="btn sm primary" id="updateRulesBtn">立即更新</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-bar top-gap-lg">
-          <div class="section-kicker">
-            <span>配置备份与设备迁移</span>
-            <span class="kicker-sub">一键导入或导出全部配置与节点信息，换机快速迁移</span>
-          </div>
-        </div>
-
-        <div class="grid-2">
-          <div class="surface group-list">
-            <div class="group-row">
-              <div class="row-main">
-                <div class="row-title">完整配置（全部设置）</div>
-                <div class="row-sub">包含全部节点（含密码）、分组、监听端口与认证、分流规则、加密 DNS、健康检测与告警设置</div>
-              </div>
-              <span class="pill-badge mono" id="backupAllSummaryBadge">—</span>
-            </div>
-            <div class="group-row compact">
-              <div class="row-sub">导入时自动保留本机 API 管理地址、登录凭据与内核路径，不会影响当前管理连接</div>
-            </div>
-            <div class="group-row compact">
-              <div class="row-actions">
-                <button type="button" class="btn sm primary" id="exportAllConfigBtn">导出全部配置</button>
-                <button type="button" class="btn sm" id="importAllConfigBtn">导入全部配置</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="surface group-list">
-            <div class="group-row">
-              <div class="row-main">
-                <div class="row-title">节点信息（节点与分组）</div>
-                <div class="row-sub">单独导入或导出所有节点配置、分组归类与国家标记，或导出为通用 anytls:// 分享链接</div>
-              </div>
-              <span class="pill-badge mono" id="backupNodesSummaryBadge">—</span>
-            </div>
-            <div class="group-row compact">
-              <div class="row-sub">支持合并去重或覆盖替换模式，兼容节点备份 JSON、config.json 及 anytls:// 链接</div>
-            </div>
-            <div class="group-row compact">
-              <div class="row-actions">
-                <button type="button" class="btn sm primary" id="exportNodesJsonBtn">导出节点备份</button>
-                <button type="button" class="btn sm" id="exportNodesUriBtn">复制全部链接</button>
-                <button type="button" class="btn sm" id="importNodesBtn">导入节点</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-bar top-gap-lg">
-          <div class="section-kicker">故障转移、提醒与 DNS 防泄露</div>
-        </div>
-
-        <div class="grid-2">
-          <div class="surface pad">
-            <div class="card-head-row">
-              <span class="card-head">健康检测与故障转移</span>
-              <button class="btn sm" id="saveHealthBtn">保存</button>
-            </div>
-            <div class="form-grid">
-              <label><span>检测间隔（秒）</span><input type="number" id="hInterval" min="1" max="3600" class="mono" /></label>
-              <label><span>超时时间（毫秒）</span><input type="number" id="hTimeout" min="200" max="60000" class="mono" /></label>
-              <label><span>故障判定次数</span><input type="number" id="hFailThr" min="1" max="20" class="mono" /></label>
-              <label><span>恢复判定次数</span><input type="number" id="hRecThr" min="1" max="20" class="mono" /></label>
-            </div>
-            <label class="field top-gap-sm">
-              <span>真实延迟探测地址</span>
-              <input type="text" id="hProbeUrl" class="mono" />
-            </label>
-            <div class="switch-row top-gap-sm">
-              <span>高优先级节点恢复时自动切回</span>
-              <label class="switch">
-                <input type="checkbox" id="hAutoRecover" />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-          </div>
-
-          <div class="surface pad">
-            <div class="card-head-row">
-              <span class="card-head" id="alertsCardTitle">系统通知、异常提醒与更新镜像</span>
-              <button class="btn sm" id="saveAlertsBtn">保存</button>
-            </div>
-            <div class="stack-sm">
-              <div class="perm-box" id="notifyPermBox">
-                <div class="perm-head">
-                  <div class="perm-title-row">
-                    <span class="perm-title">系统通知权限</span>
-                    <span class="pill-badge" id="notifyPermBadge">检测中</span>
+              <div class="group-list sys-card-list">
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">吸附顶部菜单栏</div>
+                    <div class="row-sub">点击顶部菜单栏图标弹出精简状态卡</div>
                   </div>
-                  <button class="btn sm" id="requestNotifyPermBtn">请求权限</button>
+                  <label class="switch">
+                    <input type="checkbox" id="deskPopoverChk" />
+                    <span class="switch-track"></span>
+                  </label>
                 </div>
-                <div class="perm-sub" id="notifyPermMsg">正在检查 macOS / Linux 原生通知中心状态…</div>
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">隐藏程序坞（Dock）图标</div>
+                    <div class="row-sub">仅驻留顶部菜单栏，不占用程序坞空间</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="deskHideDockChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">隐藏顶部菜单栏图标</div>
+                    <div class="row-sub">开启后自动显示程序坞与独立窗口</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="deskHideMenuBarChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">隐藏界面顶部状态信息</div>
+                    <div class="row-sub">精简顶栏内核版本与状态点显示</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="deskHideStatusBarChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
               </div>
-              <div class="switch-row" id="aDesktopRow">
-                <span>节点 / DNS 切换与恢复系统通知</span>
+              <details class="sys-fold" id="deskPopoverFold" data-macos-popover-opt="1">
+                <summary class="sys-fold-summary">
+                  <span class="sys-fold-label">状态卡显示细项</span>
+                  <span class="pill-badge mono" id="deskPopSummaryBadge">14 天</span>
+                </summary>
+                <div class="sys-fold-body group-list">
+                  <div class="group-row compact" data-macos-popover-opt="1">
+                    <div class="row-main">
+                      <div class="row-title">状态卡显示代理开关</div>
+                      <div class="row-sub">关闭后可在状态栏图标右键菜单中启停内核</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="deskPopShowSwitchChk" checked />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="group-row compact" data-macos-popover-opt="1">
+                    <div class="row-main">
+                      <div class="row-title">状态卡显示分流方式</div>
+                      <div class="row-sub">关闭后可在状态栏图标右键菜单中切换分流</div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" id="deskPopShowRoutingChk" checked />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="group-row compact" data-macos-popover-opt="1">
+                    <div class="row-main">
+                      <div class="row-title">状态卡用量展示周期</div>
+                      <div class="row-sub">也可在状态卡用量模块右上角随时切换</div>
+                    </div>
+                    <div class="seg" id="deskPopUsageDaysSeg">
+                      <button type="button" class="seg-btn" data-desk-days="7">7 天</button>
+                      <button type="button" class="seg-btn active" data-desk-days="14">14 天</button>
+                      <button type="button" class="seg-btn" data-desk-days="30">1 个月</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="surface pad">
+              <div class="card-head-row">
+                <span class="card-head">健康检测与故障转移</span>
+                <button class="btn sm" id="saveHealthBtn">保存</button>
+              </div>
+              <div class="form-grid">
+                <label><span>检测间隔（秒）</span><input type="number" id="hInterval" min="1" max="3600" class="mono" /></label>
+                <label><span>超时时间（毫秒）</span><input type="number" id="hTimeout" min="200" max="60000" class="mono" /></label>
+                <label><span>故障判定次数</span><input type="number" id="hFailThr" min="1" max="20" class="mono" /></label>
+                <label><span>恢复判定次数</span><input type="number" id="hRecThr" min="1" max="20" class="mono" /></label>
+              </div>
+              <label class="field top-gap-sm">
+                <span>真实延迟探测地址</span>
+                <input type="text" id="hProbeUrl" class="mono" />
+              </label>
+              <div class="switch-row top-gap-sm">
+                <span>高优先级节点恢复时自动切回</span>
                 <label class="switch">
-                  <input type="checkbox" id="aDesktopChk" />
+                  <input type="checkbox" id="hAutoRecover" />
                   <span class="switch-track"></span>
                 </label>
               </div>
-              <div class="switch-row" id="aCriticalRow">
-                <span>全部节点故障置顶强提醒弹窗</span>
-                <label class="switch">
-                  <input type="checkbox" id="aCriticalChk" />
-                  <span class="switch-track"></span>
-                </label>
+            </div>
+
+            <div class="surface sys-card">
+              <div class="sys-card-head">
+                <span class="card-head">内核与规则自动更新</span>
+                <button class="btn sm" id="saveMirrorBtn">保存镜像</button>
               </div>
-              <label class="field">
-                <span>告警回调地址（Webhook）</span>
-                <input type="text" id="aWebhook" class="mono" placeholder="https://..." />
-              </label>
-              <label class="field">
-                <span>GitHub 更新镜像前缀（可选）</span>
-                <input type="text" id="uMirror" class="mono" placeholder="https://gh-proxy.com/" />
-              </label>
-              <div class="row-actions">
-                <button class="btn sm" id="testNotifyBtn">测试系统通知</button>
-                <button class="btn sm danger-outline" id="testCriticalBtn">测试强弹窗</button>
+              <div class="group-list sys-card-list">
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span>sing-box 内核</span>
+                      <span class="pill-badge mono" id="sysCoreVer">—</span>
+                    </div>
+                    <div class="row-sub mono" id="coreMetaLine">—</div>
+                  </div>
+                  <div class="inline-controls">
+                    <div class="input-inline">
+                      <input type="number" id="coreIntervalNum" min="1" max="720" class="num-sm mono" />
+                      <span class="muted small">小时</span>
+                    </div>
+                    <label class="switch" title="自动更新 sing-box 内核">
+                      <input type="checkbox" id="coreAutoChk" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-actions">
+                    <button class="btn sm primary" id="updateCoreBtn">更新内核</button>
+                    <button class="btn sm" id="restartCoreBtn">重启内核</button>
+                  </div>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span>路由规则集</span>
+                      <span class="pill-badge mono" id="sysRulesCount">—</span>
+                    </div>
+                    <div class="row-sub mono" id="rulesMetaLine">—</div>
+                  </div>
+                  <div class="inline-controls">
+                    <div class="input-inline">
+                      <input type="number" id="rulesIntervalNum" min="1" max="720" class="num-sm mono" />
+                      <span class="muted small">小时</span>
+                    </div>
+                    <label class="switch" title="自动更新路由规则集">
+                      <input type="checkbox" id="rulesAutoChk" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-actions">
+                    <button class="btn sm primary" id="updateRulesBtn">更新规则</button>
+                  </div>
+                </div>
+              </div>
+              <details class="sys-fold" id="updateMirrorFold">
+                <summary class="sys-fold-summary">
+                  <span class="sys-fold-label">GitHub 更新镜像前缀（可选）</span>
+                  <span class="pill-badge mono" id="mirrorSummaryBadge">直连</span>
+                </summary>
+                <div class="sys-fold-body sys-fold-pad">
+                  <label class="field">
+                    <span>加速镜像前缀（需以 https:// 开头）</span>
+                    <input type="text" id="uMirror" class="mono" placeholder="https://gh-proxy.com/" />
+                  </label>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          <!-- 右列：开机自启、通知管理与异常提醒、配置备份迁移 -->
+          <div class="sys-col">
+            <div class="surface group-list" id="daemonSettingsCard">
+              <div class="group-row">
+                <div class="row-main">
+                  <div class="row-title">系统重启自启服务</div>
+                  <div class="row-sub" id="daemonDetailLine">正在检查自启状态…</div>
+                </div>
+                <span class="pill-badge" id="daemonBadge">—</span>
+              </div>
+              <div class="group-row compact">
+                <div class="row-main">
+                  <div class="row-sub mono" id="daemonMetaLine">—</div>
+                  <div class="row-sub" id="daemonHelpSub">点击「开机后台自启」将自动弹出系统授权窗口，同意后自动完成配置</div>
+                </div>
+              </div>
+              <div class="group-row compact hidden" id="daemonWarnRow">
+                <div class="small warn-text" id="daemonWarnLine"></div>
+              </div>
+              <div class="group-row compact">
+                <div class="row-actions">
+                  <button class="btn sm primary" id="daemonInstallServeBtn">开机后台自启</button>
+                  <button class="btn sm" id="daemonInstallAppBtn">登录后托盘自启</button>
+                  <button class="btn sm danger-outline" id="daemonUninstallBtn">卸载自启</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="surface pad">
+              <div class="card-head-row">
+                <span class="card-head" id="alertsCardTitle">系统通知与异常提醒</span>
+                <button class="btn sm" id="saveAlertsBtn">保存</button>
+              </div>
+              <div class="stack-sm">
+                <div class="perm-box" id="notifyPermBox">
+                  <div class="perm-head">
+                    <div class="perm-title-row">
+                      <span class="perm-title">系统通知权限</span>
+                      <span class="pill-badge" id="notifyPermBadge">检测中</span>
+                    </div>
+                    <button class="btn sm" id="requestNotifyPermBtn">请求权限</button>
+                  </div>
+                  <div class="perm-sub" id="notifyPermMsg">正在检查 macOS / Linux 原生通知中心状态…</div>
+                </div>
+                <div class="switch-row" id="aDesktopRow">
+                  <span>系统通知总开关</span>
+                  <label class="switch">
+                    <input type="checkbox" id="aDesktopChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="switch-row" id="aCriticalRow">
+                  <span>全部节点故障置顶强提醒弹窗</span>
+                  <label class="switch">
+                    <input type="checkbox" id="aCriticalChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+
+                <details class="sys-fold sys-fold-inset" id="notifyEventsFold">
+                  <summary class="sys-fold-summary">
+                    <span class="sys-fold-label">通知分类开关（按场景单独关闭）</span>
+                    <span class="pill-badge mono" id="notifyEventsSummaryBadge">全部开启</span>
+                  </summary>
+                  <div class="sys-fold-body sys-fold-pad stack-xs">
+                    <div class="notify-event-row">
+                      <div class="notify-event-meta">
+                        <div class="notify-event-title">分组自动切换最快节点</div>
+                        <div class="notify-event-sub">分组设为「最快节点」自动切至更低延迟节点时通知</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="aEvFastestChk" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <div class="notify-event-row">
+                      <div class="notify-event-meta">
+                        <div class="notify-event-title">节点故障转移</div>
+                        <div class="notify-event-sub">当前在用节点异常自动切换至备用节点时通知</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="aEvFailoverChk" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <div class="notify-event-row">
+                      <div class="notify-event-meta">
+                        <div class="notify-event-title">高优先级节点恢复切回</div>
+                        <div class="notify-event-sub">顺序转移模式下高优先级节点恢复自动切回时通知</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="aEvRecoveredChk" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <div class="notify-event-row">
+                      <div class="notify-event-meta">
+                        <div class="notify-event-title">全部节点故障</div>
+                        <div class="notify-event-sub">端口绑定节点全部离线时的紧急告警</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="aEvAllDownChk" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <div class="notify-event-row">
+                      <div class="notify-event-meta">
+                        <div class="notify-event-title">远端加密 DNS 自动切换</div>
+                        <div class="notify-event-sub">主 DNS 故障自动切换至备用厂商时通知</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="aEvDnsChk" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <div class="notify-event-row">
+                      <div class="notify-event-meta">
+                        <div class="notify-event-title">应用 / 内核 / 规则更新</div>
+                        <div class="notify-event-sub">发现新版本或内核与路由规则自动更新完成时通知</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="aEvUpdatesChk" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                    <div class="notify-event-row">
+                      <div class="notify-event-meta">
+                        <div class="notify-event-title">内核与端口系统异常</div>
+                        <div class="notify-event-sub">内核连续崩溃强提醒、异常退出重试与端口监听提醒</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" id="aEvSystemChk" checked />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                  </div>
+                </details>
+
+                <label class="field">
+                  <span>告警回调地址（Webhook）</span>
+                  <input type="text" id="aWebhook" class="mono" placeholder="https://..." />
+                </label>
+                <div class="row-actions">
+                  <button class="btn sm" id="testNotifyBtn">测试系统通知</button>
+                  <button class="btn sm danger-outline" id="testCriticalBtn">测试强弹窗</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="surface sys-card">
+              <div class="sys-card-head">
+                <span class="card-head">配置备份与设备迁移</span>
+              </div>
+              <div class="group-list sys-card-list">
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span>完整配置（全部设置）</span>
+                      <span class="pill-badge mono" id="backupAllSummaryBadge">—</span>
+                    </div>
+                    <div class="row-sub">含节点、分组、端口认证、分流、DNS 与告警；导入自动保留本机 API 与凭据</div>
+                  </div>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-actions">
+                    <button type="button" class="btn sm primary" id="exportAllConfigBtn">导出全部配置</button>
+                    <button type="button" class="btn sm" id="importAllConfigBtn">导入全部配置</button>
+                  </div>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span>节点信息（节点与分组）</span>
+                      <span class="pill-badge mono" id="backupNodesSummaryBadge">—</span>
+                    </div>
+                    <div class="row-sub">单独导入导出节点与分组归类，支持合并去重、覆盖及 anytls:// 链接</div>
+                  </div>
+                </div>
+                <div class="group-row compact">
+                  <div class="row-actions">
+                    <button type="button" class="btn sm primary" id="exportNodesJsonBtn">导出节点备份</button>
+                    <button type="button" class="btn sm" id="exportNodesUriBtn">复制全部链接</button>
+                    <button type="button" class="btn sm" id="importNodesBtn">导入节点</button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1005,7 +1095,7 @@
           <div class="card-head-row">
             <div>
               <span class="card-head">多厂商加密 DNS 与解析加速</span>
-              <div class="small muted" style="margin-top:2px;">经当前代理出口加密解析，内置多厂商高可用池；主厂商故障自动切换至最快可用备选，支持 RFC 8767 乐观缓存</div>
+              <div class="small muted" style="margin-top:2px;">经当前代理出口预热多采样测速，消除冷建连误差；主厂商故障自动切换至最快可用备选</div>
             </div>
             <div class="row-actions">
               <button class="btn sm" id="probeDnsBtn">测速全部</button>
@@ -1022,66 +1112,75 @@
             <button class="btn sm" id="dnsPresetBtn">恢复 4 家预设</button>
           </div>
 
-          <div class="form-grid top-gap">
-            <label>
-              <span>直连 DNS（仅中国大陆 / 局域网 / 引导）</span>
-              <input type="text" id="dnsDirect" class="mono" placeholder="local" />
-            </label>
-            <label>
-              <span>IP 解析策略</span>
-              <select id="dnsStrategy">
-                <option value="prefer_ipv4">优先 IPv4</option>
-                <option value="ipv4_only">仅 IPv4</option>
-                <option value="prefer_ipv6">优先 IPv6</option>
-                <option value="">自动</option>
-              </select>
-            </label>
-            <label>
-              <span>DNS 缓存容量（条）</span>
-              <input type="number" id="dnsCacheCapNum" min="512" max="65536" step="512" class="mono" />
-            </label>
-            <div class="stack-sm" style="justify-content:center;">
-              <div class="switch-row">
-                <span>多厂商故障自动切换</span>
-                <label class="switch">
-                  <input type="checkbox" id="dnsAutoFailoverChk" />
-                  <span class="switch-track"></span>
+          <details class="sys-fold sys-fold-inset top-gap-sm" id="dnsAdvancedFold">
+            <summary class="sys-fold-summary">
+              <span class="sys-fold-label">高级 DNS 与缓存参数</span>
+              <span class="pill-badge mono" id="dnsAdvSummaryBadge">优先 IPv4 · 乐观缓存</span>
+            </summary>
+            <div class="sys-fold-body sys-fold-pad">
+              <div class="form-grid">
+                <label>
+                  <span>直连 DNS（仅中国大陆 / 局域网 / 引导）</span>
+                  <input type="text" id="dnsDirect" class="mono" placeholder="local" />
                 </label>
-              </div>
-              <div class="switch-row">
-                <span>RFC 8767 乐观缓存（0ms 命中 · 异步刷新）</span>
-                <label class="switch">
-                  <input type="checkbox" id="dnsOptimisticChk" />
-                  <span class="switch-track"></span>
+                <label>
+                  <span>IP 解析策略</span>
+                  <select id="dnsStrategy">
+                    <option value="prefer_ipv4">优先 IPv4</option>
+                    <option value="ipv4_only">仅 IPv4</option>
+                    <option value="prefer_ipv6">优先 IPv6</option>
+                    <option value="">自动</option>
+                  </select>
                 </label>
+                <label>
+                  <span>DNS 缓存容量（条）</span>
+                  <input type="number" id="dnsCacheCapNum" min="512" max="65536" step="512" class="mono" />
+                </label>
+                <div class="stack-sm" style="justify-content:center;">
+                  <div class="switch-row">
+                    <span>多厂商故障自动切换</span>
+                    <label class="switch">
+                      <input type="checkbox" id="dnsAutoFailoverChk" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="switch-row">
+                    <span>RFC 8767 乐观缓存（0ms 命中 · 异步刷新）</span>
+                    <label class="switch">
+                      <input type="checkbox" id="dnsOptimisticChk" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
 
-          <div class="grid-2 top-gap-sm">
-            <div class="switch-row">
-              <span>劫持代理端口 DNS 请求</span>
-              <label class="switch">
-                <input type="checkbox" id="dnsHijackChk" />
-                <span class="switch-track"></span>
-              </label>
+              <div class="grid-2 top-gap-sm">
+                <div class="switch-row">
+                  <span>劫持代理端口 DNS 请求</span>
+                  <label class="switch">
+                    <input type="checkbox" id="dnsHijackChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="switch-row">
+                  <span>IP / GeoIP 规则前先走加密解析（关闭可直交远端提速）</span>
+                  <label class="switch">
+                    <input type="checkbox" id="dnsResolveIPChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
             </div>
-            <div class="switch-row">
-              <span>IP / GeoIP 规则前先走加密解析（关闭可直交远端提速）</span>
-              <label class="switch">
-                <input type="checkbox" id="dnsResolveIPChk" />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-          </div>
+          </details>
         </div>
 
-        <div class="section-bar top-gap-lg">
-          <div class="section-kicker">运行事件流</div>
-          <span class="mono muted small" id="sysPlatform">—</span>
-        </div>
-
-        <div class="surface group-list events" id="eventsList"></div>
+        <details class="surface sys-card-fold top-gap" id="eventsFold" open>
+          <summary class="sys-fold-summary sys-card-fold-summary">
+            <span class="sys-fold-label">运行事件流</span>
+            <span class="pill-badge mono" id="eventsCountBadge">0 条</span>
+          </summary>
+          <div class="group-list events" id="eventsList"></div>
+        </details>
       </section>
     </main>
     </div>

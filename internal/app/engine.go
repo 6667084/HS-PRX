@@ -23,7 +23,7 @@ import (
 )
 
 var (
-	Version   = "1.14.0"
+	Version   = "1.14.1"
 	BuildMode = "cli"
 )
 

@@ -35,7 +35,7 @@ name: hs-prx-bridge
 services:
   hs-prx:
     # 版本号：可在同目录的 .env 文件里写 HS_PRX_VERSION=x.y.z 覆盖
-    image: ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.0}
+    image: ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.1}
     container_name: hs-prx
     restart: unless-stopped
     ports:

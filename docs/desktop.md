@@ -5,8 +5,8 @@
 ## 一、macOS 桌面应用（Magpie 风格菜单栏吸附）
 
 ### 1. 系统安装包选择
-- **Apple Silicon M 系列芯片（M1 / M2 / M3 / M4+ · 首选最高效率）**：直接安装纯原生单架构 `HS-PRX-1.14.0-macos-arm64.dmg`（主程序与内置内核均为纯 `arm64`，无 `x86_64` 冗余切片，体积减半、启动与常驻效率最高）。
-- **Intel Mac**：安装纯原生 `HS-PRX-1.14.0-macos-amd64.dmg`。
+- **Apple Silicon M 系列芯片（M1 / M2 / M3 / M4+ · 首选最高效率）**：直接安装纯原生单架构 `HS-PRX-1.14.1-macos-arm64.dmg`（主程序与内置内核均为纯 `arm64`，无 `x86_64` 冗余切片，体积减半、启动与常驻效率最高）。
+- **Intel Mac**：安装纯原生 `HS-PRX-1.14.1-macos-amd64.dmg`。
 - **跨架构 / 一键含命令行**：另提供通用版 `.dmg` 与 `.pkg`（一键安装 `/Applications/HS-PRX.app` 并自动链接 `/usr/local/bin/hs-prx`），详见 [安装与卸载指南](install.md)。
 
 ### 2. 顶部菜单栏吸附与状态栏隐藏（Magpie 风格双视图）

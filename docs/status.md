@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-11**（v1.14.0：状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构）。
+> **最后更新：2026-12-12**（v1.14.1：状态卡 356pt 紧凑布局与节点页组内直切出口节点）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,11 +9,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.14.0 · 状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构**（2026-12-11）：<https://github.com/6667084/HS-PRX/releases/tag/v1.14.0>；上一版 v1.13.0 · IPv6 速拒与增强分流、分组自动最快与状态卡自定义（2026-12-11） |
-| 代码中的版本号 | `Makefile` `VERSION ?= 1.14.0`，`internal/app/engine.go` `Version = "1.14.0"` |
-| 最近一次 CI / Release | CI（运行 `48821452117`）与 Release 工作流（运行 `48828114239`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
+| 最新发布 | **v1.14.1 · 状态卡窄版紧凑布局与节点页组内直切出口节点**（2026-12-12）：<https://github.com/6667084/HS-PRX/releases/tag/v1.14.1>；上一版 v1.14.0 · 状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构（2026-12-11） |
+| 代码中的版本号 | `Makefile` `VERSION ?= 1.14.1`，`internal/app/engine.go` `Version = "1.14.1"` |
+| 最近一次 CI / Release | 准备推送 `v1.14.1` 并等待 CI 与 Release 工作流完成（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.14.0` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.14.1` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
 | 开放议题 | 无（`gh issue list`） |
 
@@ -118,6 +118,21 @@
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
+
+### 2026-12-12 · v1.14.1 状态卡 356pt 紧凑布局与节点页组内直切出口节点（Antigravity CLI）
+
+- **改动内容**：
+  1. **顶部状态卡收窄与内部布局优化**：
+     - `internal/desktop/desktop_darwin.m` 将 `NSPopover` 默认/最大宽度由 `424pt` 收窄为 `356pt`（`minW` 降为 `300pt`），统一由文件顶部常量驱动，保留动态高度自适应逻辑。
+     - `internal/ui/static/index.html`、`app.css`、`app.js` 同步收紧状态卡边距与字号，将热力图统计摘要（`活跃 X 天 · 连续 Y 天`）与「查看统计 ›」拆至热力图底部细行避免窄宽挤压，优化拓扑三列间距与 34px 枢纽尺寸、为端口长分组名增加截断防挤压，并修复 `.pop-range-pill` / `.pop-organize-btn` / `.pop-update-pill` 无效 `font: ... inherit` 简写导致的字号回退。
+  2. **节点页分组内原地切换端口节点**：
+     - `internal/ui/static/app.js` 与 `app.css` 在 `renderNodeRowHtml` 中按端口 `effective_node_ids` 计算当前行可切入的已启用端口：单端口时在节点名旁直接渲染 `切 :<端口>` 按钮一键调用 `POST /api/endpoints/{id}/select`；多端口绑定同一分组时渲染紧凑 `切换端口…` 下拉选择器（列出各端口及当前节点），选后立即热切并给出含锁定状态提示的 toast；阻止冒泡避免误打开节点编辑弹窗，多选模式下自动隐藏，内核停止时禁用并提示。
+  3. **递增版本与同步文档**：更新 `Makefile`、`internal/app/engine.go`、构建打包脚本、`compose*.yml`、`README.md`、`CHANGELOG.md`、`docs/desktop.md`、`docs/install.md`、`docs/user-guide.md`、`docs/server.md` 与本文件至 `v1.14.1`。
+- **验证**：
+  - `node --check internal/ui/static/app.js`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`、`go test -tags desktop -race ./...`、`make build`、`make build-desktop`、`CGO_ENABLED=0 go build ./...` 全部通过；
+  - 隔离预览服务 + Playwright（Chrome for Testing）实测：356×600 状态卡（默认态、展开端口、30 天热力图、整理模式）0 水平溢出、0 控制台告警；980×740 与 800×640 节点页单端口一键切换、多端口下拉切换、不误触编辑弹窗、多选模式隐藏均通过。
+- **没做 / 待验证**：
+  - 原生 macOS `NSPopover` 356pt 外观未在真实系统菜单栏 GUI 上手工目视复测。
 
 ### 2026-12-11 · v1.14.0 状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构（Antigravity CLI）
 

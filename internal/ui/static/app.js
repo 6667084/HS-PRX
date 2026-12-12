@@ -1506,7 +1506,7 @@ function renderPopoverFlowCard(eps, nodes, nodeById, running, st) {
 
   midEl.innerHTML = `
     <div class="pop-flow-hub ${isLive ? 'is-live' : ''}" id="popFlowHub" title="HS-PRX 路由引擎">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
         <rect width="24" height="24" rx="6" fill="currentColor"/>
         <path d="M7 8.5h4.2l1.8 3.5-1.8 3.5H7l1.8-3.5L7 8.5Z" fill="var(--mark-fg)"/>
         <circle cx="16.4" cy="12" r="2.2" fill="${anyDown ? '#ef4444' : (running ? '#22c55e' : '#a1a1aa')}"/>
@@ -1917,7 +1917,7 @@ function renderPopover() {
   const mini = miniAll.length > rangeDays ? miniAll.slice(miniAll.length - rangeDays) : miniAll;
   const days = st.active_days || 0;
   const streak = st.current_streak_days || 0;
-  document.getElementById('popHeatMeta').textContent = days > 0 ? `活跃 ${days} 天 · 连续 ${streak} 天 ›` : '查看统计 ›';
+  document.getElementById('popHeatMeta').textContent = days > 0 ? `活跃 ${days} 天 · 连续 ${streak} 天` : '按日汇总流量';
   const heatEl = document.getElementById('popMiniHeat');
   heatEl.classList.toggle('is-7d', rangeDays === 7);
   heatEl.classList.toggle('is-14d', rangeDays === 14);
@@ -3608,7 +3608,7 @@ if (typeof ResizeObserver !== 'undefined') {
   }
 }
 
-function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
+function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeByIdMap = null) {
   const n = nr.node;
   const h = nr.health;
   const isDown = h.status === 'down';
@@ -3666,8 +3666,38 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
     return `<span class="pill-badge mono" title="${esc(tip)}">已选 :${e.endpoint.port}</span>`;
   }).join('');
 
+  const switchableEps = (!nodesSelectMode && n.enabled !== false)
+    ? eps.filter(e => {
+        if (!e.endpoint.enabled) return false;
+        const effIds = Array.isArray(e.effective_node_ids) ? e.effective_node_ids : (e.endpoint.node_ids || []);
+        return effIds.includes(n.id) && (e.active_node_id !== n.id || e.all_down);
+      })
+    : [];
+  const switchableEpIdSet = new Set(switchableEps.map(e => e.endpoint.id));
+  let switchControlHtml = '';
+  if (switchableEps.length === 1) {
+    const targetEp = switchableEps[0];
+    const disabledAttr = !coreRunning ? 'disabled' : '';
+    const downNote = isDown ? '（上次探测异常，仍可手动切换）' : '';
+    const tip = coreRunning
+      ? `将端口「${targetEp.endpoint.name}」(:${targetEp.endpoint.port}) 切换到节点「${n.name}」${downNote}`
+      : `代理内核未运行，启动后可将端口「${targetEp.endpoint.name}」(:${targetEp.endpoint.port}) 切换到此节点`;
+    switchControlHtml = `<button type="button" class="node-switch-btn mono" data-node-switch-ep="${esc(targetEp.endpoint.id)}" data-node-switch-node="${esc(n.id)}" ${disabledAttr} title="${esc(tip)}">切 :${targetEp.endpoint.port}</button>`;
+  } else if (switchableEps.length > 1) {
+    const disabledAttr = !coreRunning ? 'disabled' : '';
+    const tip = coreRunning
+      ? `选择要切换到「${n.name}」的代理端口`
+      : '代理内核未运行，启动后可切换端口出口节点';
+    const opts = switchableEps.map(e => {
+      const curNr = (nodeByIdMap && e.active_node_id) ? nodeByIdMap[e.active_node_id] : null;
+      const curName = curNr ? ` · 当前 ${curNr.node.name}` : '';
+      return `<option value="${esc(e.endpoint.id)}">:${e.endpoint.port} ${esc(e.endpoint.name)}${esc(curName)}</option>`;
+    }).join('');
+    switchControlHtml = `<select class="node-switch-select mono" data-node-switch-select="${esc(n.id)}" aria-label="将端口切换到节点 ${esc(n.name)}" ${disabledAttr} title="${esc(tip)}"><option value="">切换端口…</option>${opts}</select>`;
+  }
+
   const boundPorts = eps
-    .filter(e => !e.endpoint.group_id && (e.endpoint.node_ids || []).includes(n.id) && e.active_node_id !== n.id)
+    .filter(e => !e.endpoint.group_id && (e.endpoint.node_ids || []).includes(n.id) && e.active_node_id !== n.id && !switchableEpIdSet.has(e.endpoint.id))
     .map(e => `<span class="pill-badge mono">:${e.endpoint.port}</span>`)
     .join('');
 
@@ -3692,6 +3722,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true) {
           <div class="row-title">
             <span>${esc(n.name)}</span>
             ${activePortBadges}
+            ${switchControlHtml}
             ${n.enabled === false ? `<span class="pill-badge warn" title="该节点已停用，点击节点名称在编辑窗口中重新启用">已停用</span>` : ''}
             ${boundPorts}
           </div>
@@ -4122,11 +4153,13 @@ function renderNodes() {
   }
 
   // No groups yet: render clean single surface list with long-press / multi-select drag-reorder & clickable country icons.
+  const nodeById = Object.create(null);
+  list.forEach(nr => { nodeById[nr.node.id] = nr; });
   if (!groups.length) {
     const canDrag = list.length > 1;
     wrap.innerHTML = `
       <div class="surface group-list node-drop-list" data-drop-group="">
-        ${list.map(nr => renderNodeRowHtml(nr, eps, prog, -1, canDrag)).join('')}
+        ${list.map(nr => renderNodeRowHtml(nr, eps, prog, -1, canDrag, nodeById)).join('')}
       </div>`;
     attachNodesCrossGroupDrag(wrap);
     syncNodesBatchUI();
@@ -4146,8 +4179,6 @@ function renderNodes() {
     }
   });
 
-  const nodeById = Object.create(null);
-  list.forEach(nr => { nodeById[nr.node.id] = nr; });
   const canDragGroups = groups.length > 1;
   const groupsHtml = groups.map(g => {
     const members = membersByGroup[g.id] || [];
@@ -4186,7 +4217,7 @@ function renderNodes() {
       ? `<button type="button" class="pill-badge ok node-strategy-badge" data-toggle-group-strategy="${esc(g.id)}" title="当前路由策略：最快节点（自动选择组内延迟最低的健康节点）· 点击切换为「顺序转移」">最快节点</button>`
       : `<button type="button" class="pill-badge node-strategy-badge" data-toggle-group-strategy="${esc(g.id)}" title="当前路由策略：顺序转移（按列表顺序优先使用，故障时顺延切换）· 点击切换为「最快节点」">顺序转移</button>`;
     const rowsHtml = members.length
-      ? members.map((nr, idx) => renderNodeRowHtml(nr, eps, prog, idx, true)).join('')
+      ? members.map((nr, idx) => renderNodeRowHtml(nr, eps, prog, idx, true, nodeById)).join('')
       : `<div class="node-group-empty">暂无节点，可长按或拖动节点到此处，或点击右侧「编辑分组」归类节点</div>`;
     return `
       <div class="surface node-group-card ${collapsed ? 'is-collapsed' : ''}" data-group-id="${esc(g.id)}" data-sort-id="${esc(g.id)}">
@@ -7057,9 +7088,43 @@ document.getElementById('nodesBatchDeleteBtn').addEventListener('click', () => {
   });
 });
 
-// 节点列表交互（支持国旗点击选国家、分组折叠/编辑/删除、多选勾选、单项/逐项测速与节点管理）
+async function switchEndpointNodeFromNodesPage(epId, nodeId, triggerEl) {
+  if (!epId || !nodeId) return;
+  if (triggerEl) triggerEl.disabled = true;
+  try {
+    await api('POST', `/api/endpoints/${encodeURIComponent(epId)}/select`, { node_id: nodeId });
+    await refresh();
+    const epItem = (status && status.endpoints || []).find(x => x.endpoint.id === epId);
+    const nr = (status && status.nodes || []).find(x => x.node.id === nodeId);
+    const epLabel = epItem ? `「${epItem.endpoint.name}」(:${epItem.endpoint.port})` : epId;
+    const nodeLabel = nr ? `「${nr.node.name}」` : nodeId;
+    const pinNote = (epItem && epItem.manual_pinned) ? '（已锁定）' : '';
+    toast(`端口${epLabel}已切换至${nodeLabel}${pinNote}`);
+  } catch (err) {
+    toast(err.message || '切换节点失败');
+    if (triggerEl) {
+      triggerEl.disabled = false;
+      if (triggerEl.tagName === 'SELECT') triggerEl.value = '';
+    }
+  }
+}
+
+// 节点列表交互（支持国旗点击选国家、分组折叠/编辑/删除、多选勾选、组内直切出口节点、单项/逐项测速与节点管理）
 document.getElementById('nodesList').addEventListener('click', async e => {
   if (Date.now() < suppressNextClickUntil) return;
+
+  const switchSel = e.target.closest('select[data-node-switch-select]');
+  if (switchSel) {
+    e.stopPropagation();
+    return;
+  }
+
+  const switchBtn = e.target.closest('button[data-node-switch-ep]');
+  if (switchBtn) {
+    e.stopPropagation();
+    await switchEndpointNodeFromNodesPage(switchBtn.dataset.nodeSwitchEp, switchBtn.dataset.nodeSwitchNode, switchBtn);
+    return;
+  }
 
   const grpChk = e.target.closest('input[data-group-check]');
   if (grpChk) {
@@ -7216,6 +7281,15 @@ document.getElementById('nodesList').addEventListener('click', async e => {
     const nr = status.nodes.find(x => x.node.id === editBtn.dataset.editNode);
     if (nr) showNodeModal(nr.node);
   }
+});
+
+document.getElementById('nodesList').addEventListener('change', async e => {
+  const switchSel = e.target.closest('select[data-node-switch-select]');
+  if (!switchSel) return;
+  e.stopPropagation();
+  const epId = switchSel.value;
+  if (!epId) return;
+  await switchEndpointNodeFromNodesPage(epId, switchSel.dataset.nodeSwitchSelect, switchSel);
 });
 
 // 分流设置交互

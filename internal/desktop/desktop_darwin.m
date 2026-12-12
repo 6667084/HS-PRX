@@ -287,6 +287,10 @@ static void hsPrxPinEdgeToEdge(NSView *child, NSView *parent) {
 @end
 
 static HSPrxAppDelegate *gDelegate = nil;
+static const CGFloat kHSPrxPopoverWidth = 356.0;
+static const CGFloat kHSPrxPopoverMinWidth = 300.0;
+static const CGFloat kHSPrxPopoverDefaultHeight = 560.0;
+static const CGFloat kHSPrxPopoverMaxHeight = 620.0;
 
 static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
     BOOL isDown = [badge isEqualToString:@"down"];
@@ -514,11 +518,11 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
     self.windowWebView = [self createPinnedWebViewIn:self.window.contentView];
 
-    // Create compact Magpie-style anchored menu bar Popover (424x568).
+    // Create compact Magpie-style anchored menu bar Popover (356pt wide, dynamic height).
     // IMPORTANT: Never overwrite popoverVC.view.frame after NSPopover takes ownership;
     // NSPopover positions popoverVC.view at (13, 13) inside NSPopoverFrame and mutating
     // its origin to (0, 0) causes a 13pt translucent gap on the top and right edges.
-    NSSize popSz = NSMakeSize(424.0, 568.0);
+    NSSize popSz = NSMakeSize(kHSPrxPopoverWidth, kHSPrxPopoverDefaultHeight);
     self.popoverVC = [[NSViewController alloc] init];
     self.popoverVC.view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, popSz.width, popSz.height)];
 
@@ -832,21 +836,21 @@ static NSImage *hsPrxCreateStatusBarImage(NSString *badge) {
 
 - (NSSize)computePopoverSize {
     NSScreen *scr = self.statusItem.button.window.screen ?: [NSScreen mainScreen];
-    CGFloat maxW = 424.0;
-    CGFloat maxH = 620.0;
+    CGFloat maxW = kHSPrxPopoverWidth;
+    CGFloat maxH = kHSPrxPopoverMaxHeight;
     if (scr) {
         NSRect vis = scr.visibleFrame;
         if (vis.size.width > 0.0) {
-            maxW = MAX(240.0, MIN(424.0, vis.size.width - 24.0));
+            maxW = MAX(240.0, MIN(kHSPrxPopoverWidth, vis.size.width - 24.0));
         }
         if (vis.size.height > 0.0) {
-            maxH = MAX(180.0, MIN(620.0, vis.size.height - 28.0));
+            maxH = MAX(180.0, MIN(kHSPrxPopoverMaxHeight, vis.size.height - 28.0));
         }
     }
-    CGFloat minW = MIN(360.0, maxW);
+    CGFloat minW = MIN(kHSPrxPopoverMinWidth, maxW);
     CGFloat minH = MIN(180.0, maxH);
-    CGFloat w = MAX(minW, MIN(424.0, maxW));
-    CGFloat h = self.desiredPopoverHeight > 0.0 ? self.desiredPopoverHeight : MIN(568.0, maxH);
+    CGFloat w = MAX(minW, MIN(kHSPrxPopoverWidth, maxW));
+    CGFloat h = self.desiredPopoverHeight > 0.0 ? self.desiredPopoverHeight : MIN(kHSPrxPopoverDefaultHeight, maxH);
     h = MAX(minH, MIN(h, maxH));
     return NSMakeSize(w, h);
 }

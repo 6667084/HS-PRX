@@ -11,7 +11,7 @@
 |---|---|
 | 最新发布 | **v1.14.1 · 状态卡窄版紧凑布局与节点页组内直切出口节点**（2026-12-12）：<https://github.com/6667084/HS-PRX/releases/tag/v1.14.1>；上一版 v1.14.0 · 状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构（2026-12-11） |
 | 代码中的版本号 | `Makefile` `VERSION ?= 1.14.1`，`internal/app/engine.go` `Version = "1.14.1"` |
-| 最近一次 CI / Release | 准备推送 `v1.14.1` 并等待 CI 与 Release 工作流完成（`gh run list --limit 5` 查看最新状态） |
+| 最近一次 CI / Release | CI（运行 `48909075455`）与 Release 工作流（运行 `48909523473`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
 | 容器镜像 | `ghcr.io/6667084/hs-prx:1.14.1` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
@@ -131,6 +131,11 @@
 - **验证**：
   - `node --check internal/ui/static/app.js`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`、`go test -tags desktop -race ./...`、`make build`、`make build-desktop`、`CGO_ENABLED=0 go build ./...` 全部通过；
   - 隔离预览服务 + Playwright（Chrome for Testing）实测：356×600 状态卡（默认态、展开端口、30 天热力图、整理模式）0 水平溢出、0 控制台告警；980×740 与 800×640 节点页单端口一键切换、多端口下拉切换、不误触编辑弹窗、多选模式隐藏均通过。
+- **发布与校验**：
+  - CI（运行 `48909075455`：`test-macos`、`test-linux`、`container`）与 Release 工作流（运行 `48909523473`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部通过；
+  - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.1}`；
+  - `hs-prx-image_1.14.1_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]` 并已清理；
+  - GitHub Release 标题与正文已更新为简体中文。
 - **没做 / 待验证**：
   - 原生 macOS `NSPopover` 356pt 外观未在真实系统菜单栏 GUI 上手工目视复测。
 
@@ -156,6 +161,11 @@
   - CI（运行 `48821452117`：`test-macos`、`test-linux`、`container`）与 Release 工作流（运行 `48828114239`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部通过；
   - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.0}`；
   - `hs-prx-image_1.14.0_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]`；
+  - GitHub Release 标题与正文已更新为简体中文。
+- **发布与校验**：
+  - CI（运行 `48909075455`：`test-macos`、`test-linux`、`container`）与 Release 工作流（运行 `48909523473`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部通过；
+  - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.1}`；
+  - `hs-prx-image_1.14.1_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]` 并已清理；
   - GitHub Release 标题与正文已更新为简体中文。
 - **没做 / 待验证**：
   - 真实 macOS 原生 `NSPopover` 动态收缩动画外观未在真实桌面 GUI 上手工目视复测（已编译验证并通过浏览器弹出视图与尺寸计算逻辑核对）。
@@ -189,6 +199,11 @@
   - CI（运行 `48821452117`：`test-macos`、`test-linux`、`container`）与 Release 工作流（运行 `48828114239`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部通过；
   - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.0}`；
   - `hs-prx-image_1.14.0_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]`；
+  - GitHub Release 标题与正文已更新为简体中文。
+- **发布与校验**：
+  - CI（运行 `48909075455`：`test-macos`、`test-linux`、`container`）与 Release 工作流（运行 `48909523473`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部通过；
+  - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.14.1}`；
+  - `hs-prx-image_1.14.1_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]` 并已清理；
   - GitHub Release 标题与正文已更新为简体中文。
 - **没做 / 待验证**：
   - 真实 macOS 原生菜单栏外观与 Linux GTK 桌面托盘右键菜单未在真实桌面 GUI 上手工点击复测（已编译验证并通过单元测试与浏览器弹出视图验证）。

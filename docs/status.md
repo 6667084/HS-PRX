@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-15**（v1.15.0 发布准备：代理提速、国内外分流 DNS、缓存与自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移）。
+> **最后更新：2026-12-15**（v1.15.0：代理提速、国内外分流 DNS、缓存与自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,11 +9,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.14.1 · 状态卡窄版紧凑布局与节点页组内直切出口节点**（2026-12-12）：<https://github.com/6667084/HS-PRX/releases/tag/v1.14.1>；上一版 v1.14.0 · 状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构（2026-12-11） |
+| 最新发布 | **v1.15.0 · 代理提速、国内外分流 DNS、缓存与自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移**（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.0>；上一版 v1.14.1 · 状态卡窄版紧凑布局与节点页组内直切出口节点（2026-12-12） |
 | 代码中的版本号 | `Makefile` `VERSION ?= 1.15.0`，`internal/app/engine.go` `Version = "1.15.0"` |
-| 最近一次 CI / Release | CI（运行 `48909075455`）与 Release 工作流（运行 `48909523473`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
+| 最近一次 CI / Release | CI（运行 `49514667405`）与 Release 工作流（运行 `49515464167`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.14.1` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.15.0` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
 | 开放议题 | 无（`gh issue list`） |
 
@@ -119,9 +119,9 @@
 
 ## 八、最近任务记录（新的写在最上面）
 
-### 2026-12-15 · 代理提速、国内外分流 DNS、缓存管理、自定义 Hosts、OpenDNS、配置防覆盖与故障转移精准化（Antigravity CLI）
+### 2026-12-15 · v1.15.0 代理提速、国内外分流 DNS、缓存管理、自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移（Antigravity CLI）
 
-- **改动内容（P0 + P1 全量落地，暂未推送 / 发版，待用户确认发版范围）**：
+- **改动内容（P0 + P1 全量落地并正式发布 v1.15.0）**：
   1. **极速解析与三档国内外分流 DNS + OpenDNS**：
      - 新装默认关闭 `dns.resolve_for_ip_rules`（`direct_proxy` 模式），已知国内/私有域名走 `dns-direct`，海外与未收录域名直接随代理连接交由远端 AnyTLS 节点就近解析（0 额外本地 RTT）；远端 DNS 默认改为经加密 AnyTLS 隧道直通 UDP/53 5 家预设（含 OpenDNS `208.67.222.222`），同时提供 5 家纯 IP DoH 预设（含 OpenDNS `https://146.112.41.2/dns-query`）及阿里/腾讯国内直连 DoH 快捷选项。老用户升级保留原有配置，界面提供非破坏性「一键提速关闭」提示条。
      - 新增 `dns.split_mode`：`direct_proxy`（默认）、`cn_whitelist`（基于 sing-box 1.14 `evaluate` + `match_response` + `geoip-cn` / `china_ip_list` + `race` + `speculative` 并行竞速加速）、`strict`（远端先查 + 命中大陆 IP 再走直连复查防泄露）。
@@ -141,9 +141,13 @@
   - `node --check internal/ui/static/app.js`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`（257 项）、`go test -tags desktop -race ./...`（258 项）、`make build`、`make build-desktop`、`CGO_ENABLED=0 go build ./...` 全部通过；`go.mod` 仍零第三方依赖；
   - 隔离真实 `sing-box 1.14.6` 端到端测试（`TestIsolatedRealSingboxDNSSplitHostsCacheAndReload`，`t.TempDir()` + 随机端口 + `tcpGate`）实测通过：三种分流模式 `sing-box check`、自定义 Hosts 直连与经 AnyTLS 代理（验证 `tcpGate` 字节增量且 0 远端 DNS 查询）、真实 SOCKS5 UDP ASSOCIATE 远端 DNS 探测、免重启清缓存（PID 不变）、`cn_whitelist` 命中 `geoip-cn` 与非大陆回落远端、`strict` 零泄露复查；
   - Codex Astra 6.3（`--sandbox read-only`，high）独立代码评审发现 5 项严重（ABBA 死锁、全量配置 `null`/空信封误覆盖、DNS 后台切换误启停核、客户端 `If-Match` 闭环、`--no-web` 待机接管）、16 项中等与 4 项低风险及 2 项安全/测试缺口；除 L1（采样间隙短连接统计固有边界）外全部逐条核实并修复、补齐回归测试后全量竞态复测通过。
-- **没做 / 待确认**：
-  - 尚未递增版本号、推送 `main` 或发布新 Release（按红线第 5 条，待用户确认是否推送并发版如 `v1.15.0`）；
-  - 新版设置页（国内外分流 DNS、DNS 缓存管理、自定义 Hosts）尚未在真实浏览器视觉截图走查（前端逻辑与语法已校验，测试全绿）。
+- **发布与校验**：
+  - CI（运行 `49514667405`：`test-linux`、`test-macos`、`container`）与 Release 工作流（运行 `49515464167`：`build-macos`、`build-linux-amd64`、`build-linux-arm64-desktop`、`build-image`、`publish`）全部成功；
+  - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量 `shasum -a 256 -c` 校验通过；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.15.0}`；
+  - `hs-prx-image_1.15.0_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]` 并已清理；
+  - GitHub Release 标题与正文已改写为简体中文：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.0>。
+- **没做 / 待验证**：
+  - 新版设置页（国内外分流 DNS、DNS 缓存管理、自定义 Hosts）尚未在真实浏览器视觉截图走查（前端语法、逻辑与接口测试全绿）。
 
 ### 2026-12-12 · v1.14.1 状态卡 356pt 紧凑布局与节点页组内直切出口节点（Antigravity CLI）
 

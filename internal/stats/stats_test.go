@@ -542,3 +542,62 @@ func TestChangesDuringFlushArePersistedNextTime(t *testing.T) {
 		t.Fatalf("route recorded during the write was not persisted: %+v", reloaded.Summary().RecentRoutes)
 	}
 }
+
+func TestCollectorPassiveLivenessAndLongLivedConnNotDoubleCounted(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "Node-1", Server: "198.51.100.1", Port: 443, Password: "p", Enabled: true},
+	}
+	baseTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local)
+	curTime := baseTime
+	col := NewCollector(dir, func() config.Config { return cfg })
+	col.nowFunc = func() time.Time { return curTime }
+
+	// Baseline snapshot for gen 3.
+	col.Ingest(3, singbox.ConnectionsSnapshot{}, 0, 0)
+
+	// Tick 1: one long-lived connection starts and downloads 4096 bytes.
+	curTime = baseTime.Add(2 * time.Second)
+	col.Ingest(3, singbox.ConnectionsSnapshot{
+		UploadTotal:   512,
+		DownloadTotal: 4096,
+		Connections: []singbox.ConnectionEntry{
+			{ID: "long-conn-1", Metadata: singbox.ConnectionMeta{Type: "mixed/ep-ep-default"}, Upload: 512, Download: 4096, Chains: []string{"node-n1"}},
+		},
+	}, 0, 0)
+	if got := col.Report().TotalConnections; got != 1 {
+		t.Fatalf("expected 1 total connection after tick 1, got %d", got)
+	}
+	if !col.RecentNodeDownload("n1", 3, 20*time.Second) {
+		t.Fatal("expected RecentNodeDownload=true for gen 3")
+	}
+	// Wrong generation must return false.
+	if col.RecentNodeDownload("n1", 4, 20*time.Second) {
+		t.Fatal("expected RecentNodeDownload=false on mismatched gen")
+	}
+
+	// Tick 2: SAME long-lived connection sends more data -> TotalConnections must stay 1 (not double-counted!).
+	curTime = baseTime.Add(4 * time.Second)
+	col.Ingest(3, singbox.ConnectionsSnapshot{
+		UploadTotal:   1024,
+		DownloadTotal: 12288,
+		Connections: []singbox.ConnectionEntry{
+			{ID: "long-conn-1", Metadata: singbox.ConnectionMeta{Type: "mixed/ep-ep-default"}, Upload: 1024, Download: 12288, Chains: []string{"node-n1"}},
+		},
+	}, 0, 0)
+	if got := col.Report().TotalConnections; got != 1 {
+		t.Fatalf("long-lived connection was double-counted: TotalConnections=%d, want 1", got)
+	}
+
+	// Marking stats stale must return false for passive liveness so stale snapshots never mask real outages.
+	col.mu.Lock()
+	col.stale = true
+	col.mu.Unlock()
+	if col.RecentNodeDownload("n1", 3, 20*time.Second) {
+		t.Fatal("expected RecentNodeDownload=false when collector is stale")
+	}
+	if !col.Summary().Stale {
+		t.Fatal("expected Summary().Stale=true when stale")
+	}
+}

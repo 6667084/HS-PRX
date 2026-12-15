@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/6667084/HS-PRX/internal/config"
 )
 
 func buildMockDNSAnswer(query []byte) []byte {
@@ -120,5 +122,62 @@ func TestDoHProbeWarmupExcludesColdHandshakeSkew(t *testing.T) {
 
 	if _, _, err := probeDoHViaProxyDetailed(context.Background(), flakySrv.URL+"/dns-query", nil, 3*time.Second, pkt, 0x4321); err == nil {
 		t.Fatal("expected error when follow-up warm DoH queries return 503")
+	}
+}
+
+func TestDNSProviderNamesOpenDNSAndDNSCacheStatusMetadata(t *testing.T) {
+	cases := map[string]string{
+		"1.1.1.1":                         "Cloudflare",
+		"208.67.222.222":                  "OpenDNS",
+		"208.67.220.220":                  "OpenDNS",
+		"https://146.112.41.2/dns-query":  "OpenDNS",
+		"https://146.112.41.3/dns-query":  "OpenDNS",
+		"https://223.5.5.5/dns-query":     "阿里 DNS",
+		"https://1.12.12.12/dns-query":    "腾讯 DNSPod",
+		"https://120.53.53.53/dns-query":  "腾讯 DNSPod",
+		"local":                           "系统默认 DNS",
+		"https://custom-dns.example/dnsq": "自定义 DNS",
+	}
+	for addr, want := range cases {
+		if got := DNSProviderName(addr); got != want {
+			t.Fatalf("DNSProviderName(%q) = %q, want %q", addr, got, want)
+		}
+	}
+
+	// Verify Engine DNSCacheStatus exposes presets, honest enumeration disclosure, and runtime failover flag
+	// without mutating persisted cfg.DNS.RemoteDNS.
+	dir := t.TempDir()
+	t.Setenv("HS_PRX_BUNDLED_DIR", dir)
+	paths := config.PathsFromDirs(dir+"/cfg", dir+"/data")
+	eng, err := NewEngine(paths)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Shutdown() })
+
+	st := eng.DNSCacheStatus()
+	if st.EnumerationSupported {
+		t.Fatal("expected EnumerationSupported=false (sing-box Clash API does not expose full cache enumeration)")
+	}
+	if st.EnumerationNote == "" || st.CacheScopeNote == "" {
+		t.Fatalf("expected honest non-empty cache notes, got %+v", st)
+	}
+	if len(st.Presets.RemoteUDP) < 5 || len(st.Presets.RemoteDoH) < 5 || len(st.Presets.Direct) < 3 {
+		t.Fatalf("expected complete preset catalog including OpenDNS, got %+v", st.Presets)
+	}
+	if st.PreferredRemoteDNS != "1.1.1.1" || st.ActiveRemoteDNS != "1.1.1.1" || st.RuntimeFailover {
+		t.Fatalf("unexpected default remote DNS cache status: %+v", st)
+	}
+
+	// Simulate runtime DNS failover to OpenDNS while persisted preference stays 1.1.1.1.
+	eng.mu.Lock()
+	eng.runtimeRemoteDNS = "208.67.222.222"
+	eng.mu.Unlock()
+	stFailover := eng.DNSCacheStatus()
+	if !stFailover.RuntimeFailover || stFailover.ActiveRemoteDNS != "208.67.222.222" || stFailover.PreferredRemoteDNS != "1.1.1.1" {
+		t.Fatalf("unexpected runtime failover status: %+v", stFailover)
+	}
+	if got := eng.Config().DNS.RemoteDNS; got != "1.1.1.1" {
+		t.Fatalf("runtime failover must not mutate persisted cfg.DNS.RemoteDNS, got %q", got)
 	}
 }

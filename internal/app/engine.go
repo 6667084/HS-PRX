@@ -42,8 +42,23 @@ type RuntimeCapabilities struct {
 	WebUpdateHint       bool `json:"web_update_hint"`
 }
 
+var ErrConfigConflict = errors.New("配置已被其他客户端更新，请刷新后重试")
+
+// ConfigConflictError is returned when an optimistic concurrency check (If-Match / expected_revision) fails.
+type ConfigConflictError struct {
+	Expected uint64
+	Current  uint64
+}
+
+func (e *ConfigConflictError) Error() string {
+	return fmt.Sprintf("%s（期望版本 %d，当前版本 %d）", ErrConfigConflict.Error(), e.Expected, e.Current)
+}
+
+func (e *ConfigConflictError) Unwrap() error { return ErrConfigConflict }
+
 type StatusSnapshot struct {
 	Version                string                `json:"version"`
+	ConfigRevision         uint64                `json:"config_revision"`
 	BuildMode              string                `json:"build_mode"`
 	DeploymentEnv          string                `json:"deployment_env"`
 	DeploymentLabel        string                `json:"deployment_label"`
@@ -64,6 +79,7 @@ type StatusSnapshot struct {
 	Routing                config.RoutingConfig  `json:"routing"`
 	DNS                    config.DNSConfig      `json:"dns"`
 	DNSStatus              []DNSServerStatus     `json:"dns_status,omitempty"`
+	DNSCache               DNSCacheStatus        `json:"dns_cache"`
 	Groups                 []config.NodeGroup    `json:"groups"`
 	Endpoints              []EndpointRuntime     `json:"endpoints"`
 	Nodes                  []NodeRuntime         `json:"nodes"`
@@ -104,27 +120,35 @@ type NodeRuntime struct {
 type Engine struct {
 	lifeMu sync.Mutex // Serializes lifecycle operations (Start/Stop/Reload/UpdateConfig).
 
-	mu              sync.RWMutex
-	store           *config.Store
-	cfg             config.Config
-	core            *singbox.Manager
-	monitor         *health.Monitor
-	prober          *health.SingboxProber
-	stats           *stats.Collector
-	notifier        *notify.Dispatcher
-	updater         *updater.Manager
-	logFile         *os.File
-	ctx             context.Context
-	cancel          context.CancelFunc
-	onChange        func()
-	restartHandler  func(updater.AppResult)
-	changeSubs      map[chan struct{}]struct{}
-	restartSubs     map[chan updater.AppResult]struct{}
-	desiredRunning  bool
-	shuttingDown    bool
-	hadHealthyNodes bool
-	dnsStates       map[string]DNSServerStatus
-	dnsFailStreak   int
+	mu               sync.RWMutex
+	store            *config.Store
+	cfg              config.Config
+	configRev        uint64
+	core             *singbox.Manager
+	monitor          *health.Monitor
+	prober           *health.SingboxProber
+	stats            *stats.Collector
+	notifier         *notify.Dispatcher
+	updater          *updater.Manager
+	logFile          *os.File
+	ctx              context.Context
+	cancel           context.CancelFunc
+	onChange         func()
+	restartHandler   func(updater.AppResult)
+	changeSubs       map[chan struct{}]struct{}
+	trafficSubs      map[chan struct{}]struct{}
+	restartSubs      map[chan updater.AppResult]struct{}
+	desiredRunning   bool
+	shuttingDown     bool
+	hadHealthyNodes  bool
+	dnsStates        map[string]DNSServerStatus
+	dnsFailStreak    int
+	dnsFailAddr      string
+	runtimeRemoteDNS string
+	dnsLastSwitchAt  time.Time
+	dnsLastFlushAt   time.Time
+	dnsFlushCount    int
+	dnsRecentQueries []DNSCacheQueryRecord
 
 	dnsMonMu     sync.Mutex
 	dnsMonCancel context.CancelFunc
@@ -168,29 +192,37 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 	monitor.SetNetworkChecker(health.NewSystemNetworkChecker())
 	monitor.SetGeoCache(geoip.NewCache(paths.DataDir))
 
+	initRev := uint64(time.Now().Unix()) * 1_000_000
+	if initRev == 0 {
+		initRev = 1
+	}
 	eng := &Engine{
 		store:       store,
 		cfg:         cfg,
+		configRev:   initRev,
 		core:        coreMgr,
 		monitor:     monitor,
 		prober:      prober,
 		notifier:    notifier,
 		logFile:     logFile,
 		changeSubs:  map[chan struct{}]struct{}{},
+		trafficSubs: map[chan struct{}]struct{}{},
 		restartSubs: map[chan updater.AppResult]struct{}{},
 		dnsStates:   map[string]DNSServerStatus{},
 		listen:      newListenGuard(),
 	}
+	prober.HostsProvider = func() []config.HostEntry { return eng.Config().DNS.Hosts }
 
 	statsCol := stats.NewCollector(paths.DataDir, eng.Config)
 	statsCol.SetProbeBytesConsumer(prober.ConsumeProbeBytes)
 	statsCol.SetActiveNodesProvider(monitor.ActiveMap)
 	statsCol.SetOnTick(func() {
 		if !eng.isShuttingDown() {
-			eng.notifyChange()
+			eng.notifyTraffic()
 		}
 	})
 	eng.stats = statsCol
+	monitor.SetPassiveLiveness(coreMgr.Generation, statsCol.RecentNodeDownload)
 
 	upd := updater.NewManager(paths, eng.Config)
 	upd.SetAppInfo(Version, BuildMode)
@@ -220,6 +252,28 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		}, c.Alerts)
 		eng.notifyChange()
 	})
+	shouldReloadForRules := func(changed []string) bool {
+		if len(changed) == 0 {
+			return false
+		}
+		// Match against all rule sets the CURRENT config wants (not only previously loaded ones),
+		// so downloading a previously missing .srs (e.g. geoip-cn or ads) immediately takes effect.
+		needed := singbox.NeededRuleSets(eng.Config())
+		if len(needed) == 0 {
+			return false
+		}
+		neededSet := make(map[string]struct{}, len(needed)*2)
+		for _, tag := range needed {
+			neededSet[tag+".srs"] = struct{}{}
+			neededSet[tag] = struct{}{}
+		}
+		for _, f := range changed {
+			if _, ok := neededSet[f]; ok {
+				return true
+			}
+		}
+		return false
+	}
 	upd.SetCallbacks(
 		func(ver string) {
 			if eng.isShuttingDown() {
@@ -233,7 +287,7 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 				Message:  fmt.Sprintf("代理内核（sing-box）已更新至 %s", ver),
 			}, c.Alerts)
 			if coreMgr.Status().Running {
-				_ = eng.ReloadCore(eng.baseContext())
+				_ = eng.ReloadCoreIfRunning(eng.baseContext())
 			} else if eng.isDesiredRunning() {
 				_ = eng.StartCore(eng.baseContext())
 			}
@@ -250,12 +304,43 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 				Title:    "HS-PRX 路由规则已更新",
 				Message:  fmt.Sprintf("已更新规则集：%s", strings.Join(changed, ", ")),
 			}, c.Alerts)
-			if coreMgr.Status().Running {
-				_ = eng.ReloadCore(eng.baseContext())
+			if coreMgr.Status().Running && shouldReloadForRules(changed) {
+				_ = eng.ReloadCoreIfRunning(eng.baseContext())
 			}
 			eng.notifyChange()
 		},
 	)
+	upd.SetBatchCallback(func(coreVer string, changedRules []string) {
+		if eng.isShuttingDown() {
+			return
+		}
+		c := eng.Config()
+		if len(changedRules) > 0 {
+			notifier.Emit(notify.Event{
+				Type:     notify.TypeRulesUpdated,
+				Severity: notify.SeverityInfo,
+				Title:    "HS-PRX 路由规则已更新",
+				Message:  fmt.Sprintf("已更新规则集：%s", strings.Join(changedRules, ", ")),
+			}, c.Alerts)
+		}
+		if coreVer != "" {
+			notifier.Emit(notify.Event{
+				Type:     notify.TypeCoreUpdated,
+				Severity: notify.SeverityInfo,
+				Title:    "HS-PRX 内核已更新",
+				Message:  fmt.Sprintf("代理内核（sing-box）已更新至 %s", coreVer),
+			}, c.Alerts)
+		}
+		needReload := coreVer != "" || shouldReloadForRules(changedRules)
+		if needReload {
+			if coreMgr.Status().Running {
+				_ = eng.ReloadCoreIfRunning(eng.baseContext())
+			} else if coreVer != "" && eng.isDesiredRunning() {
+				_ = eng.StartCore(eng.baseContext())
+			}
+		}
+		eng.notifyChange()
+	})
 	eng.updater = upd
 
 	monitor.SetOnStateChange(func() {
@@ -368,6 +453,46 @@ func (e *Engine) SubscribeChanges() (<-chan struct{}, func()) {
 	return ch, unsub
 }
 
+func (e *Engine) SubscribeTraffic() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	e.mu.Lock()
+	if e.trafficSubs == nil {
+		e.trafficSubs = map[chan struct{}]struct{}{}
+	}
+	e.trafficSubs[ch] = struct{}{}
+	e.mu.Unlock()
+	unsub := func() {
+		e.mu.Lock()
+		if _, ok := e.trafficSubs[ch]; ok {
+			delete(e.trafficSubs, ch)
+			close(ch)
+		}
+		e.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+func (e *Engine) notifyTraffic() {
+	e.mu.RLock()
+	hasTrafficSubs := len(e.trafficSubs) > 0
+	for ch := range e.trafficSubs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	// Preserve backwards compatibility for listeners subscribed only to SubscribeChanges().
+	if !hasTrafficSubs {
+		for ch := range e.changeSubs {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+	e.mu.RUnlock()
+}
+
 func (e *Engine) notifyChange() {
 	e.mu.RLock()
 	fn := e.onChange
@@ -381,6 +506,13 @@ func (e *Engine) notifyChange() {
 	if fn != nil {
 		fn()
 	}
+}
+
+// ConfigRevision returns the current monotonic configuration revision counter.
+func (e *Engine) ConfigRevision() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.configRev
 }
 
 // NotifyChange triggers SSE subscribers and desktop tray listeners to re-read status.
@@ -583,6 +715,7 @@ func (e *Engine) startCoreLocked() error {
 	e.supMu.Unlock()
 
 	e.monitor.SetPaused(false)
+	e.monitor.ReconcileSelectors(opCtx)
 	// Always bind monitor lifetime strictly to long-lived Engine context (NEVER an HTTP request ctx!).
 	e.monitor.Start(baseCtx)
 	e.notifyChange()
@@ -611,10 +744,71 @@ func (e *Engine) ReloadCore(_ context.Context) error {
 	if e.isShuttingDown() {
 		return errors.New("服务正在停止")
 	}
-	return e.reloadCoreLocked()
+	return e.reloadCoreLocked(nil)
 }
 
-func (e *Engine) reloadCoreLocked() error {
+// ConfigWithRevision returns a cloned config snapshot together with its exact matching config revision
+// captured atomically under a single read lock.
+func (e *Engine) ConfigWithRevision() (config.Config, uint64) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.cfg.Clone(), e.configRev
+}
+
+// applyRuntimeRemoteDNSIfRunning updates the ephemeral runtime DNS override and hot-reloads the core
+// atomically under lifeMu ONLY while the user still wants the core running and it is actually running.
+// If reload fails, the previous runtime override is rolled back cleanly.
+func (e *Engine) applyRuntimeRemoteDNSIfRunning(_ context.Context, nextRuntimeDNS string, expectedActive string, requireAutoFailover bool) (applied bool, err error) {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+
+	if e.isShuttingDown() || !e.isDesiredRunning() || !e.core.Status().Running {
+		return false, nil
+	}
+	e.mu.Lock()
+	curCfg := e.cfg
+	if requireAutoFailover && !curCfg.DNS.AutoFailover {
+		e.mu.Unlock()
+		return false, nil
+	}
+	if expectedActive != "" && e.effectiveRemoteDNSLocked(curCfg) != expectedActive {
+		e.mu.Unlock()
+		return false, nil
+	}
+	if nextRuntimeDNS != "" && !containsDNSAddr(curCfg.DNS.RemoteDNSList, nextRuntimeDNS) {
+		e.mu.Unlock()
+		return false, nil
+	}
+	prevRuntime := e.runtimeRemoteDNS
+	prevLastSwitch := e.dnsLastSwitchAt
+	e.runtimeRemoteDNS = nextRuntimeDNS
+	e.dnsFailStreak = 0
+	e.dnsFailAddr = ""
+	e.dnsLastSwitchAt = time.Now()
+	e.mu.Unlock()
+
+	if reloadErr := e.reloadCoreLocked(nil); reloadErr != nil {
+		e.mu.Lock()
+		e.runtimeRemoteDNS = prevRuntime
+		e.dnsLastSwitchAt = prevLastSwitch
+		e.mu.Unlock()
+		return false, reloadErr
+	}
+	return true, nil
+}
+
+// ReloadCoreIfRunning reloads the core ONLY if the user still wants it running and it is currently
+// running, preventing background triggers (listenGuard, auto-updater) from restarting a stopped core.
+func (e *Engine) ReloadCoreIfRunning(_ context.Context) error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.isShuttingDown() || !e.isDesiredRunning() || !e.core.Status().Running {
+		return nil
+	}
+	return e.reloadCoreLocked(nil)
+}
+
+func (e *Engine) reloadCoreLocked(prep *singbox.PreparedConfig) error {
 	baseCtx := e.baseContext()
 	opCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
 	defer cancel()
@@ -631,14 +825,20 @@ func (e *Engine) reloadCoreLocked() error {
 	e.monitor.SetPaused(true)
 	e.monitor.Stop()
 
-	if err := e.core.Reload(opCtx, e.coreConfigLocked(cfg), e.monitor.ActiveMap()); err != nil {
+	var reloadErr error
+	if prep != nil {
+		reloadErr = e.core.ReloadPrepared(opCtx, e.coreConfigLocked(cfg), e.monitor.ActiveMap(), prep)
+	} else {
+		reloadErr = e.core.Reload(opCtx, e.coreConfigLocked(cfg), e.monitor.ActiveMap())
+	}
+	if reloadErr != nil {
 		// If Reload rejected candidate during preflight, core is still running -> resume monitor cleanly.
 		if e.core.Status().Running {
 			e.monitor.SetPaused(false)
 			e.monitor.Start(baseCtx)
 		}
 		e.notifyChange()
-		return err
+		return reloadErr
 	}
 
 	e.supMu.Lock()
@@ -646,6 +846,7 @@ func (e *Engine) reloadCoreLocked() error {
 	e.supMu.Unlock()
 
 	e.monitor.SetPaused(false)
+	e.monitor.ReconcileSelectors(opCtx)
 	e.monitor.Start(baseCtx)
 	e.notifyChange()
 	return nil
@@ -654,52 +855,116 @@ func (e *Engine) reloadCoreLocked() error {
 // UpdateConfig atomically validates (including sing-box preflight when running), persists,
 // updates monitor state, and reloads sing-box if core-affecting config changed.
 func (e *Engine) UpdateConfig(ctx context.Context, mutate func(*config.Config) error, reloadCore bool) (config.Config, error) {
-	return e.UpdateConfigSmart(ctx, mutate, func(_, _ config.Config) bool { return reloadCore })
+	return e.UpdateConfigSmartChecked(ctx, 0, mutate, func(_, _ config.Config) bool { return reloadCore })
 }
 
 // UpdateConfigSmart behaves like UpdateConfig while computing reloadCore inside the engine
 // lifecycle lock against the exact previous and normalized next configs to avoid TOCTOU races.
-func (e *Engine) UpdateConfigSmart(_ context.Context, mutate func(*config.Config) error, shouldReload func(prev, next config.Config) bool) (config.Config, error) {
+func (e *Engine) UpdateConfigSmart(ctx context.Context, mutate func(*config.Config) error, shouldReload func(prev, next config.Config) bool) (config.Config, error) {
+	return e.UpdateConfigSmartChecked(ctx, 0, mutate, shouldReload)
+}
+
+// UpdateConfigSmartChecked adds optional optimistic concurrency checking (expectedRev > 0) and
+// eliminates redundant sing-box reloads/checks via CompileFingerprint + PrepareConfig.
+func (e *Engine) UpdateConfigSmartChecked(ctx context.Context, expectedRev uint64, mutate func(*config.Config) error, shouldReload func(prev, next config.Config) bool) (config.Config, error) {
+	cfg, _, err := e.UpdateConfigSmartCheckedRev(ctx, expectedRev, mutate, shouldReload)
+	return cfg, err
+}
+
+// UpdateConfigSmartCheckedRev behaves like UpdateConfigSmartChecked and additionally returns the
+// exact config revision committed by this mutation (captured atomically inside the lifecycle lock).
+func (e *Engine) UpdateConfigSmartCheckedRev(_ context.Context, expectedRev uint64, mutate func(*config.Config) error, shouldReload func(prev, next config.Config) bool) (config.Config, uint64, error) {
 	e.lifeMu.Lock()
 	defer e.lifeMu.Unlock()
 
 	if e.isShuttingDown() {
-		return config.Config{}, errors.New("服务正在停止")
+		return config.Config{}, 0, errors.New("服务正在停止")
 	}
 
-	prev := e.Config()
+	e.mu.RLock()
+	curRev := e.configRev
+	prev := e.cfg.Clone()
+	prevRuntimeDNS := e.runtimeRemoteDNS
+	e.mu.RUnlock()
+	if expectedRev > 0 && expectedRev != curRev {
+		return config.Config{}, curRev, &ConfigConflictError{Expected: expectedRev, Current: curRev}
+	}
+
 	next := prev.Clone()
 	if err := mutate(&next); err != nil {
-		return config.Config{}, err
+		return config.Config{}, curRev, err
 	}
 	next.Normalize()
 	if err := next.Validate(); err != nil {
-		return config.Config{}, err
+		return config.Config{}, curRev, err
+	}
+
+	// Clear any temporary runtime DNS failover when the user explicitly changes RemoteDNS,
+	// disables auto_failover, or removes the active runtime backup from the candidate list.
+	nextRuntimeDNS := prevRuntimeDNS
+	if prev.DNS.RemoteDNS != next.DNS.RemoteDNS || !next.DNS.AutoFailover || (nextRuntimeDNS != "" && !containsDNSAddr(next.DNS.RemoteDNSList, nextRuntimeDNS)) {
+		nextRuntimeDNS = ""
 	}
 
 	reloadCore := false
 	if shouldReload != nil {
 		reloadCore = shouldReload(prev, next)
 	}
+	if prevRuntimeDNS != nextRuntimeDNS {
+		reloadCore = true
+	}
 
-	// Stage & validate against sing-box BEFORE persisting if core is running and reload is needed.
 	wasRunning := e.core.Status().Running
+	var prepared *singbox.PreparedConfig
+
+	// Skip needless core restart when the effective compiled sing-box configuration is byte-identical
+	// (e.g. renaming nodes/ports, editing DNS backup pool without changing active DNS).
+	if reloadCore && wasRunning && prev.Updates.CoreBinaryPath == next.Updates.CoreBinaryPath {
+		prevView, _ := e.listen.filter(prev)
+		if prevRuntimeDNS != "" && containsDNSAddr(prevView.DNS.RemoteDNSList, prevRuntimeDNS) {
+			prevView.DNS.RemoteDNS = prevRuntimeDNS
+		}
+		nextView, _ := e.listen.filter(next)
+		if nextRuntimeDNS != "" && containsDNSAddr(nextView.DNS.RemoteDNSList, nextRuntimeDNS) {
+			nextView.DNS.RemoteDNS = nextRuntimeDNS
+		}
+		rulesDir := e.store.Paths().RulesDir
+		fpPrev, errPrev := singbox.CompileFingerprint(prevView, rulesDir)
+		fpNext, errNext := singbox.CompileFingerprint(nextView, rulesDir)
+		if errPrev == nil && errNext == nil && fpPrev == fpNext {
+			reloadCore = false
+		}
+	}
+
+	// Stage & validate against sing-box EXACTLY ONCE before persisting if core is running and reload is needed.
+	// Use Monitor.PreviewActiveMap(next) so queue priority changes are honored in the pre-compiled selector defaults.
 	if reloadCore && wasRunning {
 		valCtx, cancel := context.WithTimeout(e.baseContext(), 10*time.Second)
 		coreView, _ := e.listen.filter(next)
-		valErr := e.core.ValidateConfig(valCtx, coreView, e.monitor.ActiveMap())
+		if nextRuntimeDNS != "" && containsDNSAddr(coreView.DNS.RemoteDNSList, nextRuntimeDNS) {
+			coreView.DNS.RemoteDNS = nextRuntimeDNS
+		}
+		var valErr error
+		prepared, valErr = e.core.PrepareConfig(valCtx, coreView, e.monitor.PreviewActiveMap(next))
 		cancel()
 		if valErr != nil {
-			return config.Config{}, valErr
+			return config.Config{}, curRev, valErr
 		}
 	}
 
 	if err := e.store.Save(next); err != nil {
-		return config.Config{}, err
+		return config.Config{}, curRev, err
 	}
 
 	e.mu.Lock()
 	e.cfg = next
+	e.configRev++
+	committedRev := e.configRev
+	e.runtimeRemoteDNS = nextRuntimeDNS
+	if nextRuntimeDNS == "" && prevRuntimeDNS != "" {
+		e.dnsFailStreak = 0
+		e.dnsFailAddr = ""
+	}
 	e.mu.Unlock()
 
 	e.monitor.UpdateConfig(next)
@@ -707,11 +972,14 @@ func (e *Engine) UpdateConfigSmart(_ context.Context, mutate func(*config.Config
 		e.monitor.RefreshGeoForAll()
 	}
 	if reloadCore && wasRunning {
-		if err := e.reloadCoreLocked(); err != nil {
+		if err := e.reloadCoreLocked(prepared); err != nil {
 			// Roll back persisted & active config and restore last-known-good core if live bind/start failed!
 			saveErr := e.store.Save(prev)
 			e.mu.Lock()
 			e.cfg = prev
+			e.configRev++
+			rollbackRev := e.configRev
+			e.runtimeRemoteDNS = prevRuntimeDNS
 			e.mu.Unlock()
 			e.monitor.UpdateConfig(prev)
 			var restartErr error
@@ -720,19 +988,24 @@ func (e *Engine) UpdateConfigSmart(_ context.Context, mutate func(*config.Config
 			}
 			e.notifyChange()
 			if saveErr != nil || restartErr != nil {
-				return prev, fmt.Errorf("内核重载失败（%w）；回滚异常：保存=%v 重启=%v", err, saveErr, restartErr)
+				return prev, rollbackRev, fmt.Errorf("内核重载失败（%w）；回滚异常：保存=%v 重启=%v", err, saveErr, restartErr)
 			}
-			return prev, fmt.Errorf("内核重载失败（已自动回滚到上一份配置）：%w", err)
+			return prev, rollbackRev, fmt.Errorf("内核重载失败（已自动回滚到上一份配置）：%w", err)
 		}
 	} else if reloadCore && !wasRunning && e.isDesiredRunning() {
 		if _, binErr := e.core.ResolveBinary(next.Updates.CoreBinaryPath); binErr == nil {
 			_ = e.startCoreLocked()
 		}
-	} else if !reloadCore && wasRunning && groupStrategiesChanged(prev, next) {
-		go e.monitor.EvaluateNow(e.baseContext())
+	} else if !reloadCore && wasRunning {
+		// Keep listenGuard synchronized even on fingerprint-skipped reloads so newly added
+		// ports bound to absent interface IPs still enter the waiting poller.
+		_ = e.coreConfigLocked(next)
+		if groupStrategiesChanged(prev, next) {
+			go e.monitor.EvaluateNow(e.baseContext())
+		}
 	}
 	e.notifyChange()
-	return next, nil
+	return next, committedRev, nil
 }
 
 func groupStrategiesChanged(prev, next config.Config) bool {
@@ -774,7 +1047,7 @@ func (e *Engine) ProbeNodesWithMode(nodeIDs []string, mode string) map[string]he
 	}
 	ctx, cancel := context.WithTimeout(e.baseContext(), timeout)
 	defer cancel()
-	return e.monitor.ProbeNodesWithMode(ctx, nodeIDs, mode)
+	return e.monitor.ProbeNodesManual(ctx, nodeIDs, mode)
 }
 
 func (e *Engine) ProbeNode(nodeID string) (health.NodeStatus, error) {
@@ -788,7 +1061,7 @@ func (e *Engine) ProbeNodeWithMode(nodeID, mode string) (health.NodeStatus, erro
 	}
 	ctx, cancel := context.WithTimeout(e.baseContext(), timeout)
 	defer cancel()
-	return e.monitor.ProbeNodeWithMode(ctx, nodeID, mode)
+	return e.monitor.ProbeNodeManual(ctx, nodeID, mode)
 }
 
 func (e *Engine) CancelActiveProbe() {
@@ -893,7 +1166,7 @@ func (e *Engine) cancelSupervisor() {
 }
 
 func (e *Engine) Status() StatusSnapshot {
-	cfg := e.Config()
+	cfg, cfgRev := e.ConfigWithRevision()
 	nodeHealth := e.monitor.NodeStatuses()
 	epState := e.monitor.EndpointStatuses()
 
@@ -963,6 +1236,7 @@ func (e *Engine) Status() StatusSnapshot {
 	e.mu.RLock()
 	dnsStatus := e.dnsStatusesLocked(cfg)
 	e.mu.RUnlock()
+	dnsCache := e.DNSCacheStatus()
 
 	groupsOut := make([]config.NodeGroup, len(cfg.Groups))
 	copy(groupsOut, cfg.Groups)
@@ -982,6 +1256,7 @@ func (e *Engine) Status() StatusSnapshot {
 
 	return StatusSnapshot{
 		Version:                Version,
+		ConfigRevision:         cfgRev,
 		BuildMode:              BuildMode,
 		DeploymentEnv:          deploy.Env,
 		DeploymentLabel:        deploy.Label,
@@ -1002,6 +1277,7 @@ func (e *Engine) Status() StatusSnapshot {
 		Routing:                cfg.Routing,
 		DNS:                    cfg.DNS,
 		DNSStatus:              dnsStatus,
+		DNSCache:               dnsCache,
 		Groups:                 groupsOut,
 		Endpoints:              epsRT,
 		Nodes:                  nodesRT,

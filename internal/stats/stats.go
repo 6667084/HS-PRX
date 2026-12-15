@@ -153,6 +153,14 @@ type Summary struct {
 	LiveNodes         []LiveNodeFlow     `json:"live_nodes,omitempty"`
 	LiveRoutes        []LiveRouteFlow    `json:"live_routes,omitempty"`
 	RecentRoutes      []RecentRoute      `json:"recent_routes,omitempty"`
+	Stale             bool               `json:"stale,omitempty"`
+	LastSuccessAt     time.Time          `json:"last_success_at,omitempty"`
+}
+
+type nodeRealDownload struct {
+	coreGen   uint64
+	lastAt    time.Time
+	lastBytes int64
 }
 
 // Report is the full payload returned by GET /api/stats.
@@ -223,15 +231,19 @@ type Collector struct {
 	lastTotalDn  int64
 	seenConns    map[string]*connTrack
 
-	upBPS          int64
-	downBPS        int64
-	activeConns    int
-	memoryBytes    int64
-	live           []LiveSample
-	liveEPState    map[string]*liveFlowState
-	liveNodeState  map[string]*liveFlowState
-	liveRouteState map[string]*liveFlowState
-	lastFlowSig    string
+	upBPS             int64
+	downBPS           int64
+	activeConns       int
+	memoryBytes       int64
+	live              []LiveSample
+	liveEPState       map[string]*liveFlowState
+	liveNodeState     map[string]*liveFlowState
+	liveRouteState    map[string]*liveFlowState
+	nodeRealDown      map[string]nodeRealDownload
+	lastFlowSig       string
+	lastSuccessAt     time.Time
+	stale             bool
+	consecutiveErrors int
 
 	loopMu     sync.Mutex
 	loopCancel context.CancelFunc
@@ -251,6 +263,7 @@ func NewCollector(dataDir string, getConfig func() config.Config) *Collector {
 		liveEPState:    map[string]*liveFlowState{},
 		liveNodeState:  map[string]*liveFlowState{},
 		liveRouteState: map[string]*liveFlowState{},
+		nodeRealDown:   map[string]nodeRealDownload{},
 		store: persistedStore{
 			Version:   1,
 			Days:      map[string]*DayBucket{},
@@ -329,6 +342,17 @@ func (c *Collector) pollOnce(ctx context.Context, core *singbox.Manager) {
 	snap, err := clash.GetConnections(reqCtx)
 	cancel()
 	if err != nil {
+		c.mu.Lock()
+		c.consecutiveErrors++
+		becameStale := !c.stale && c.consecutiveErrors >= 2
+		if becameStale {
+			c.stale = true
+		}
+		cb := c.onTick
+		c.mu.Unlock()
+		if becameStale && cb != nil {
+			cb()
+		}
 		return
 	}
 	var probeUp, probeDn int64
@@ -340,16 +364,38 @@ func (c *Collector) pollOnce(ctx context.Context, core *singbox.Manager) {
 	}
 	changed := c.Ingest(st.Generation, snap, probeUp, probeDn)
 
-	c.mu.RLock()
+	c.mu.Lock()
+	wasStale := c.stale
+	c.consecutiveErrors = 0
+	c.stale = false
+	c.lastSuccessAt = c.nowFunc()
 	shouldFlush := c.dirty && time.Since(c.lastFlushAt) >= flushInterval
 	cb := c.onTick
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	if shouldFlush {
 		c.Flush()
 	}
-	if changed && cb != nil {
+	if (changed || wasStale) && cb != nil {
 		cb()
 	}
+}
+
+// RecentNodeDownload reports whether nodeID has observed genuine non-probe user download bytes
+// within maxAge on the exact running coreGen while stats polling is fresh (not stale).
+func (c *Collector) RecentNodeDownload(nodeID string, coreGen uint64, maxAge time.Duration) bool {
+	if nodeID == "" || coreGen == 0 || maxAge <= 0 {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.stale {
+		return false
+	}
+	act, ok := c.nodeRealDown[nodeID]
+	if !ok || act.coreGen != coreGen || act.lastBytes <= 0 {
+		return false
+	}
+	return c.nowFunc().Sub(act.lastAt) <= maxAge
 }
 
 // RecordIdle zeroes live speed & active connection counters when core is stopped.
@@ -364,6 +410,9 @@ func (c *Collector) RecordIdle() {
 	c.liveEPState = map[string]*liveFlowState{}
 	c.liveNodeState = map[string]*liveFlowState{}
 	c.liveRouteState = map[string]*liveFlowState{}
+	c.nodeRealDown = map[string]nodeRealDownload{}
+	c.stale = false
+	c.consecutiveErrors = 0
 	c.lastFlowSig = ""
 	cb := c.onTick
 	c.mu.Unlock()
@@ -381,6 +430,15 @@ func liveRouteKey(epID, nodeID string, isDirect bool) string {
 
 // Ingest processes one /connections snapshot from sing-box and returns true if meaningful stats changed.
 func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, excludeUp, excludeDown int64) bool {
+	// Fetch active-node snapshot BEFORE acquiring c.mu so Collector and Monitor never form an ABBA lock cycle.
+	c.mu.RLock()
+	activeFn := c.getActiveNodes
+	c.mu.RUnlock()
+	var activeNodesSnap map[string]string
+	if activeFn != nil {
+		activeNodesSnap = activeFn()
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -553,6 +611,18 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 			if connActiveTraffic {
 				na.hasTraffic = true
 			}
+			if cDeltaDn > 0 && generation > 0 {
+				if c.nodeRealDown == nil {
+					c.nodeRealDown = map[string]nodeRealDownload{}
+				}
+				prevAct := c.nodeRealDown[nodeID]
+				if prevAct.coreGen == generation && prevAct.lastAt.Equal(now) {
+					prevAct.lastBytes += cDeltaDn
+				} else {
+					prevAct = nodeRealDownload{coreGen: generation, lastAt: now, lastBytes: cDeltaDn}
+				}
+				c.nodeRealDown[nodeID] = prevAct
+			}
 		}
 		if epID != "" && (nodeID != "" || isDirect) {
 			rk := liveRouteKey(epID, nodeID, isDirect)
@@ -630,8 +700,8 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 		ea.down += deltaDn
 		ea.hasTraffic = true
 		activeNodeID := ""
-		if c.getActiveNodes != nil {
-			activeNodeID = c.getActiveNodes()[soleEP]
+		if activeNodesSnap != nil {
+			activeNodeID = activeNodesSnap[soleEP]
 		}
 		if activeNodeID != "" {
 			na := getAgg(nodeTick, activeNodeID, "", activeNodeID, false)
@@ -692,8 +762,9 @@ func (c *Collector) Ingest(generation uint64, snap singbox.ConnectionsSnapshot, 
 	c.updateRecentRoutesLocked(activeRoutes, now)
 
 	// If traffic flowed via short-lived connections without being caught open in /connections,
-	// count at least 1 logical connection for the active window.
-	if newUserConns == 0 && deltaTotal > 0 {
+	// count at least 1 logical connection for the active window (never inflate for an already-open
+	// long-lived download connection!).
+	if activeUserConns == 0 && newUserConns == 0 && deltaTotal > 0 {
 		newUserConns = 1
 	}
 
@@ -925,6 +996,9 @@ func (c *Collector) Reset() error {
 	c.liveEPState = map[string]*liveFlowState{}
 	c.liveNodeState = map[string]*liveFlowState{}
 	c.liveRouteState = map[string]*liveFlowState{}
+	c.nodeRealDown = map[string]nodeRealDownload{}
+	c.stale = false
+	c.consecutiveErrors = 0
 	c.lastFlowSig = ""
 	c.dirty = true
 	c.mu.Unlock()
@@ -1118,6 +1192,8 @@ func (c *Collector) buildSummaryLocked(now time.Time) Summary {
 		LiveNodes:         liveNodes,
 		LiveRoutes:        liveRoutes,
 		RecentRoutes:      recent,
+		Stale:             c.stale,
+		LastSuccessAt:     c.lastSuccessAt,
 	}
 }
 

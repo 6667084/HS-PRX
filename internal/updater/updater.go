@@ -129,6 +129,7 @@ type Manager struct {
 	proxyProvider            func() (*url.URL, bool)
 	onCoreUpdated            func(version string)
 	onRulesUpdated           func(changed []string)
+	onBatchUpdated           func(coreVer string, changedRules []string)
 	onAppUpdateFound         func(latest, releaseURL string)
 	ruleSources              []RuleSource
 	releaseAPIURL            string
@@ -336,6 +337,12 @@ func (m *Manager) StopScheduler() {
 	}
 }
 
+func (m *Manager) SetBatchCallback(fn func(coreVer string, changedRules []string)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onBatchUpdated = fn
+}
+
 func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 	if m.getConfig == nil {
 		return
@@ -353,6 +360,7 @@ func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 	lastRulesFail := m.lastRulesFail
 	lastAppFail := m.lastAppFail
 	hasAppVer := m.appCurrentVersion != ""
+	hasBatchCB := m.onBatchUpdated != nil
 	m.mu.RUnlock()
 
 	// When bundled core & all rule-sets are already installed and no proxy node is online yet
@@ -372,17 +380,37 @@ func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 		}
 	}
 
+	// Re-read fresh config before each slow step so disabling auto-update mid-cycle takes effect immediately,
+	// and coalesce same-cycle rules + core updates into a single core reload when a batch callback is registered.
+	var changedRules []string
+	var updatedCoreVer string
+
+	cfg = m.getConfig()
 	if cfg.Updates.RulesAutoUpdate && time.Since(lastRulesFail) >= failRetryBackoff {
 		interval := time.Duration(cfg.Updates.RulesIntervalHours) * time.Hour
 		if len(st.RulesInstalled) < ruleCount || time.Since(st.RulesCheckedAt) >= interval {
-			_, _ = m.UpdateRules(ctx)
+			if res, err := m.updateRulesInternal(ctx, !hasBatchCB); err == nil && res.Updated {
+				changedRules = res.Changed
+			}
 		}
 	}
 
+	cfg = m.getConfig()
 	if cfg.Updates.CoreAutoUpdate && time.Since(lastCoreFail) >= failRetryBackoff {
 		interval := time.Duration(cfg.Updates.CoreIntervalHours) * time.Hour
 		if st.CoreVersion == "" || time.Since(st.CoreCheckedAt) >= interval {
-			_, _ = m.UpdateCore(ctx)
+			if res, err := m.updateCoreInternal(ctx, !hasBatchCB); err == nil && res.Updated {
+				updatedCoreVer = res.Version
+			}
+		}
+	}
+
+	if hasBatchCB && (updatedCoreVer != "" || len(changedRules) > 0) {
+		m.mu.RLock()
+		cb := m.onBatchUpdated
+		m.mu.RUnlock()
+		if cb != nil {
+			cb(updatedCoreVer, changedRules)
 		}
 	}
 }
@@ -392,6 +420,10 @@ func (m *Manager) runDueUpdates(ctx context.Context, proxyReady bool) {
 // Everything (including the temporary file) is written inside BinDir, i.e. the data directory, so
 // it also works with a read-only root filesystem (containers, hardened systemd unit).
 func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
+	return m.updateCoreInternal(ctx, true)
+}
+
+func (m *Manager) updateCoreInternal(ctx context.Context, invokeCallback bool) (CoreResult, error) {
 	m.coreOpMu.Lock()
 	defer m.coreOpMu.Unlock()
 
@@ -560,7 +592,7 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 	succeeded = true
 	m.saveState()
 
-	if cb != nil {
+	if invokeCallback && cb != nil {
 		cb(verifiedVer)
 	}
 	return CoreResult{Updated: true, Version: verifiedVer, Path: destPath}, nil
@@ -568,6 +600,10 @@ func (m *Manager) UpdateCore(ctx context.Context) (CoreResult, error) {
 
 // UpdateRules stages and validates ALL binary .srs rule-sets before atomically swapping any file.
 func (m *Manager) UpdateRules(ctx context.Context) (RulesResult, error) {
+	return m.updateRulesInternal(ctx, true)
+}
+
+func (m *Manager) updateRulesInternal(ctx context.Context, invokeCallback bool) (RulesResult, error) {
 	m.rulesOpMu.Lock()
 	defer m.rulesOpMu.Unlock()
 
@@ -670,7 +706,7 @@ func (m *Manager) UpdateRules(ctx context.Context) (RulesResult, error) {
 	succeeded = true
 	m.saveState()
 
-	if len(changed) > 0 && cb != nil {
+	if invokeCallback && len(changed) > 0 && cb != nil {
 		cb(changed)
 	}
 

@@ -864,3 +864,127 @@ func TestFastestSwitchEmitsFastestEventTypeAndStableLatency(t *testing.T) {
 		t.Fatalf("expected non-zero jitter and smoothed latency after varying samples, got %+v", st)
 	}
 }
+
+func TestMonitorManualProbeIsolationPassiveLivenessAndConfigGen(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "Primary", Server: "198.51.100.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n2", Name: "Backup", Server: "198.51.100.2", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].GroupID = ""
+	cfg.Endpoints[0].NodeIDs = []string{"n1", "n2"}
+	cfg.Health.FailThreshold = 2
+	cfg.Health.RecoverThreshold = 2
+	cfg.Health.AutoRecover = true
+	cfg.Normalize()
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n1": true, "n2": true},
+		lat: map[string]int64{"n1": 40, "n2": 60},
+	}
+	switcher := &fakeSwitcher{selected: map[string]string{}}
+	mon := NewMonitor(cfg, prober, switcher, nil)
+	ctx := context.Background()
+
+	// Seed healthy state on n1 and n2.
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n1" {
+		t.Fatalf("expected active n1, got %s", got)
+	}
+
+	// 1. Manual probe failures must NOT increment production failover counter or switch away from n1!
+	prober.set("n1", false, 0)
+	for i := 0; i < 4; i++ {
+		if _, err := mon.ProbeNodeManual(ctx, "n1", ProbeModeReal); err == nil {
+			t.Fatal("expected ProbeNodeManual to return probe error for down node")
+		}
+	}
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n1" {
+		t.Fatalf("manual probe should not trigger production failover, active=%s", got)
+	}
+	if st := mon.NodeStatuses()["n1"]; st.ConsecutiveFails != 0 {
+		t.Fatalf("manual probe should not bump production ConsecutiveFails, got %d", st.ConsecutiveFails)
+	}
+
+	// 2. Passive real-traffic liveness grants +2 grace to the active node carrying real downloads.
+	var liveDownload bool = true
+	mon.SetPassiveLiveness(func() uint64 { return 7 }, func(nodeID string, coreGen uint64, _ time.Duration) bool {
+		return nodeID == "n1" && coreGen == 7 && liveDownload
+	})
+	// FailThreshold=2, with passive liveness effective threshold = 4 on background probes: 2 failures keep n1 degraded & active!
+	mon.probeAllBackground(ctx)
+	mon.probeAllBackground(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n1" {
+		t.Fatalf("passive liveness should protect active n1 on 2 transient failures, active=%s", got)
+	}
+	// Once real traffic stops and failures continue, failover triggers cleanly to n2.
+	liveDownload = false
+	mon.probeAllBackground(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n2" {
+		t.Fatalf("expected failover to n2 after traffic stopped and threshold exceeded, active=%s", got)
+	}
+
+	// 2b. Manual probe SUCCESS on Down node n1 must NOT reset production failover counters or promote it to Healthy (M14)!
+	prober.set("n1", true, 35)
+	for i := 0; i < 3; i++ {
+		stMan, err := mon.ProbeNodeManual(ctx, "n1", ProbeModeReal)
+		if err != nil || stMan.LatencyMS != 35 {
+			t.Fatalf("ProbeNodeManual expected 35ms display update, got st=%+v err=%v", stMan, err)
+		}
+	}
+	if st := mon.NodeStatuses()["n1"]; st.Status != StatusDown || st.ConsecutiveOK != 0 {
+		t.Fatalf("manual probe success must not mutate production Status/ConsecutiveOK on Down node, got %+v", st)
+	}
+
+	// 3. Unrelated UpdateConfig (e.g. changing DNS) must NOT bump topoGen or reset active selection!
+	topoBefore := mon.topoGen
+	cfgCopy := cfg.Clone()
+	cfgCopy.DNS.CacheCapacity = 16384
+	mon.UpdateConfig(cfgCopy)
+	if mon.topoGen != topoBefore {
+		t.Fatalf("unrelated config update bumped topoGen (%d -> %d)", topoBefore, mon.topoGen)
+	}
+
+	// 4. Editing a node's server address must reset its stale health counters & status.
+	cfgEdit := cfgCopy.Clone()
+	cfgEdit.Nodes[0].Server = "198.51.100.99"
+	mon.UpdateConfig(cfgEdit)
+	if st := mon.NodeStatuses()["n1"]; st.Status != StatusUnknown || st.ConsecutiveFails != 0 || st.LatencyMS != 0 {
+		t.Fatalf("expected n1 health state reset after Server edit, got %+v", st)
+	}
+}
+
+func TestMonitorAutoRecoverBackgroundCooldownPreventsFlapping(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "Primary", Server: "198.51.100.1", Port: 443, Password: "p", Enabled: true},
+		{ID: "n2", Name: "Backup", Server: "198.51.100.2", Port: 443, Password: "p", Enabled: true},
+	}
+	cfg.Endpoints[0].GroupID = ""
+	cfg.Endpoints[0].NodeIDs = []string{"n1", "n2"}
+	cfg.Health.FailThreshold = 1
+	cfg.Health.RecoverThreshold = 1
+	cfg.Health.AutoRecover = true
+	cfg.Normalize()
+
+	prober := &fakeProber{
+		up:  map[string]bool{"n1": false, "n2": true},
+		lat: map[string]int64{"n1": 40, "n2": 60},
+	}
+	switcher := &fakeSwitcher{selected: map[string]string{}}
+	mon := NewMonitor(cfg, prober, switcher, nil)
+	ctx := context.Background()
+
+	// Failover from n1 -> n2.
+	mon.ProbeAll(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n2" {
+		t.Fatalf("expected failover to n2, got %s", got)
+	}
+
+	// Immediately mark n1 healthy again and run a background evaluation: cooldown (90s) must prevent flapping back right away.
+	prober.set("n1", true, 40)
+	mon.probeAllBackground(ctx)
+	if got := mon.EndpointStatuses()["ep-default"].ActiveNodeID; got != "n2" {
+		t.Fatalf("background auto-recover should honor cooldown and avoid rapid flapping, active=%s", got)
+	}
+}

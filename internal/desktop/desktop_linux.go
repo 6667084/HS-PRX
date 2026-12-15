@@ -17,6 +17,7 @@ import "C"
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"runtime"
@@ -211,13 +212,8 @@ func hsPrxLinuxSetRoutingMode(cMode *C.char) {
 	}
 	if opts.APIURL != "" {
 		go func() {
-			var rt config.RoutingConfig
-			if err := opts.daemonAPIDo(http.MethodGet, "/api/routing", nil, &rt); err == nil {
-				if rt.Mode == mode {
-					return
-				}
-				rt.Mode = mode
-				_ = opts.daemonAPIDo(http.MethodPut, "/api/routing", rt, nil)
+			if err := opts.daemonAPIDo(http.MethodPatch, "/api/routing", map[string]any{"mode": mode}, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "hs-prx: 切换分流模式失败：%v\n", err)
 			}
 		}()
 	}

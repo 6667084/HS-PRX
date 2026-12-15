@@ -337,3 +337,114 @@ func TestPutAlertsPartialNotifyEventsAndMutedSSE(t *testing.T) {
 		t.Fatalf("external Web should still be able to update webhook_url, got %q", savedExt.WebhookURL)
 	}
 }
+
+func TestPatchEndpointsRevisionConflictDNSHostsAndIncrementalSSE(t *testing.T) {
+	cfg := guardConfigWithNode()
+	cfg.Routing.Whitelist = []string{"domain:keep.cn"}
+	cfg.DNS.DirectDNS = "https://223.5.5.5/dns-query"
+	cfg.DNS.Hosts = []config.HostEntry{{Domain: "svc.internal.example", Addresses: []string{"10.0.0.5"}, Enabled: true}}
+	cfg.Health.IntervalSec = 25
+	cfg.Updates.GitHubMirror = "https://mirror.example.com/"
+	server, store := newGuardAPIServer(t, cfg)
+
+	// 1. PATCH /api/routing changing only mode must preserve whitelist rules.
+	rec := sendGuardJSON(server, http.MethodPatch, "/api/routing", `{"mode":"whitelist"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/routing status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rev1 := rec.Header().Get("X-Config-Revision")
+	if rev1 == "" {
+		t.Fatal("expected X-Config-Revision header on PATCH /api/routing")
+	}
+	saved, _ := store.Load()
+	if saved.Routing.Mode != config.RouteWhitelist || !slices.Equal(saved.Routing.Whitelist, []string{"domain:keep.cn"}) {
+		t.Fatalf("PATCH /api/routing clobbered untouched fields: %+v", saved.Routing)
+	}
+
+	// 2. PATCH /api/dns changing only split_mode must preserve direct_dns and custom hosts!
+	recDNS := sendGuardJSON(server, http.MethodPatch, "/api/dns", `{"split_mode":"cn_whitelist"}`)
+	if recDNS.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/dns status=%d body=%s", recDNS.Code, recDNS.Body.String())
+	}
+	saved, _ = store.Load()
+	if saved.DNS.SplitMode != config.DNSSplitCNWhitelist || saved.DNS.DirectDNS != "https://223.5.5.5/dns-query" || len(saved.DNS.Hosts) != 1 {
+		t.Fatalf("PATCH /api/dns clobbered untouched fields: %+v", saved.DNS)
+	}
+
+	// 3. Stale If-Match revision must return 409 Conflict without modifying config.
+	reqConflict := httptest.NewRequest(http.MethodPatch, "http://localhost/api/health-config", strings.NewReader(`{"auto_recover":false}`))
+	reqConflict.RemoteAddr = "127.0.0.1:0"
+	reqConflict.Header.Set("Content-Type", "application/json")
+	reqConflict.Header.Set("If-Match", `"`+rev1+`"`)
+	recConflict := httptest.NewRecorder()
+	server.http.Handler.ServeHTTP(recConflict, reqConflict)
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on stale If-Match=%s, got %d (%s)", rev1, recConflict.Code, recConflict.Body.String())
+	}
+
+	// 4. PATCH /api/updates changing only core_auto_update must keep github_mirror untouched.
+	recUpd := sendGuardJSON(server, http.MethodPatch, "/api/updates", `{"core_auto_update":false}`)
+	if recUpd.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/updates status=%d body=%s", recUpd.Code, recUpd.Body.String())
+	}
+	saved, _ = store.Load()
+	if saved.Updates.CoreAutoUpdate || saved.Updates.GitHubMirror != "https://mirror.example.com/" {
+		t.Fatalf("PATCH /api/updates clobbered untouched mirror: %+v", saved.Updates)
+	}
+
+	// 5. PUT /api/config rejects partial JSON and null core sections (S2), and preserves custom api.listen when omitted (M5).
+	for _, bad := range []string{`{"language":"en"}`, `{"routing":null,"dns":null}`, `{"nodes":null,"endpoints":[]}`} {
+		if recPartial := sendGuardJSON(server, http.MethodPut, "/api/config", bad); recPartial.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for malformed PUT /api/config %s, got %d (%s)", bad, recPartial.Code, recPartial.Body.String())
+		}
+	}
+	// Invalid If-Match header must be rejected with 400 (never silently degrade to unconditional write, M2).
+	for _, badRev := range []string{`"bogus"`, `"0"`} {
+		reqBadRev := httptest.NewRequest(http.MethodPatch, "http://localhost/api/health-config", strings.NewReader(`{"auto_recover":false}`))
+		reqBadRev.RemoteAddr = "127.0.0.1:0"
+		reqBadRev.Header.Set("Content-Type", "application/json")
+		reqBadRev.Header.Set("If-Match", badRev)
+		recBadRev := httptest.NewRecorder()
+		server.http.Handler.ServeHTTP(recBadRev, reqBadRev)
+		if recBadRev.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on invalid If-Match=%s, got %d (%s)", badRev, recBadRev.Code, recBadRev.Body.String())
+		}
+	}
+
+	// 6. POST /api/dns/hosts/parse & GET /api/dns/cache work cleanly.
+	recParse := sendGuardJSON(server, http.MethodPost, "/api/dns/hosts/parse", `{"text":"10.0.0.9 app.example # prod"}`)
+	if recParse.Code != http.StatusOK || !strings.Contains(recParse.Body.String(), "app.example") {
+		t.Fatalf("POST /api/dns/hosts/parse failed: %d %s", recParse.Code, recParse.Body.String())
+	}
+	recCache := sendGuardJSON(server, http.MethodGet, "/api/dns/cache", "")
+	if recCache.Code != http.StatusOK || !strings.Contains(recCache.Body.String(), `"enumeration_supported":false`) {
+		t.Fatalf("GET /api/dns/cache failed: %d %s", recCache.Code, recCache.Body.String())
+	}
+
+	// 7. SSE stream emits lightweight heartbeat events (not full status snapshots).
+	server.sseHeartbeatNanos.Store(int64(40 * time.Millisecond))
+	ts := httptest.NewServer(server.http.Handler)
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/api/events?stream=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	gotHeartbeat := make(chan bool, 1)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		sc.Buffer(make([]byte, 0, 64<<10), 8<<20)
+		for sc.Scan() {
+			if sc.Text() == "event: heartbeat" {
+				gotHeartbeat <- true
+				return
+			}
+		}
+	}()
+	select {
+	case <-gotHeartbeat:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected lightweight event: heartbeat on SSE stream")
+	}
+}

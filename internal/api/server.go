@@ -657,6 +657,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/language", s.handlePutLanguage)
 	mux.HandleFunc("GET /api/desktop", s.handleGetDesktop)
 	mux.HandleFunc("PUT /api/desktop", s.handlePutDesktop)
+	mux.HandleFunc("PATCH /api/desktop", s.handlePutDesktop)
 	mux.HandleFunc("POST /api/desktop/power-network", s.handleDesktopPowerNetwork)
 
 	mux.HandleFunc("GET /api/geo/countries", s.handleListCountries)
@@ -694,23 +695,32 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /api/routing", s.handleGetRouting)
 	mux.HandleFunc("PUT /api/routing", s.handlePutRouting)
+	mux.HandleFunc("PATCH /api/routing", s.handlePutRouting)
 
 	mux.HandleFunc("GET /api/dns", s.handleGetDNS)
 	mux.HandleFunc("PUT /api/dns", s.handlePutDNS)
+	mux.HandleFunc("PATCH /api/dns", s.handlePutDNS)
 	mux.HandleFunc("POST /api/dns/probe", s.handleProbeDNS)
 	mux.HandleFunc("POST /api/dns/select-fastest", s.handleSelectFastestDNS)
+	mux.HandleFunc("GET /api/dns/cache", s.handleGetDNSCache)
+	mux.HandleFunc("POST /api/dns/cache/flush", s.handleFlushDNSCache)
+	mux.HandleFunc("POST /api/dns/query", s.handleQueryDNS)
+	mux.HandleFunc("POST /api/dns/hosts/parse", s.handleParseDNSHosts)
 
 	mux.HandleFunc("GET /api/health-config", s.handleGetHealthConfig)
 	mux.HandleFunc("PUT /api/health-config", s.handlePutHealthConfig)
+	mux.HandleFunc("PATCH /api/health-config", s.handlePutHealthConfig)
 
 	mux.HandleFunc("GET /api/alerts", s.handleGetAlerts)
 	mux.HandleFunc("PUT /api/alerts", s.handlePutAlerts)
+	mux.HandleFunc("PATCH /api/alerts", s.handlePutAlerts)
 	mux.HandleFunc("POST /api/alerts/test", s.handleTestAlert)
 	mux.HandleFunc("GET /api/alerts/permission", s.handleGetAlertPermission)
 	mux.HandleFunc("POST /api/alerts/request-permission", s.handleRequestAlertPermission)
 
 	mux.HandleFunc("GET /api/updates", s.handleGetUpdates)
 	mux.HandleFunc("PUT /api/updates", s.handlePutUpdates)
+	mux.HandleFunc("PATCH /api/updates", s.handlePutUpdates)
 	mux.HandleFunc("GET /api/updates/app/check", s.handleCheckAppUpdate)
 	mux.HandleFunc("POST /api/updates/app/check", s.handleCheckAppUpdate)
 	mux.HandleFunc("POST /api/updates/app", s.handleRunAppUpdate)
@@ -1052,26 +1062,45 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Config().Redacted())
+	cfg, rev := s.engine.ConfigWithRevision()
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, cfg.Redacted())
 }
 
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	// This endpoint replaces the whole configuration: a body of null, [] or {} would decode to
-	// an empty Config and wipe every node and port, so only a non-empty JSON object is accepted.
+	// This endpoint replaces the whole configuration: reject empty, null, array, or partial
+	// payloads so truncated JSON can never wipe existing nodes and endpoints.
 	var raw json.RawMessage
 	if err := decodeJSON(r, &raw); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
-		writeError(w, http.StatusBadRequest, "请求体必须是非空的 JSON 对象（完整配置）")
+	if err := config.ValidateFullConfigJSON(raw); err != nil {
+		writeError(w, http.StatusBadRequest, "PUT /api/config "+err.Error()+"（局部修改请使用对应子资源的 PATCH 接口）")
 		return
 	}
-	var next config.Config
-	if err := json.Unmarshal(raw, &next); err != nil {
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &fields)
+	explicitAPIListen := false
+	if apiRaw, ok := fields["api"]; ok {
+		var apiFields map[string]json.RawMessage
+		if json.Unmarshal(apiRaw, &apiFields) == nil {
+			if listenRaw, hasListen := apiFields["listen"]; hasListen {
+				var sListen string
+				if json.Unmarshal(listenRaw, &sListen) == nil && strings.TrimSpace(sListen) != "" {
+					explicitAPIListen = true
+				}
+			}
+		}
+	}
+	next, err := config.DecodeConfigBytes(raw)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
 		return
+	}
+	if !explicitAPIListen {
+		// DecodeConfigBytes seeds DefaultConfig().API.Listen; clear it so omitted api.listen preserves c.API.Listen.
+		next.API.Listen = ""
 	}
 	isExtWeb := s.isExternalWebRequest(r)
 	prevWebUI := false
@@ -1311,7 +1340,9 @@ func (s *Server) handlePutLanguage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetDesktop(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Config().Desktop)
+	cfg, rev := s.engine.ConfigWithRevision()
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, cfg.Desktop)
 }
 
 func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
@@ -1334,7 +1365,12 @@ func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	saved, rev, err := s.engine.UpdateConfigSmartCheckedRev(r.Context(), expectedRev, func(c *config.Config) error {
 		next := c.Desktop
 		if req.PopoverMode != nil {
 			next.PopoverMode = *req.PopoverMode
@@ -1367,11 +1403,12 @@ func (s *Server) handlePutDesktop(w http.ResponseWriter, r *http.Request) {
 		}
 		c.Desktop = next
 		return nil
-	}, false)
+	}, func(_, _ config.Config) bool { return false })
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeConfigUpdateError(w, err)
 		return
 	}
+	setConfigRevisionHeaderValue(w, rev)
 	writeJSON(w, http.StatusOK, saved.Desktop)
 }
 
@@ -2597,65 +2634,227 @@ func (s *Server) handleSelectEndpointNode(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]string{"endpoint_id": id, "active_node_id": req.NodeID})
 }
 
+func parseExpectedRevision(r *http.Request) (uint64, error) {
+	raw := strings.TrimSpace(r.Header.Get("If-Match"))
+	if raw == "" {
+		raw = strings.TrimSpace(r.Header.Get("X-Config-Revision"))
+	}
+	if raw == "" || raw == "*" {
+		return 0, nil
+	}
+	raw = strings.TrimPrefix(raw, "W/")
+	raw = strings.Trim(raw, `"`)
+	rev, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil || rev == 0 {
+		return 0, errors.New("无效的 If-Match / X-Config-Revision 版本号")
+	}
+	return rev, nil
+}
+
+func setConfigRevisionHeaderValue(w http.ResponseWriter, rev uint64) {
+	revStr := strconv.FormatUint(rev, 10)
+	w.Header().Set("X-Config-Revision", revStr)
+	w.Header().Set("ETag", `"`+revStr+`"`)
+}
+
+func writeConfigUpdateError(w http.ResponseWriter, err error) {
+	var conflict *app.ConfigConflictError
+	if errors.As(err, &conflict) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":            conflict.Error(),
+			"current_revision": conflict.Current,
+		})
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
+}
+
 func (s *Server) handleGetRouting(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Config().Routing)
+	cfg, rev := s.engine.ConfigWithRevision()
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, cfg.Routing)
 }
 
 func (s *Server) handlePutRouting(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		config.RoutingConfig
-		BlockAdsPtr    *bool `json:"block_ads"`
-		BlockUDP443Ptr *bool `json:"block_udp_443"`
+		Mode            *string   `json:"mode"`
+		BypassPrivate   *bool     `json:"bypass_private"`
+		IPv6Mode        *string   `json:"ipv6_mode"`
+		BlockAds        *bool     `json:"block_ads"`
+		BlockUDP443     *bool     `json:"block_udp_443"`
+		BlacklistAction *string   `json:"blacklist_action"`
+		Whitelist       *[]string `json:"whitelist"`
+		Blacklist       *[]string `json:"blacklist"`
+		Block           *[]string `json:"block"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		prev := c.Routing
-		next := req.RoutingConfig
-		if strings.TrimSpace(next.IPv6Mode) == "" {
-			next.IPv6Mode = prev.IPv6Mode
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	saved, rev, err := s.engine.UpdateConfigSmartCheckedRev(r.Context(), expectedRev, func(c *config.Config) error {
+		next := c.Routing
+		if req.Mode != nil {
+			next.Mode = strings.TrimSpace(*req.Mode)
 		}
-		if req.BlockAdsPtr == nil {
-			next.BlockAds = prev.BlockAds
-		} else {
-			next.BlockAds = *req.BlockAdsPtr
+		if req.BypassPrivate != nil {
+			next.BypassPrivate = *req.BypassPrivate
 		}
-		if req.BlockUDP443Ptr == nil {
-			next.BlockUDP443 = prev.BlockUDP443
-		} else {
-			next.BlockUDP443 = *req.BlockUDP443Ptr
+		if req.IPv6Mode != nil && strings.TrimSpace(*req.IPv6Mode) != "" {
+			next.IPv6Mode = strings.TrimSpace(*req.IPv6Mode)
+		}
+		if req.BlockAds != nil {
+			next.BlockAds = *req.BlockAds
+		}
+		if req.BlockUDP443 != nil {
+			next.BlockUDP443 = *req.BlockUDP443
+		}
+		if req.BlacklistAction != nil && strings.TrimSpace(*req.BlacklistAction) != "" {
+			next.BlacklistAction = strings.TrimSpace(*req.BlacklistAction)
+		}
+		if req.Whitelist != nil {
+			next.Whitelist = append([]string(nil), (*req.Whitelist)...)
+		}
+		if req.Blacklist != nil {
+			next.Blacklist = append([]string(nil), (*req.Blacklist)...)
+		}
+		if req.Block != nil {
+			next.Block = append([]string(nil), (*req.Block)...)
 		}
 		c.Routing = next
 		return nil
-	}, true)
+	}, func(_, _ config.Config) bool { return true })
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeConfigUpdateError(w, err)
 		return
 	}
+	setConfigRevisionHeaderValue(w, rev)
 	writeJSON(w, http.StatusOK, saved.Routing)
 }
 
 func (s *Server) handleGetDNS(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Config().DNS)
+	cfg, rev := s.engine.ConfigWithRevision()
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, cfg.DNS)
 }
 
 func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
-	var dnsCfg config.DNSConfig
-	if err := decodeJSON(r, &dnsCfg); err != nil {
+	var req struct {
+		RemoteDNS         *string             `json:"remote_dns"`
+		RemoteDNSList     *[]string           `json:"remote_dns_list"`
+		DirectDNS         *string             `json:"direct_dns"`
+		Strategy          *string             `json:"strategy"`
+		SplitMode         *string             `json:"split_mode"`
+		HijackDNS         *bool               `json:"hijack_dns"`
+		ResolveForIPRules *bool               `json:"resolve_for_ip_rules"`
+		CacheCapacity     *int                `json:"cache_capacity"`
+		OptimisticCache   *bool               `json:"optimistic_cache"`
+		AutoFailover      *bool               `json:"auto_failover"`
+		Hosts             *[]config.HostEntry `json:"hosts"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		c.DNS = dnsCfg
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	saved, rev, err := s.engine.UpdateConfigSmartCheckedRev(r.Context(), expectedRev, func(c *config.Config) error {
+		next := c.DNS
+		if req.RemoteDNS != nil {
+			next.RemoteDNS = strings.TrimSpace(*req.RemoteDNS)
+		}
+		if req.RemoteDNSList != nil {
+			next.RemoteDNSList = append([]string(nil), (*req.RemoteDNSList)...)
+		}
+		if req.DirectDNS != nil {
+			next.DirectDNS = strings.TrimSpace(*req.DirectDNS)
+		}
+		if req.Strategy != nil {
+			next.Strategy = strings.TrimSpace(*req.Strategy)
+		}
+		if req.SplitMode != nil {
+			next.SplitMode = strings.TrimSpace(*req.SplitMode)
+		}
+		if req.HijackDNS != nil {
+			next.HijackDNS = *req.HijackDNS
+		}
+		if req.ResolveForIPRules != nil {
+			next.ResolveForIPRules = *req.ResolveForIPRules
+		}
+		if req.CacheCapacity != nil {
+			next.CacheCapacity = *req.CacheCapacity
+		}
+		if req.OptimisticCache != nil {
+			next.OptimisticCache = *req.OptimisticCache
+		}
+		if req.AutoFailover != nil {
+			next.AutoFailover = *req.AutoFailover
+		}
+		if req.Hosts != nil {
+			next.Hosts = append([]config.HostEntry(nil), (*req.Hosts)...)
+		}
+		c.DNS = next
 		return nil
-	}, true)
+	}, func(_, _ config.Config) bool { return true })
+	if err != nil {
+		writeConfigUpdateError(w, err)
+		return
+	}
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, saved.DNS)
+}
+
+func (s *Server) handleGetDNSCache(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.engine.DNSCacheStatus())
+}
+
+func (s *Server) handleFlushDNSCache(w http.ResponseWriter, r *http.Request) {
+	st, err := s.engine.FlushDNSCache(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, saved.DNS)
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleQueryDNS(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Domain string `json:"domain"`
+		Type   string `json:"type"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	rec, err := s.engine.QueryDNS(r.Context(), req.Domain, req.Type)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleParseDNSHosts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Text string `json:"text"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	entries, err := config.ParseHostsText(req.Text)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"hosts": entries, "count": len(entries)})
 }
 
 func (s *Server) handleProbeDNS(w http.ResponseWriter, r *http.Request) {
@@ -2677,28 +2876,64 @@ func (s *Server) handleSelectFastestDNS(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGetHealthConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Config().Health)
+	cfg, rev := s.engine.ConfigWithRevision()
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, cfg.Health)
 }
 
 func (s *Server) handlePutHealthConfig(w http.ResponseWriter, r *http.Request) {
-	var hc config.HealthConfig
-	if err := decodeJSON(r, &hc); err != nil {
+	var req struct {
+		IntervalSec      *int    `json:"interval_sec"`
+		TimeoutMS        *int    `json:"timeout_ms"`
+		FailThreshold    *int    `json:"fail_threshold"`
+		RecoverThreshold *int    `json:"recover_threshold"`
+		ProbeURL         *string `json:"probe_url"`
+		AutoRecover      *bool   `json:"auto_recover"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
-		c.Health = hc
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	saved, rev, err := s.engine.UpdateConfigSmartCheckedRev(r.Context(), expectedRev, func(c *config.Config) error {
+		next := c.Health
+		if req.IntervalSec != nil {
+			next.IntervalSec = *req.IntervalSec
+		}
+		if req.TimeoutMS != nil {
+			next.TimeoutMS = *req.TimeoutMS
+		}
+		if req.FailThreshold != nil {
+			next.FailThreshold = *req.FailThreshold
+		}
+		if req.RecoverThreshold != nil {
+			next.RecoverThreshold = *req.RecoverThreshold
+		}
+		if req.ProbeURL != nil {
+			next.ProbeURL = strings.TrimSpace(*req.ProbeURL)
+		}
+		if req.AutoRecover != nil {
+			next.AutoRecover = *req.AutoRecover
+		}
+		c.Health = next
 		return nil
-	}, false)
+	}, func(_, _ config.Config) bool { return false })
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeConfigUpdateError(w, err)
 		return
 	}
+	setConfigRevisionHeaderValue(w, rev)
 	writeJSON(w, http.StatusOK, saved.Health)
 }
 
 func (s *Server) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.engine.Config().Alerts)
+	cfg, rev := s.engine.ConfigWithRevision()
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, cfg.Alerts)
 }
 
 func (s *Server) handlePutAlerts(w http.ResponseWriter, r *http.Request) {
@@ -2713,7 +2948,12 @@ func (s *Server) handlePutAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isExtWeb := s.isExternalWebRequest(r)
-	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	saved, rev, err := s.engine.UpdateConfigSmartCheckedRev(r.Context(), expectedRev, func(c *config.Config) error {
 		next := c.Alerts
 		if !isExtWeb {
 			if req.DesktopNotify != nil {
@@ -2759,11 +2999,12 @@ func (s *Server) handlePutAlerts(w http.ResponseWriter, r *http.Request) {
 		}
 		c.Alerts = next
 		return nil
-	}, false)
+	}, func(_, _ config.Config) bool { return false })
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeConfigUpdateError(w, err)
 		return
 	}
+	setConfigRevisionHeaderValue(w, rev)
 	writeJSON(w, http.StatusOK, saved.Alerts)
 }
 
@@ -2845,28 +3086,57 @@ func (s *Server) handleRequestAlertPermission(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleGetUpdates(w http.ResponseWriter, r *http.Request) {
+	cfg, rev := s.engine.ConfigWithRevision()
+	setConfigRevisionHeaderValue(w, rev)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config": s.engine.Config().Updates,
+		"config": cfg.Updates,
 		"state":  s.engine.Updater().State(),
 	})
 }
 
 func (s *Server) handlePutUpdates(w http.ResponseWriter, r *http.Request) {
-	var uc config.UpdateConfig
-	if err := decodeJSON(r, &uc); err != nil {
+	var req struct {
+		CoreAutoUpdate     *bool   `json:"core_auto_update"`
+		CoreIntervalHours  *int    `json:"core_interval_hours"`
+		RulesAutoUpdate    *bool   `json:"rules_auto_update"`
+		RulesIntervalHours *int    `json:"rules_interval_hours"`
+		GitHubMirror       *string `json:"github_mirror"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	saved, rev, err := s.engine.UpdateConfigSmartCheckedRev(r.Context(), expectedRev, func(c *config.Config) error {
+		next := c.Updates
 		// CoreBinaryPath is never mutable over HTTP API (config-file only) to prevent local RCE.
-		uc.CoreBinaryPath = c.Updates.CoreBinaryPath
-		c.Updates = uc
+		if req.CoreAutoUpdate != nil {
+			next.CoreAutoUpdate = *req.CoreAutoUpdate
+		}
+		if req.CoreIntervalHours != nil {
+			next.CoreIntervalHours = *req.CoreIntervalHours
+		}
+		if req.RulesAutoUpdate != nil {
+			next.RulesAutoUpdate = *req.RulesAutoUpdate
+		}
+		if req.RulesIntervalHours != nil {
+			next.RulesIntervalHours = *req.RulesIntervalHours
+		}
+		if req.GitHubMirror != nil {
+			next.GitHubMirror = strings.TrimSpace(*req.GitHubMirror)
+		}
+		c.Updates = next
 		return nil
-	}, false)
+	}, func(_, _ config.Config) bool { return false })
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeConfigUpdateError(w, err)
 		return
 	}
+	setConfigRevisionHeaderValue(w, rev)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"config": saved.Updates,
 		"state":  s.engine.Updater().State(),
@@ -3105,6 +3375,8 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		defer unsub()
 		changeCh, unsubChanges := s.engine.SubscribeChanges()
 		defer unsubChanges()
+		trafficCh, unsubTraffic := s.engine.SubscribeTraffic()
+		defer unsubTraffic()
 		restartCh, unsubRestart := s.engine.SubscribeAppRestart()
 		defer unsubRestart()
 
@@ -3175,12 +3447,28 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 						return
 					}
 				}
+			case _, open := <-trafficCh:
+				if !open {
+					return
+				}
+				if b, err := json.Marshal(map[string]any{
+					"config_revision": s.engine.ConfigRevision(),
+					"stats":           s.engine.Stats().Summary(),
+					"timestamp":       time.Now(),
+				}); err == nil {
+					if !writeSSE("traffic", b) {
+						return
+					}
+				}
 			case <-heartbeat.C:
 				if !s.streamStillAuthorized(r) {
 					return
 				}
-				if snap, err := json.Marshal(s.statusWithListen()); err == nil {
-					if !writeSSE("status", snap) {
+				if b, err := json.Marshal(map[string]any{
+					"config_revision": s.engine.ConfigRevision(),
+					"timestamp":       time.Now(),
+				}); err == nil {
+					if !writeSSE("heartbeat", b) {
 						return
 					}
 				}

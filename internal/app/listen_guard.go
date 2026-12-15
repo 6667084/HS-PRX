@@ -234,6 +234,12 @@ func (g *listenGuard) appeared() []string {
 // is waiting (and stopped otherwise). Callers hold e.lifeMu.
 func (e *Engine) coreConfigLocked(cfg config.Config) config.Config {
 	view, missing := e.listen.filter(cfg)
+	e.mu.RLock()
+	effRemote := e.effectiveRemoteDNSLocked(view)
+	e.mu.RUnlock()
+	if effRemote != "" && effRemote != view.DNS.RemoteDNS {
+		view.DNS.RemoteDNS = effRemote
+	}
 	fresh := e.listen.record(missing)
 	for _, id := range fresh {
 		s := missing[id]
@@ -310,10 +316,7 @@ func (e *Engine) handleListenAddrsAppeared(ids []string) {
 		hook(ids)
 		return
 	}
-	if e.isShuttingDown() || !e.isDesiredRunning() || !e.core.Status().Running {
-		return
-	}
-	if err := e.ReloadCore(e.baseContext()); err != nil {
+	if err := e.ReloadCoreIfRunning(e.baseContext()); err != nil {
 		return
 	}
 	alerts := e.Config().Alerts

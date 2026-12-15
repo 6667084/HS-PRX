@@ -22,7 +22,9 @@ import "C"
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -261,13 +263,8 @@ func hsPrxDarwinSetRoutingMode(cMode *C.char) {
 	}
 	if opts.APIURL != "" {
 		go func() {
-			var rt config.RoutingConfig
-			if err := opts.daemonAPIDo(http.MethodGet, "/api/routing", nil, &rt); err == nil {
-				if rt.Mode == mode {
-					return
-				}
-				rt.Mode = mode
-				_ = opts.daemonAPIDo(http.MethodPut, "/api/routing", rt, nil)
+			if err := opts.daemonAPIDo(http.MethodPatch, "/api/routing", map[string]any{"mode": mode}, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "hs-prx: 切换分流模式失败：%v\n", err)
 			}
 		}()
 	}
@@ -345,13 +342,21 @@ func hsPrxDarwinUpdateDesktop(popoverMode, hideDockIcon, hideMenuBarIcon C.int) 
 	}
 	if opts.APIURL != "" {
 		go func() {
-			var d config.DesktopConfig
-			// Without the current settings a write would reset the other desktop options.
-			if err := opts.daemonAPIDo(http.MethodGet, "/api/desktop", nil, &d); err != nil {
-				return
+			pop := popoverMode != 0
+			hideDock := hideDockIcon != 0
+			hideMenu := hideMenuBarIcon != 0
+			if hideMenu {
+				hideDock = false
+				pop = false
 			}
-			apply(&d)
-			_ = opts.daemonAPIDo(http.MethodPut, "/api/desktop", d, nil)
+			payload := map[string]any{
+				"popover_mode":       pop,
+				"hide_dock_icon":     hideDock,
+				"hide_menu_bar_icon": hideMenu,
+			}
+			if err := opts.daemonAPIDo(http.MethodPatch, "/api/desktop", payload, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "hs-prx: 更新桌面显示设置失败：%v\n", err)
+			}
 		}()
 	}
 }

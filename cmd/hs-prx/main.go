@@ -502,19 +502,23 @@ func cmdServe(ctx *cliContext, args []string) int {
 	}
 
 	var bootstrap *webBootstrap
-	if *noWeb {
-		_ = ctx.mutateOffline(func(c *config.Config) error {
-			c.API.SetWebUIEnabled(false)
-			return nil
-		})
-	} else if *webRandom {
-		// Also runs with --listen: a non-loopback override is refused without credentials.
-		b, err := ensureRandomWebConfig(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "初始化无头 Web 管理配置失败：%v\n", err)
-			return 1
+	preStart := func() error {
+		if *noWeb {
+			if _, err := ctx.store.Update(func(c *config.Config) error {
+				c.API.SetWebUIEnabled(false)
+				return nil
+			}); err != nil {
+				return fmt.Errorf("应用 --no-web 参数失败：%w", err)
+			}
+		} else if *webRandom {
+			// Also runs with --listen: a non-loopback override is refused without credentials.
+			b, err := ensureRandomWebConfig(ctx)
+			if err != nil {
+				return fmt.Errorf("初始化无头 Web 管理配置失败：%w", err)
+			}
+			bootstrap = b
 		}
-		bootstrap = b
+		return nil
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -527,7 +531,7 @@ func cmdServe(ctx *cliContext, args []string) int {
 		err  error
 	)
 	for {
-		lock, eng, srv, _, _, err = startOrAttachRuntime(ctx, *listen, false)
+		lock, eng, srv, _, _, err = startOrAttachRuntimeWithHook(ctx, *listen, false, preStart)
 		if err == nil {
 			break
 		}
@@ -625,6 +629,10 @@ func buildDesktopUIURL(baseURL, token, desktopKey string) string {
 }
 
 func startOrAttachRuntime(ctx *cliContext, listenOverride string, allowAttach bool) (*daemon.InstanceLock, *app.Engine, *api.Server, string, bool, error) {
+	return startOrAttachRuntimeWithHook(ctx, listenOverride, allowAttach, nil)
+}
+
+func startOrAttachRuntimeWithHook(ctx *cliContext, listenOverride string, allowAttach bool, preStart func() error) (*daemon.InstanceLock, *app.Engine, *api.Server, string, bool, error) {
 	if err := ctx.paths.Ensure(); err != nil {
 		return nil, nil, nil, "", false, err
 	}
@@ -664,6 +672,13 @@ func startOrAttachRuntime(ctx *cliContext, listenOverride string, allowAttach bo
 			return nil, nil, nil, "", false, err
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+
+	if preStart != nil {
+		if err := preStart(); err != nil {
+			lock.Release()
+			return nil, nil, nil, "", false, err
+		}
 	}
 
 	eng, err := app.NewEngine(ctx.paths)
@@ -1991,13 +2006,59 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		if ctx.jsonOut {
 			return printJSON(d)
 		}
-		fmt.Printf("当前远端 DNS：%s\n候选厂商池：%s\n直连 DNS：%s | 策略：%s | 缓存：%d（乐观缓存=%v）| 自动故障切换=%v | 劫持 DNS=%v | IP 规则预解析=%v\n",
-			d.RemoteDNS, strings.Join(d.RemoteDNSList, ", "), d.DirectDNS, d.Strategy,
-			d.CacheCapacity, d.OptimisticCache, d.AutoFailover, d.HijackDNS, d.ResolveForIPRules)
+		fmt.Printf("当前远端 DNS：%s\n候选厂商池：%s\n直连 DNS：%s | 国内外分流：%s | 策略：%s | 缓存：%d（乐观缓存=%v）| 自动故障切换=%v | 劫持 DNS=%v | IP 规则预解析=%v | 手动 Hosts：%d 条\n",
+			d.RemoteDNS, strings.Join(d.RemoteDNSList, ", "), d.DirectDNS, d.SplitMode, d.Strategy,
+			d.CacheCapacity, d.OptimisticCache, d.AutoFailover, d.HijackDNS, d.ResolveForIPRules, len(d.Hosts))
 		return 0
 	}
 
 	switch args[0] {
+	case "cache":
+		if len(args) >= 2 && args[1] == "flush" {
+			var st app.DNSCacheStatus
+			if err := ctx.apiDo(http.MethodPost, "/api/dns/cache/flush", map[string]any{}, &st); err != nil {
+				return fail(err)
+			}
+			return printResult(ctx, st, "已清空内核 DNS 缓存（免重启生效）")
+		}
+		var st app.DNSCacheStatus
+		if err := ctx.apiDo(http.MethodGet, "/api/dns/cache", nil, &st); err != nil {
+			return fail(err)
+		}
+		if ctx.jsonOut {
+			return printJSON(st)
+		}
+		fmt.Printf("缓存容量：%d（乐观缓存=%v）| 已清空次数：%d | 最近查询：%d 条\n说明：%s\n范围：%s\n",
+			st.Capacity, st.OptimisticCache, st.FlushCount, len(st.RecentQueries), st.EnumerationNote, st.CacheScopeNote)
+		return 0
+
+	case "query":
+		fs := flag.NewFlagSet("dns query", flag.ContinueOnError)
+		qtype := fs.String("type", "A", "查询记录类型（A | AAAA | CNAME | TXT | MX | HTTPS）")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		pos := fs.Args()
+		if len(pos) == 0 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx dns query <域名> [--type A|AAAA|HTTPS]")
+			return 2
+		}
+		var rec app.DNSCacheQueryRecord
+		if err := ctx.apiDo(http.MethodPost, "/api/dns/query", map[string]string{"domain": pos[0], "type": *qtype}, &rec); err != nil {
+			return fail(err)
+		}
+		if ctx.jsonOut {
+			return printJSON(rec)
+		}
+		fmt.Printf("域名：%s (%s) · %d ms · RCODE=%d\n", rec.Domain, rec.Type, rec.LatencyMS, rec.Status)
+		for _, a := range rec.Answers {
+			fmt.Printf("  %s  TTL=%ds  %s\n", a.Name, a.TTL, a.Data)
+		}
+		return 0
+
+	case "hosts":
+		return cmdDNSHosts(ctx, args[1:])
+
 	case "probe":
 		var sum app.DNSProbeSummary
 		if err := ctx.apiDo(http.MethodPost, "/api/dns/probe", map[string]string{}, &sum); err != nil {
@@ -2052,15 +2113,16 @@ func cmdDNS(ctx *cliContext, args []string) int {
 	case "set":
 		// handled below
 	default:
-		fmt.Fprintln(os.Stderr, "用法：hs-prx dns <get|set|probe|fastest> [--remote ...] [--fallbacks 逗号分隔] [--direct ...] [--strategy ...] [--optimistic true|false] [--auto-failover true|false] [--cache-capacity 8192] [--hijack true|false] [--resolve-ip true|false]")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx dns <get|set|probe|fastest|cache|query|hosts> [--remote ...] [--fallbacks 逗号分隔] [--direct ...] [--split-mode direct_proxy|strict|cn_whitelist] [--strategy ...] [--optimistic true|false] [--auto-failover true|false] [--cache-capacity 8192] [--hijack true|false] [--resolve-ip true|false]")
 		return 2
 	}
 
 	fs := flag.NewFlagSet("dns set", flag.ContinueOnError)
-	remote := fs.String("remote", "", "当前主远端加密 DNS（经代理出口）")
-	fallbacks := fs.String("fallbacks", "", "逗号分隔的多厂商远端加密 DNS 候选列表")
+	remote := fs.String("remote", "", "当前主远端 DNS（经代理出口）")
+	fallbacks := fs.String("fallbacks", "", "逗号分隔的多厂商远端 DNS 候选列表")
 	direct := fs.String("direct", "", "直连 DNS（local 或国内 IP/DoH）")
-	strategy := fs.String("strategy", "", "prefer_ipv4 | ipv4_only | prefer_ipv6")
+	splitMode := fs.String("split-mode", "", "国内外分流模式：direct_proxy | strict | cn_whitelist")
+	strategy := fs.String("strategy", "", "解析策略：prefer_ipv4 | ipv4_only | prefer_ipv6 | ipv6_only | 空字符串(自动)")
 	hijack := fs.String("hijack", "", "true | false")
 	resolveIP := fs.String("resolve-ip", "", "true | false")
 	optimistic := fs.String("optimistic", "", "RFC 8767 乐观缓存：true | false")
@@ -2069,12 +2131,16 @@ func cmdDNS(ctx *cliContext, args []string) int {
 	if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
 		return 2
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 
+	patch := map[string]any{}
 	apply := func(d *config.DNSConfig) error {
-		if *remote != "" {
+		if visited["remote"] {
 			d.RemoteDNS = *remote
+			patch["remote_dns"] = *remote
 		}
-		if *fallbacks != "" {
+		if visited["fallbacks"] {
 			var list []string
 			for _, item := range strings.Split(*fallbacks, ",") {
 				if trimmed := strings.TrimSpace(item); trimmed != "" {
@@ -2082,73 +2148,223 @@ func cmdDNS(ctx *cliContext, args []string) int {
 				}
 			}
 			d.RemoteDNSList = list
+			patch["remote_dns_list"] = list
 		}
-		if *direct != "" {
+		if visited["direct"] {
 			d.DirectDNS = *direct
+			patch["direct_dns"] = *direct
 		}
-		if *strategy != "" {
+		if visited["split-mode"] {
+			d.SplitMode = *splitMode
+			patch["split_mode"] = *splitMode
+		}
+		if visited["strategy"] {
 			d.Strategy = *strategy
+			patch["strategy"] = *strategy
 		}
-		if *hijack != "" {
+		if visited["hijack"] {
 			v, err := parseStrictBool(*hijack)
 			if err != nil {
 				return fmt.Errorf("--hijack: %w", err)
 			}
 			d.HijackDNS = v
+			patch["hijack_dns"] = v
 		}
-		if *resolveIP != "" {
+		if visited["resolve-ip"] {
 			v, err := parseStrictBool(*resolveIP)
 			if err != nil {
 				return fmt.Errorf("--resolve-ip: %w", err)
 			}
 			d.ResolveForIPRules = v
+			patch["resolve_for_ip_rules"] = v
 		}
-		if *optimistic != "" {
+		if visited["optimistic"] {
 			v, err := parseStrictBool(*optimistic)
 			if err != nil {
 				return fmt.Errorf("--optimistic: %w", err)
 			}
 			d.OptimisticCache = v
+			patch["optimistic_cache"] = v
 		}
-		if *autoFailover != "" {
+		if visited["auto-failover"] {
 			v, err := parseStrictBool(*autoFailover)
 			if err != nil {
 				return fmt.Errorf("--auto-failover: %w", err)
 			}
 			d.AutoFailover = v
+			patch["auto_failover"] = v
 		}
-		if *cacheCap > 0 {
+		if visited["cache-capacity"] {
 			d.CacheCapacity = *cacheCap
+			patch["cache_capacity"] = *cacheCap
 		}
 		return nil
 	}
 
-	var cur config.DNSConfig
-	err := ctx.apiDo(http.MethodGet, "/api/dns", nil, &cur)
-	if err == nil {
-		if err := apply(&cur); err != nil {
-			return fail(err)
-		}
-		var saved config.DNSConfig
-		if err := ctx.apiDo(http.MethodPut, "/api/dns", cur, &saved); err != nil {
-			return fail(err)
-		}
-		return printResult(ctx, saved, fmt.Sprintf("DNS 已更新：主远端=%s（候选池 %d 家）", saved.RemoteDNS, len(saved.RemoteDNSList)))
-	}
-	if !isDaemonUnreachable(err) {
+	var dummy config.DNSConfig
+	if err := apply(&dummy); err != nil {
 		return fail(err)
 	}
 	var saved config.DNSConfig
+	if err := ctx.apiDo(http.MethodPatch, "/api/dns", patch, &saved); err == nil {
+		return printResult(ctx, saved, fmt.Sprintf("DNS 已更新：主远端=%s（候选池 %d 家）", saved.RemoteDNS, len(saved.RemoteDNSList)))
+	} else if !isDaemonUnreachable(err) {
+		return fail(err)
+	}
 	if err := ctx.mutateOffline(func(c *config.Config) error {
-		if err := apply(&c.DNS); err != nil {
-			return err
-		}
-		saved = c.DNS
-		return nil
+		return apply(&c.DNS)
 	}); err != nil {
 		return fail(err)
 	}
+	if reloaded, loadErr := ctx.store.Load(); loadErr == nil {
+		saved = reloaded.DNS
+	}
 	return printResult(ctx, saved, fmt.Sprintf("DNS 已更新（离线）：主远端=%s（候选池 %d 家）", saved.RemoteDNS, len(saved.RemoteDNSList)))
+}
+
+func cmdDNSHosts(ctx *cliContext, args []string) int {
+	if len(args) == 0 || args[0] == "ls" || args[0] == "list" {
+		var d config.DNSConfig
+		if err := ctx.apiDo(http.MethodGet, "/api/dns", nil, &d); err != nil {
+			if !isDaemonUnreachable(err) {
+				return fail(err)
+			}
+			cfg, loadErr := ctx.store.Load()
+			if loadErr != nil {
+				return fail(loadErr)
+			}
+			d = cfg.DNS
+		}
+		if ctx.jsonOut {
+			return printJSON(d.Hosts)
+		}
+		if len(d.Hosts) == 0 {
+			fmt.Println("当前未配置手动 Hosts 解析记录")
+			return 0
+		}
+		for _, h := range d.Hosts {
+			state := "启用"
+			if !h.Enabled {
+				state = "停用"
+			}
+			fmt.Printf("[%s] %-32s -> %s\n", state, h.Domain, strings.Join(h.Addresses, ", "))
+		}
+		return 0
+	}
+
+	mutateHosts := func(fn func([]config.HostEntry) ([]config.HostEntry, error)) ([]config.HostEntry, bool, error) {
+		for attempt := 0; attempt < 2; attempt++ {
+			var cur config.DNSConfig
+			rev, err := ctx.apiDoWithRev(http.MethodGet, "/api/dns", "", nil, &cur)
+			if err == nil {
+				nextHosts, fnErr := fn(cur.Hosts)
+				if fnErr != nil {
+					return nil, false, fnErr
+				}
+				var saved config.DNSConfig
+				_, patchErr := ctx.apiDoWithRev(http.MethodPatch, "/api/dns", rev, map[string]any{"hosts": nextHosts}, &saved)
+				if patchErr != nil {
+					var httpErr *apiHTTPError
+					if errors.As(patchErr, &httpErr) && httpErr.StatusCode == http.StatusConflict && attempt == 0 {
+						continue
+					}
+					return nil, false, patchErr
+				}
+				return saved.Hosts, false, nil
+			}
+			if !isDaemonUnreachable(err) {
+				return nil, false, err
+			}
+			break
+		}
+		var out []config.HostEntry
+		if err := ctx.mutateOffline(func(c *config.Config) error {
+			nextHosts, err := fn(c.DNS.Hosts)
+			if err != nil {
+				return err
+			}
+			c.DNS.Hosts = nextHosts
+			return nil
+		}); err != nil {
+			return nil, true, err
+		}
+		if reloaded, err := ctx.store.Load(); err == nil {
+			out = reloaded.DNS.Hosts
+		}
+		return out, true, nil
+	}
+
+	switch args[0] {
+	case "add", "set":
+		if len(args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx dns hosts set <域名> <IP[,IP2]>")
+			return 2
+		}
+		dom, err := config.NormalizeHostDomain(args[1])
+		if err != nil {
+			return fail(err)
+		}
+		addrs := strings.Split(args[2], ",")
+		hosts, offline, err := mutateHosts(func(cur []config.HostEntry) ([]config.HostEntry, error) {
+			entry := config.HostEntry{Domain: dom, Addresses: addrs, Enabled: true}
+			replaced := false
+			out := make([]config.HostEntry, 0, len(cur)+1)
+			for _, h := range cur {
+				if strings.EqualFold(h.Domain, dom) {
+					out = append(out, entry)
+					replaced = true
+				} else {
+					out = append(out, h)
+				}
+			}
+			if !replaced {
+				out = append(out, entry)
+			}
+			return out, nil
+		})
+		if err != nil {
+			return fail(err)
+		}
+		suffix := ""
+		if offline {
+			suffix = "（离线）"
+		}
+		return printResult(ctx, hosts, fmt.Sprintf("已保存手动解析%s：%s -> %s", suffix, dom, strings.Join(addrs, ", ")))
+
+	case "rm", "del", "delete":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "用法：hs-prx dns hosts rm <域名>")
+			return 2
+		}
+		target := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(args[1]), "."))
+		hosts, offline, err := mutateHosts(func(cur []config.HostEntry) ([]config.HostEntry, error) {
+			out := make([]config.HostEntry, 0, len(cur))
+			removed := false
+			for _, h := range cur {
+				if strings.EqualFold(h.Domain, target) {
+					removed = true
+					continue
+				}
+				out = append(out, h)
+			}
+			if !removed {
+				return nil, fmt.Errorf("未找到手动解析域名 %q", target)
+			}
+			return out, nil
+		})
+		if err != nil {
+			return fail(err)
+		}
+		suffix := ""
+		if offline {
+			suffix = "（离线）"
+		}
+		return printResult(ctx, hosts, fmt.Sprintf("已删除手动解析%s：%s", suffix, target))
+
+	default:
+		fmt.Fprintln(os.Stderr, "用法：hs-prx dns hosts <ls|set|rm>")
+		return 2
+	}
 }
 
 func cmdUpdate(ctx *cliContext, args []string) int {
@@ -2870,6 +3086,11 @@ func cmdVersion(ctx *cliContext) int {
 }
 
 func (c *cliContext) apiDo(method, path string, body any, out any) error {
+	_, err := c.apiDoWithRev(method, path, "", body, out)
+	return err
+}
+
+func (c *cliContext) apiDoWithRev(method, path, ifMatch string, body any, out any) (string, error) {
 	// With an explicit --api every failure (including an unreadable or undecodable response, e.g.
 	// a proxy's HTML error page with status 200) must stop the command: never go offline.
 	explicitErr := func(err error) error {
@@ -2879,13 +3100,13 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 		return err
 	}
 	if strings.TrimSpace(c.apiURL) == "" {
-		return errors.New("no running daemon in isolated environment")
+		return "", errors.New("no running daemon in isolated environment")
 	}
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return explicitErr(err)
+			return "", explicitErr(err)
 		}
 		r = bytes.NewReader(b)
 	}
@@ -2897,10 +3118,13 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	}
 	req, err := http.NewRequest(method, c.apiURL+path, r)
 	if err != nil {
-		return explicitErr(err)
+		return "", explicitErr(err)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if strings.TrimSpace(ifMatch) != "" {
+		req.Header.Set("If-Match", `"`+strings.Trim(strings.TrimSpace(ifMatch), `"`)+`"`)
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
@@ -2916,37 +3140,46 @@ func (c *cliContext) apiDo(method, path string, body any, out any) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return explicitErr(err)
+		return "", explicitErr(err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return explicitErr(err)
+		return "", &apiProtocolError{err: explicitErr(err)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var errBody map[string]string
 		if json.Unmarshal(data, &errBody) == nil && errBody["error"] != "" {
-			return &apiHTTPError{StatusCode: resp.StatusCode, Message: errBody["error"]}
+			return "", &apiHTTPError{StatusCode: resp.StatusCode, Message: errBody["error"]}
 		}
-		return &apiHTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))}
+		return "", &apiHTTPError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))}
 	}
 	if out != nil && len(data) > 0 {
 		if err := json.Unmarshal(data, out); err != nil {
-			return explicitErr(err)
+			return "", &apiProtocolError{err: explicitErr(err)}
 		}
 	}
-	return nil
+	return strings.TrimSpace(resp.Header.Get("X-Config-Revision")), nil
 }
 
+type apiProtocolError struct{ err error }
+
+func (e *apiProtocolError) Error() string { return e.err.Error() }
+func (e *apiProtocolError) Unwrap() error { return e.err }
+
 // isDaemonUnreachable returns true ONLY for transport/dial errors when the daemon is not running,
-// never for HTTP 4xx/5xx API responses (e.g. 401 unauthorized or 400 validation errors), and
-// never for a service named explicitly with --api (callers then fail instead of going offline).
+// never for HTTP 4xx/5xx API responses, response read/decode errors (request may have already
+// applied on the server!), timeouts, or explicit --api targets.
 func isDaemonUnreachable(err error) bool {
 	if err == nil {
 		return false
 	}
 	var httpErr *apiHTTPError
 	if errors.As(err, &httpErr) {
+		return false
+	}
+	var protoErr *apiProtocolError
+	if errors.As(err, &protoErr) {
 		return false
 	}
 	var explicitErr *explicitAPIError
@@ -2961,7 +3194,13 @@ func isDaemonUnreachable(err error) bool {
 }
 
 func (c *cliContext) mutateOffline(fn func(*config.Config) error) error {
-	_, err := c.store.Update(fn)
+	err := daemon.WithInstanceLock(c.paths.RuntimeDir, func() error {
+		_, uErr := c.store.Update(fn)
+		return uErr
+	})
+	if errors.Is(err, daemon.ErrAlreadyRunning) {
+		return errors.New("检测到后台服务正在运行但管理接口暂不可达，已拒绝离线直接写盘以防配置覆盖，请稍后重试")
+	}
 	return err
 }
 

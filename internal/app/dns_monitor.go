@@ -21,7 +21,41 @@ import (
 
 	"github.com/6667084/HS-PRX/internal/config"
 	"github.com/6667084/HS-PRX/internal/notify"
+	"github.com/6667084/HS-PRX/internal/singbox"
 )
+
+const (
+	maxRecentDNSQueries      = 50
+	dnsFailoverRestoreWindow = 5 * time.Minute
+)
+
+type DNSCacheQueryRecord struct {
+	Domain    string              `json:"domain"`
+	Type      string              `json:"type"`
+	Status    int                 `json:"status"`
+	Answers   []singbox.DNSAnswer `json:"answers,omitempty"`
+	LatencyMS int64               `json:"latency_ms"`
+	Error     string              `json:"error,omitempty"`
+	QueriedAt time.Time           `json:"queried_at"`
+}
+
+type DNSCacheStatus struct {
+	Capacity             int                     `json:"capacity"`
+	OptimisticCache      bool                    `json:"optimistic_cache"`
+	SplitMode            string                  `json:"split_mode"`
+	ResolveForIPRules    bool                    `json:"resolve_for_ip_rules"`
+	HijackDNS            bool                    `json:"hijack_dns"`
+	ActiveRemoteDNS      string                  `json:"active_remote_dns"`
+	PreferredRemoteDNS   string                  `json:"preferred_remote_dns"`
+	RuntimeFailover      bool                    `json:"runtime_failover,omitempty"`
+	EnumerationSupported bool                    `json:"enumeration_supported"`
+	EnumerationNote      string                  `json:"enumeration_note"`
+	CacheScopeNote       string                  `json:"cache_scope_note"`
+	LastFlushedAt        time.Time               `json:"last_flushed_at,omitempty"`
+	FlushCount           int                     `json:"flush_count"`
+	RecentQueries        []DNSCacheQueryRecord   `json:"recent_queries"`
+	Presets              config.DNSPresetCatalog `json:"presets"`
+}
 
 type DNSServerStatus struct {
 	Address       string    `json:"address"`
@@ -57,28 +91,67 @@ type DNSProbeSummary struct {
 
 var errDNSConfigChanged = errors.New("测速期间 DNS 配置已被修改，已取消自动覆盖，请重新测速")
 
+func extractDNSHost(rawAddr string) string {
+	s := strings.TrimSpace(rawAddr)
+	if s == "" || s == "local" {
+		return strings.ToLower(s)
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap().String()
+	}
+	if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+		return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	}
+	return strings.ToLower(s)
+}
+
 func DNSProviderName(rawAddr string) string {
-	low := strings.ToLower(strings.TrimSpace(rawAddr))
-	switch {
-	case strings.Contains(low, "1.1.1.1"), strings.Contains(low, "1.0.0.1"), strings.Contains(low, "cloudflare"):
+	host := extractDNSHost(rawAddr)
+	switch host {
+	case "local":
+		return "系统默认 DNS"
+	case "1.1.1.1", "1.0.0.1", "cloudflare-dns.com", "one.one.one.one", "mozilla.cloudflare-dns.com":
 		return "Cloudflare"
-	case strings.Contains(low, "8.8.8.8"), strings.Contains(low, "8.8.4.4"), strings.Contains(low, "dns.google"):
+	case "8.8.8.8", "8.8.4.4", "dns.google":
 		return "Google"
-	case strings.Contains(low, "9.9.9.9"), strings.Contains(low, "149.112.112.112"), strings.Contains(low, "quad9"):
+	case "9.9.9.9", "149.112.112.112", "dns.quad9.net", "dns9.quad9.net":
 		return "Quad9"
-	case strings.Contains(low, "94.140.14.14"), strings.Contains(low, "94.140.15.15"), strings.Contains(low, "adguard"):
+	case "94.140.14.14", "94.140.15.15", "dns.adguard-dns.com", "dns.adguard.com":
 		return "AdGuard"
-	case strings.Contains(low, "208.67.222.222"), strings.Contains(low, "opendns"):
+	case "146.112.41.2", "146.112.41.3", "208.67.222.222", "208.67.220.220", "doh.opendns.com", "dns.opendns.com":
 		return "OpenDNS"
-	case strings.Contains(low, "nextdns"):
-		return "NextDNS"
-	case strings.Contains(low, "223.5.5.5"), strings.Contains(low, "223.6.6.6"), strings.Contains(low, "alidns"):
+	case "223.5.5.5", "223.6.6.6", "dns.alidns.com":
 		return "阿里 DNS"
-	case strings.Contains(low, "119.29.29.29"), strings.Contains(low, "doh.pub"), strings.Contains(low, "dnspod"):
+	case "1.12.12.12", "120.53.53.53", "119.29.29.29", "doh.pub", "sm2.doh.pub":
+		return "腾讯 DNSPod"
+	}
+	switch {
+	case strings.Contains(host, "cloudflare"):
+		return "Cloudflare"
+	case strings.Contains(host, "dns.google"):
+		return "Google"
+	case strings.Contains(host, "quad9"):
+		return "Quad9"
+	case strings.Contains(host, "adguard"):
+		return "AdGuard"
+	case strings.Contains(host, "opendns"), strings.Contains(host, "umbrella"):
+		return "OpenDNS"
+	case strings.Contains(host, "nextdns"):
+		return "NextDNS"
+	case strings.Contains(host, "alidns"):
+		return "阿里 DNS"
+	case strings.Contains(host, "dnspod"), strings.Contains(host, "doh.pub"):
 		return "腾讯 DNSPod"
 	default:
 		return "自定义 DNS"
 	}
+}
+
+func (e *Engine) effectiveRemoteDNSLocked(cfg config.Config) string {
+	if e.runtimeRemoteDNS != "" && containsDNSAddr(cfg.DNS.RemoteDNSList, e.runtimeRemoteDNS) {
+		return e.runtimeRemoteDNS
+	}
+	return cfg.DNS.RemoteDNS
 }
 
 func (e *Engine) dnsStatusesLocked(cfg config.Config) []DNSServerStatus {
@@ -86,6 +159,7 @@ func (e *Engine) dnsStatusesLocked(cfg config.Config) []DNSServerStatus {
 	if len(list) == 0 {
 		list = []string{cfg.DNS.RemoteDNS}
 	}
+	activeAddr := e.effectiveRemoteDNSLocked(cfg)
 	out := make([]DNSServerStatus, 0, len(list))
 	for _, addr := range list {
 		st, ok := e.dnsStates[addr]
@@ -98,7 +172,7 @@ func (e *Engine) dnsStatusesLocked(cfg config.Config) []DNSServerStatus {
 		}
 		st.Address = addr
 		st.Provider = DNSProviderName(addr)
-		st.Active = addr == cfg.DNS.RemoteDNS
+		st.Active = addr == activeAddr
 		out = append(out, st)
 	}
 	return out
@@ -159,6 +233,11 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	if !e.monitor.NetworkState().Online {
 		return
 	}
+	// Pause background remote DNS probing when the active core does not route any traffic to dns-remote
+	// (e.g. direct_proxy mode with resolve_for_ip_rules=false and hijack_dns=false).
+	if !e.core.RemoteDNSActive() {
+		return
+	}
 	cfg := e.Config()
 	if !cfg.DNS.AutoFailover {
 		return
@@ -167,7 +246,46 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	if !ok {
 		return
 	}
-	activeAddr := cfg.DNS.RemoteDNS
+
+	e.mu.RLock()
+	activeAddr := e.effectiveRemoteDNSLocked(cfg)
+	inRuntimeFailover := e.runtimeRemoteDNS != "" && e.runtimeRemoteDNS != cfg.DNS.RemoteDNS
+	lastSwitchAt := e.dnsLastSwitchAt
+	e.mu.RUnlock()
+
+	// If currently failed over to a runtime backup, periodically check if the user's preferred DNS recovered.
+	if inRuntimeFailover && time.Since(lastSwitchAt) >= dnsFailoverRestoreWindow {
+		if prefMS, prefJitter, prefErr := probeSingleRemoteDNSDetailed(ctx, cfg.DNS.RemoteDNS, proxyURL, 6*time.Second); prefErr == nil {
+			now := time.Now()
+			e.mu.Lock()
+			if e.dnsStates == nil {
+				e.dnsStates = map[string]DNSServerStatus{}
+			}
+			e.dnsStates[cfg.DNS.RemoteDNS] = DNSServerStatus{
+				Address:       cfg.DNS.RemoteDNS,
+				Provider:      DNSProviderName(cfg.DNS.RemoteDNS),
+				Active:        false,
+				Status:        "healthy",
+				LatencyMS:     prefMS,
+				JitterMS:      prefJitter,
+				LastCheckedAt: now,
+			}
+			e.mu.Unlock()
+			applied, reloadErr := e.applyRuntimeRemoteDNSIfRunning(ctx, "", activeAddr, true)
+			if reloadErr == nil && applied {
+				c := e.Config()
+				e.notifier.Emit(notify.Event{
+					Type:     notify.TypeDNSSwitch,
+					Severity: notify.SeverityInfo,
+					Title:    "HS-PRX 远端 DNS 已恢复首选",
+					Message:  fmt.Sprintf("首选远端 DNS %s 已恢复正常（%d ms），已自动切回", DNSProviderName(c.DNS.RemoteDNS), prefMS),
+				}, c.Alerts)
+				e.notifyChange()
+			}
+			return
+		}
+	}
+
 	ms, jitter, err := probeSingleRemoteDNSDetailed(ctx, activeAddr, proxyURL, 6*time.Second)
 	now := time.Now()
 
@@ -177,6 +295,7 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	}
 	if err == nil {
 		e.dnsFailStreak = 0
+		e.dnsFailAddr = ""
 		e.dnsStates[activeAddr] = DNSServerStatus{
 			Address:       activeAddr,
 			Provider:      DNSProviderName(activeAddr),
@@ -191,7 +310,12 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 		return
 	}
 
-	e.dnsFailStreak++
+	if e.dnsFailAddr != activeAddr {
+		e.dnsFailAddr = activeAddr
+		e.dnsFailStreak = 1
+	} else {
+		e.dnsFailStreak++
+	}
 	streak := e.dnsFailStreak
 	e.dnsStates[activeAddr] = DNSServerStatus{
 		Address:       activeAddr,
@@ -209,11 +333,23 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 		return
 	}
 
-	// Active remote DNS failed consecutively -> probe all backup vendors concurrently and switch to fastest healthy!
+	// Active remote DNS failed consecutively -> probe all candidates concurrently.
 	servers, probeErr := e.probeRemoteDNSWithProxy(ctx, cfg, proxyURL)
 	if probeErr != nil || ctx.Err() != nil {
 		return
 	}
+	// CRITICAL FIX: If the active DNS recovered during the re-probe, KEEP IT without switching or reloading!
+	for i := range servers {
+		if servers[i].Address == activeAddr && servers[i].Status == "healthy" && servers[i].LatencyMS > 0 {
+			e.mu.Lock()
+			e.dnsFailStreak = 0
+			e.dnsFailAddr = ""
+			e.mu.Unlock()
+			e.notifyChange()
+			return
+		}
+	}
+
 	var best *DNSServerStatus
 	for i := range servers {
 		s := &servers[i]
@@ -233,45 +369,40 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	nextProvider := best.Provider
 	nextMS := best.LatencyMS
 
-	_, updErr := e.UpdateConfig(ctx, func(c *config.Config) error {
-		if !c.DNS.AutoFailover || c.DNS.RemoteDNS != activeAddr || !containsDNSAddr(c.DNS.RemoteDNSList, nextAddr) {
-			return errDNSConfigChanged
-		}
-		c.DNS.RemoteDNS = nextAddr
-		return nil
-	}, true)
-	if updErr != nil {
+	// Runtime failover ONLY: never permanently overwrite the user's preferred cfg.DNS.RemoteDNS on disk,
+	// and never restart a core the user explicitly stopped.
+	applied, reloadErr := e.applyRuntimeRemoteDNSIfRunning(ctx, nextAddr, activeAddr, true)
+	if reloadErr != nil || !applied {
 		return
 	}
-
-	e.mu.Lock()
-	e.dnsFailStreak = 0
-	e.mu.Unlock()
 
 	c := e.Config()
 	e.notifier.Emit(notify.Event{
 		Type:     notify.TypeDNSSwitch,
 		Severity: notify.SeverityWarning,
-		Title:    "HS-PRX 远端加密 DNS 已自动切换",
-		Message:  fmt.Sprintf("远端 DNS %s 异常，已自动切换至 %s（%d ms）", prevProvider, nextProvider, nextMS),
+		Title:    "HS-PRX 远端 DNS 已临时故障转移",
+		Message:  fmt.Sprintf("远端 DNS %s 异常，已临时切换至 %s（%d ms），恢复后将自动切回首选", prevProvider, nextProvider, nextMS),
 	}, c.Alerts)
 	e.notifyChange()
 }
 
-// ProbeRemoteDNS concurrently benchmarks every configured remote encrypted DNS server through the
+// ProbeRemoteDNS concurrently benchmarks every configured remote DNS server through the
 // active AnyTLS proxy and returns real resolution latencies in milliseconds.
 func (e *Engine) ProbeRemoteDNS(ctx context.Context) (DNSProbeSummary, error) {
 	cfg := e.Config()
 	proxyURL, ok := e.updaterProxyURL()
 	if !ok {
-		return DNSProbeSummary{}, errors.New("当前没有在线的代理节点，无法经代理测试远端加密 DNS")
+		return DNSProbeSummary{}, errors.New("当前没有在线的代理节点，无法经代理测试远端 DNS")
 	}
 	servers, err := e.probeRemoteDNSWithProxy(ctx, cfg, proxyURL)
 	if err != nil {
 		return DNSProbeSummary{}, err
 	}
+	e.mu.RLock()
+	activeAddr := e.effectiveRemoteDNSLocked(cfg)
+	e.mu.RUnlock()
 	return DNSProbeSummary{
-		Active:  cfg.DNS.RemoteDNS,
+		Active:  activeAddr,
 		Servers: servers,
 	}, nil
 }
@@ -327,21 +458,29 @@ func (e *Engine) SelectFastestRemoteDNS(ctx context.Context) (DNSProbeSummary, e
 		return sum, ctx.Err()
 	}
 
-	changed := chosen.Address != sum.Active
+	e.mu.RLock()
+	origPref := e.cfg.DNS.RemoteDNS
+	origRuntime := e.runtimeRemoteDNS
+	e.mu.RUnlock()
+
+	changed := chosen.Address != sum.Active || origRuntime != ""
 	if changed {
-		origActive := sum.Active
-		if _, err := e.UpdateConfig(ctx, func(c *config.Config) error {
-			if c.DNS.RemoteDNS != origActive || !containsDNSAddr(c.DNS.RemoteDNSList, chosen.Address) {
-				return errDNSConfigChanged
+		if chosen.Address != origPref {
+			if _, err := e.UpdateConfig(ctx, func(c *config.Config) error {
+				if c.DNS.RemoteDNS != origPref || !containsDNSAddr(c.DNS.RemoteDNSList, chosen.Address) {
+					return errDNSConfigChanged
+				}
+				c.DNS.RemoteDNS = chosen.Address
+				return nil
+			}, true); err != nil {
+				return sum, err
 			}
-			c.DNS.RemoteDNS = chosen.Address
-			return nil
-		}, true); err != nil {
-			return sum, err
+		} else if origRuntime != "" {
+			// Primary DNS recovered and won fastest selection: clear runtime failover & reload back cleanly.
+			if _, err := e.applyRuntimeRemoteDNSIfRunning(ctx, "", sum.Active, false); err != nil {
+				return sum, err
+			}
 		}
-		e.mu.Lock()
-		e.dnsFailStreak = 0
-		e.mu.Unlock()
 	}
 
 	sum.Active = chosen.Address
@@ -465,7 +604,125 @@ func validateDNSResponsePacket(resp []byte, expectedTxID uint16) error {
 	if rcode != 0 {
 		return fmt.Errorf("DNS 返回错误码 RCODE=%d", rcode)
 	}
+	if binary.BigEndian.Uint16(resp[4:6]) == 0 {
+		return errors.New("DNS 响应缺少问题区")
+	}
 	return nil
+}
+
+// DNSCacheStatus returns current DNS cache configuration, flush metadata, recent manual queries,
+// and curated presets. Real-time enumeration of sing-box's internal memory cache is honestly marked
+// unsupported by the upstream Clash API rather than faking counts.
+func (e *Engine) DNSCacheStatus() DNSCacheStatus {
+	cfg := e.Config()
+	e.mu.RLock()
+	activeRemote := e.effectiveRemoteDNSLocked(cfg)
+	runtimeFailover := e.runtimeRemoteDNS != "" && e.runtimeRemoteDNS != cfg.DNS.RemoteDNS
+	lastFlush := e.dnsLastFlushAt
+	flushCount := e.dnsFlushCount
+	recent := make([]DNSCacheQueryRecord, len(e.dnsRecentQueries))
+	copy(recent, e.dnsRecentQueries)
+	e.mu.RUnlock()
+
+	scopeNote := "当前为极速直交模式：常规代理域名直接交由远端节点解析，本机缓存仅记录国内/直连、白名单、节点引导、劫持 DNS 及手动测试记录。"
+	if cfg.DNS.SplitMode == config.DNSSplitCNWhitelist {
+		scopeNote = "当前为国内 IP 白名单加速模式：未知域名并行评估国内/远端解析，本机缓存覆盖国内/直连、白名单、未知域名与劫持 DNS。"
+	} else if cfg.DNS.SplitMode == config.DNSSplitStrict {
+		scopeNote = "当前为严防泄露复查模式：未知域名经远端确认后按国内 IP 列表复查，本机缓存覆盖国内/直连、未知域名与劫持 DNS。"
+	} else if cfg.DNS.ResolveForIPRules {
+		scopeNote = "当前已开启 IP 规则前主动解析：本机缓存覆盖直连、未提前命中域名规则的连接与劫持 DNS。"
+	}
+
+	return DNSCacheStatus{
+		Capacity:             cfg.DNS.CacheCapacity,
+		OptimisticCache:      cfg.DNS.OptimisticCache,
+		SplitMode:            cfg.DNS.SplitMode,
+		ResolveForIPRules:    cfg.DNS.ResolveForIPRules,
+		HijackDNS:            cfg.DNS.HijackDNS,
+		ActiveRemoteDNS:      activeRemote,
+		PreferredRemoteDNS:   cfg.DNS.RemoteDNS,
+		RuntimeFailover:      runtimeFailover,
+		EnumerationSupported: false,
+		EnumerationNote:      "当前内置内核（sing-box Clash API）支持免重启一键清空与手动域名测试，暂不提供内存全量缓存条数与条目枚举接口；下方展示你在本界面执行过的手动解析记录。",
+		CacheScopeNote:       scopeNote,
+		LastFlushedAt:        lastFlush,
+		FlushCount:           flushCount,
+		RecentQueries:        recent,
+		Presets:              config.DefaultDNSPresets(),
+	}
+}
+
+// FlushDNSCache clears sing-box's live DNS cache via Clash API POST /cache/dns/flush without restarting core.
+func (e *Engine) FlushDNSCache(ctx context.Context) (DNSCacheStatus, error) {
+	if err := e.core.FlushDNSCache(ctx); err != nil {
+		return e.DNSCacheStatus(), err
+	}
+	e.mu.Lock()
+	e.dnsLastFlushAt = time.Now()
+	e.dnsFlushCount++
+	e.mu.Unlock()
+	e.notifyChange()
+	return e.DNSCacheStatus(), nil
+}
+
+// QueryDNS runs a live DNS query through sing-box's Clash API GET /dns/query and records the result.
+func (e *Engine) QueryDNS(ctx context.Context, rawDomain, rawType string) (DNSCacheQueryRecord, error) {
+	dom, err := config.NormalizeHostDomain(rawDomain)
+	if err != nil {
+		return DNSCacheQueryRecord{}, err
+	}
+	qtype := strings.ToUpper(strings.TrimSpace(rawType))
+	if qtype == "" {
+		qtype = "A"
+	}
+	switch qtype {
+	case "A", "AAAA", "CNAME", "TXT", "MX", "HTTPS", "NS", "SRV":
+	default:
+		return DNSCacheQueryRecord{}, fmt.Errorf("不支持的 DNS 查询类型 %q", rawType)
+	}
+
+	// Prevent manual DNS queries from leaking to local direct DNS when no bound proxy endpoint exists
+	// (custom hosts entries remain queryable locally).
+	cfg := e.Config()
+	if _, isCustomHost := config.LookupCustomHost(cfg.DNS.Hosts, dom); !isCustomHost {
+		hasBoundEP := false
+		for _, ep := range cfg.Endpoints {
+			if ep.Enabled && len(cfg.EffectiveEndpointNodeIDs(ep)) > 0 {
+				hasBoundEP = true
+				break
+			}
+		}
+		if !hasBoundEP {
+			return DNSCacheQueryRecord{}, errors.New("当前没有已绑定节点的启用代理端口，为防止直连 DNS 泄露已拒绝测试外部域名解析")
+		}
+	}
+
+	start := time.Now()
+	res, qErr := e.core.QueryDNS(ctx, dom, qtype)
+	ms := time.Since(start).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	rec := DNSCacheQueryRecord{
+		Domain:    dom,
+		Type:      qtype,
+		Status:    res.Status,
+		Answers:   res.Answer,
+		LatencyMS: ms,
+		QueriedAt: time.Now(),
+	}
+	if qErr != nil {
+		rec.Error = qErr.Error()
+	}
+
+	e.mu.Lock()
+	e.dnsRecentQueries = append([]DNSCacheQueryRecord{rec}, e.dnsRecentQueries...)
+	if len(e.dnsRecentQueries) > maxRecentDNSQueries {
+		e.dnsRecentQueries = e.dnsRecentQueries[:maxRecentDNSQueries]
+	}
+	e.mu.Unlock()
+	e.notifyChange()
+	return rec, qErr
 }
 
 func probeSingleRemoteDNS(ctx context.Context, rawAddr string, proxyURL *url.URL, timeout time.Duration) (int64, error) {
@@ -487,9 +744,9 @@ func probeSingleRemoteDNSDetailed(ctx context.Context, rawAddr string, proxyURL 
 	const txID uint16 = 0x5A3C
 	query := buildDNSQueryPacket(txID, "www.gstatic.com")
 
-	// Literal IP -> probe via TCP-53 over proxy CONNECT tunnel.
+	// Literal IP -> compiled as UDP/53 over AnyTLS, so probe via real SOCKS5 UDP ASSOCIATE through the mixed probe inbound.
 	if addr, err := netip.ParseAddr(s); err == nil {
-		return probeDNSTCPViaProxyDetailed(reqCtx, net.JoinHostPort(addr.String(), "53"), "", false, proxyURL, query, txID)
+		return probeDNSUDPViaProxyDetailed(reqCtx, net.JoinHostPort(addr.String(), "53"), proxyURL, query, txID)
 	}
 
 	u, err := url.Parse(s)
@@ -501,7 +758,7 @@ func probeSingleRemoteDNSDetailed(ctx context.Context, rawAddr string, proxyURL 
 	case "https", "h3":
 		targetURL := s
 		if scheme == "h3" {
-			// Probe h3:// endpoints using HTTPS DoH on the same host/path through the HTTP loopback proxy.
+			// Probe h3:// endpoints using HTTPS DoH on the same host/path through the loopback probe proxy.
 			uCopy := *u
 			uCopy.Scheme = "https"
 			targetURL = uCopy.String()
@@ -514,7 +771,14 @@ func probeSingleRemoteDNSDetailed(ctx context.Context, rawAddr string, proxyURL 
 			port = "853"
 		}
 		return probeDNSTCPViaProxyDetailed(reqCtx, net.JoinHostPort(host, port), host, true, proxyURL, query, txID)
-	case "tcp", "udp":
+	case "udp":
+		host := u.Hostname()
+		port := u.Port()
+		if port == "" {
+			port = "53"
+		}
+		return probeDNSUDPViaProxyDetailed(reqCtx, net.JoinHostPort(host, port), proxyURL, query, txID)
+	case "tcp":
 		host := u.Hostname()
 		port := u.Port()
 		if port == "" {
@@ -524,6 +788,261 @@ func probeSingleRemoteDNSDetailed(ctx context.Context, rawAddr string, proxyURL 
 	default:
 		return 0, 0, fmt.Errorf("不支持的远程 DNS 协议：%s", scheme)
 	}
+}
+
+// probeDNSUDPViaProxyDetailed measures real UDP/53 DNS latency through sing-box's loopback mixed
+// probe inbound via RFC 1928 SOCKS5 UDP ASSOCIATE (so UDP-blocked upstream nodes are accurately detected).
+func probeDNSUDPViaProxyDetailed(ctx context.Context, targetAddr string, proxyURL *url.URL, query []byte, txID uint16) (int64, int64, error) {
+	if proxyURL == nil || proxyURL.Host == "" {
+		// Direct UDP fallback for unit tests without a proxy.
+		return probeDNSUDPDirectDetailed(ctx, targetAddr, query, txID)
+	}
+	dialer := &net.Dialer{Timeout: dnsRemainingBudget(ctx, 5*time.Second)}
+	ctrl, err := dialer.DialContext(ctx, "tcp", proxyURL.Host)
+	if err != nil {
+		return 0, 0, fmt.Errorf("连接内部探针代理失败：%w", err)
+	}
+	defer ctrl.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = ctrl.SetDeadline(dl)
+	} else {
+		_ = ctrl.SetDeadline(time.Now().Add(6 * time.Second))
+	}
+
+	// RFC 1928 greeting (no-auth or username/password).
+	user := ""
+	pass := ""
+	hasAuth := false
+	if proxyURL.User != nil {
+		user = proxyURL.User.Username()
+		pass, _ = proxyURL.User.Password()
+		hasAuth = user != "" || pass != ""
+	}
+	if hasAuth {
+		if _, err := ctrl.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+			return 0, 0, err
+		}
+	} else {
+		if _, err := ctrl.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+			return 0, 0, err
+		}
+	}
+	var mResp [2]byte
+	if _, err := io.ReadFull(ctrl, mResp[:]); err != nil {
+		return 0, 0, err
+	}
+	if mResp[0] != 0x05 || (hasAuth && mResp[1] != 0x02) || (!hasAuth && mResp[1] != 0x00) {
+		return 0, 0, fmt.Errorf("SOCKS5 认证协商失败（method=%d）", mResp[1])
+	}
+	if hasAuth {
+		auth := make([]byte, 0, 3+len(user)+len(pass))
+		auth = append(auth, 0x01, byte(len(user)))
+		auth = append(auth, user...)
+		auth = append(auth, byte(len(pass)))
+		auth = append(auth, pass...)
+		if _, err := ctrl.Write(auth); err != nil {
+			return 0, 0, err
+		}
+		var aResp [2]byte
+		if _, err := io.ReadFull(ctrl, aResp[:]); err != nil {
+			return 0, 0, err
+		}
+		if aResp[1] != 0x00 {
+			return 0, 0, fmt.Errorf("SOCKS5 认证被拒绝（status=%d）", aResp[1])
+		}
+	}
+
+	// CMD=0x03 UDP ASSOCIATE with 0.0.0.0:0.
+	if _, err := ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return 0, 0, err
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(ctrl, hdr[:]); err != nil {
+		return 0, 0, err
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x00 {
+		return 0, 0, fmt.Errorf("SOCKS5 UDP ASSOCIATE 失败（rep=%d）", hdr[1])
+	}
+	var relayIP net.IP
+	switch hdr[3] {
+	case 0x01:
+		var ipb [4]byte
+		if _, err := io.ReadFull(ctrl, ipb[:]); err != nil {
+			return 0, 0, err
+		}
+		relayIP = net.IP(ipb[:])
+	case 0x04:
+		var ipb [16]byte
+		if _, err := io.ReadFull(ctrl, ipb[:]); err != nil {
+			return 0, 0, err
+		}
+		relayIP = net.IP(ipb[:])
+	case 0x03:
+		var lb [1]byte
+		if _, err := io.ReadFull(ctrl, lb[:]); err != nil {
+			return 0, 0, err
+		}
+		dom := make([]byte, int(lb[0]))
+		if _, err := io.ReadFull(ctrl, dom); err != nil {
+			return 0, 0, err
+		}
+		relayIP = net.ParseIP(string(dom))
+	default:
+		return 0, 0, fmt.Errorf("SOCKS5 UDP ASSOCIATE 未知地址类型：%d", hdr[3])
+	}
+	var portb [2]byte
+	if _, err := io.ReadFull(ctrl, portb[:]); err != nil {
+		return 0, 0, err
+	}
+	relayPort := int(binary.BigEndian.Uint16(portb[:]))
+	if relayIP == nil || relayIP.IsUnspecified() {
+		proxyHost, _, _ := net.SplitHostPort(proxyURL.Host)
+		relayIP = net.ParseIP(proxyHost)
+		if relayIP == nil {
+			relayIP = net.ParseIP("127.0.0.1")
+		}
+	}
+	udpConn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: relayIP, Port: relayPort})
+	if err != nil {
+		return 0, 0, err
+	}
+	defer udpConn.Close()
+
+	dstHost, dstPortStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return 0, 0, err
+	}
+	dstPortNum, err := net.LookupPort("udp", dstPortStr)
+	if err != nil {
+		return 0, 0, err
+	}
+	buildSocksUDP := func(payload []byte) []byte {
+		pkt := make([]byte, 0, 10+len(dstHost)+len(payload))
+		pkt = append(pkt, 0x00, 0x00, 0x00) // RSV, FRAG=0
+		if ip := net.ParseIP(dstHost); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				pkt = append(pkt, 0x01)
+				pkt = append(pkt, ip4...)
+			} else {
+				pkt = append(pkt, 0x04)
+				pkt = append(pkt, ip.To16()...)
+			}
+		} else {
+			pkt = append(pkt, 0x03, byte(len(dstHost)))
+			pkt = append(pkt, dstHost...)
+		}
+		pkt = append(pkt, byte(dstPortNum>>8), byte(dstPortNum&0xff))
+		pkt = append(pkt, payload...)
+		return pkt
+	}
+	unwrapSocksUDP := func(pkt []byte) ([]byte, error) {
+		if len(pkt) < 10 {
+			return nil, errors.New("SOCKS5 UDP 响应包过短")
+		}
+		if pkt[2] != 0 {
+			return nil, errors.New("不支持分片 SOCKS5 UDP 响应")
+		}
+		off := 4
+		switch pkt[3] {
+		case 0x01:
+			off += 4
+		case 0x04:
+			off += 16
+		case 0x03:
+			if off >= len(pkt) {
+				return nil, errors.New("SOCKS5 UDP 域名头截断")
+			}
+			off += 1 + int(pkt[off])
+		default:
+			return nil, fmt.Errorf("未知 SOCKS5 UDP ATYP=%d", pkt[3])
+		}
+		off += 2
+		if off > len(pkt) {
+			return nil, errors.New("SOCKS5 UDP 响应头截断")
+		}
+		return pkt[off:], nil
+	}
+
+	sendOne := func(q []byte, expectedTx uint16) (int64, error) {
+		if dl, ok := ctx.Deadline(); ok {
+			_ = udpConn.SetDeadline(dl)
+		} else {
+			_ = udpConn.SetDeadline(time.Now().Add(4 * time.Second))
+		}
+		t0 := time.Now()
+		if _, err := udpConn.Write(buildSocksUDP(q)); err != nil {
+			return 0, err
+		}
+		buf := make([]byte, 2048)
+		n, err := udpConn.Read(buf)
+		if err != nil {
+			return 0, err
+		}
+		dnsResp, err := unwrapSocksUDP(buf[:n])
+		if err != nil {
+			return 0, err
+		}
+		if err := validateDNSResponsePacket(dnsResp, expectedTx); err != nil {
+			return 0, err
+		}
+		ms := time.Since(t0).Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		return ms, nil
+	}
+
+	warmMS, err := sendOne(query, txID)
+	if err != nil {
+		return 0, 0, err
+	}
+	samples := make([]int64, 0, 2)
+	for i := 0; i < 2; i++ {
+		if dnsRemainingBudget(ctx, 2*time.Second) < 500*time.Millisecond {
+			break
+		}
+		nextTx := txID + uint16(i+1)
+		q := buildDNSQueryPacket(nextTx, dnsWarmProbeDomains[i%len(dnsWarmProbeDomains)])
+		ms, qErr := sendOne(q, nextTx)
+		if qErr != nil {
+			return 0, 0, qErr
+		}
+		samples = append(samples, ms)
+	}
+	if len(samples) == 0 {
+		return warmMS, 0, nil
+	}
+	med, jit := summarizeDNSSamples(samples)
+	return med, jit, nil
+}
+
+func probeDNSUDPDirectDetailed(ctx context.Context, targetAddr string, query []byte, txID uint16) (int64, int64, error) {
+	dialer := &net.Dialer{Timeout: dnsRemainingBudget(ctx, 4*time.Second)}
+	conn, err := dialer.DialContext(ctx, "udp", targetAddr)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	t0 := time.Now()
+	if _, err := conn.Write(query); err != nil {
+		return 0, 0, err
+	}
+	buf := make([]byte, 2048)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := validateDNSResponsePacket(buf[:n], txID); err != nil {
+		return 0, 0, err
+	}
+	ms := time.Since(t0).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, 0, nil
 }
 
 func summarizeDNSSamples(samples []int64) (medianMS int64, jitterMS int64) {

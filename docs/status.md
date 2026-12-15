@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-15**（本地已完成 P0+P1 代理加速、国内外分流 DNS、DNS 缓存管理、自定义 Hosts、OpenDNS、配置一致性防覆盖与故障转移精准化重构，待用户确认后发版推送）。
+> **最后更新：2026-12-15**（v1.15.0 发布准备：代理提速、国内外分流 DNS、缓存与自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -10,7 +10,7 @@
 | 项目 | 状态 |
 |---|---|
 | 最新发布 | **v1.14.1 · 状态卡窄版紧凑布局与节点页组内直切出口节点**（2026-12-12）：<https://github.com/6667084/HS-PRX/releases/tag/v1.14.1>；上一版 v1.14.0 · 状态卡自适应对齐、分组与在用节点直显、测速选路优化、通知分类开关与设置页布局重构（2026-12-11） |
-| 代码中的版本号 | `Makefile` `VERSION ?= 1.14.1`，`internal/app/engine.go` `Version = "1.14.1"` |
+| 代码中的版本号 | `Makefile` `VERSION ?= 1.15.0`，`internal/app/engine.go` `Version = "1.15.0"` |
 | 最近一次 CI / Release | CI（运行 `48909075455`）与 Release 工作流（运行 `48909523473`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
 | 容器镜像 | `ghcr.io/6667084/hs-prx:1.14.1` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |

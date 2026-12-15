@@ -6,6 +6,31 @@
 
 ---
 
+## v1.15.0 · 2026-12-15 · 代理提速、国内外分流 DNS、缓存与自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移
+
+- **代理上网提速与三档国内外分流 DNS**：
+  - **极速直交（`direct_proxy`，新装默认）**：新装默认关闭「IP / GeoIP 规则前先走远端解析」（`dns.resolve_for_ip_rules: false`），已知中国大陆与私有域名走直连 DNS，海外与未收录域名直接随代理连接交由远端 AnyTLS 节点出口就近解析，省去一次本地到远端的额外 DNS 往返；老用户升级保留原配置不变，并在设置页提供非破坏性「一键提速关闭」横幅；
+  - **国内 IP 白名单加速（`cn_whitelist`）**：基于 `sing-box 1.14` `evaluate` + `match_response` + `geoip-cn`（`china_ip_list`）+ `race` + `speculative`，未收录域名并行竞速直连 DNS 与远端 DNS，命中大陆 IP 零代理延迟返回，非大陆或被污染结果无缝使用远端解析；
+  - **严防泄露复查（`strict`）**：未收录域名优先经远端 DNS 解析，仅当结果落入大陆 IP 时再经直连 DNS 复查获取就近国内 CDN，绝不向国内解析器泄露海外域名；
+  - **数据面与热重载提速**：协议嗅探改为定向嗅探（仅对端口 53 与字面量 IP 启用 `100ms` 嗅探），消除已带域名连接的无谓等待；AnyTLS 绑定节点启用空闲会话保活（`30s`/`90s`）与活跃端口 Top-2 节点预热（`min_idle_session: 1`，全局上限 8）；选择器启用 `interrupt_exist_connections: false` 保留已有连接；配置变更通过编译指纹跳过无实质差异的内核重启，确需重载时仅在停旧内核前执行 1 次 `sing-box check`。
+- **新增 OpenDNS 与远端极速 UDP 预设**：
+  - 因为远端 DNS 已运行在加密的 AnyTLS 隧道之内，新装默认内置 5 家代理直通 UDP 预设（Cloudflare `1.1.1.1`、Google `8.8.8.8`、Quad9 `9.9.9.9`、AdGuard `94.140.14.14`、OpenDNS `208.67.222.222`），消除 TLS-over-TLS 开销；同时保留 5 家纯 IP 加密 DoH 预设（含 OpenDNS `https://146.112.41.2/dns-query`）及阿里（`https://223.5.5.5/dns-query`）/ 腾讯 DNSPod（`https://1.12.12.12/dns-query`）国内直连快捷选项；
+  - 内部探针入站升级为 `mixed`，UDP 远端 DNS 经真实 SOCKS5 UDP ASSOCIATE 探测；主 DNS 异常时仅在运行时临时切换备用厂商，不覆盖磁盘上用户保存的主选配置，主选恢复后自动回切且绝不重启已停止的内核。
+- **DNS 缓存管理（一期）与手动解析（自定义 Hosts）**：
+  - 新增设置页「DNS 缓存管理与实时解析测试」卡片、接口（`GET /api/dns/cache`、`POST /api/dns/cache/flush`、`POST /api/dns/query`）及命令行（`hs-prx dns cache [flush]`、`hs-prx dns query`），支持**免重启一键清空内核内存缓存**、实时测试任意域名/记录类型解析并展示最近查询记录（如实标注上游 sing-box Clash API 不支持全量缓存枚举）；
+  - 新增 `dns.hosts` 手动解析管理（界面表单、标准 `/etc/hosts` 批量合并/覆盖导入、`POST /api/dns/hosts/parse` 与 CLI `hs-prx dns hosts ls|set|rm`），双层编译为内核 `dns-hosts`（`path: []`）与 `sniff` 前 `route-options` `override_address`，直连与代理双生效且保留原始域名供分流与 TLS SNI 使用。
+- **6 层设置防覆盖与并发一致性加固**：
+  - 统一配置解码与完整配置结构校验（拒绝空/单字段/`null` 分段及畸形备份，保留未传 `api.listen`、跨组显式 `ep.node_ids` 与外部 Web 宿主机通知设置）；
+  - 桌面、分流、DNS、健康检测、告警、更新 6 类接口新增单字段指针合并 `PATCH`、原子版本读取与 `If-Match` `409 Conflict` 并发保护（启动时间戳基准版本防止重启碰撞）；CLI 离线改盘全程持有实例排他锁，`serve --daemon --no-web` 改在获锁后落盘生效；
+  - 前端与桌面托盘全面改为单字段 `PATCH` + 基准版本 `If-Match` 保护 + 分区草稿脏状态与单调 revision 守卫，补全 DNS IP 策略 `ipv6_only` 选项，并在端口编辑弹窗保留自定义跨组节点队列；SSE 拆分为轻量 `traffic` / `heartbeat` 增量推送，配合标签页懒渲染显著降低界面 CPU 占用。
+- **节点故障转移精准化与防抖动**：
+  - 真实探测首次失败后等待 250ms 使用独立备用地址复验一次，过滤单次网络抖动；
+  - 统计采集器按内核代际追踪真实非探针下载字节，活跃节点正在稳定传输用户下载时在后台探测中获得 `+2` 次失败宽限，避免跑满带宽时探针超时误踢正常节点；
+  - 手动单测/全测完全与生产故障转移状态隔离（成功或失败均不改动生产计数与状态）；后台自动切回增加 `90s` 冷却，「最快节点」策略需连续 2 轮胜出且受 `45s` 冷却保护，新装默认 `fail_threshold: 3` / `recover_threshold: 3`；分级后台巡检降低空闲探针负载，并修复慢探测误判系统唤醒的问题。
+- **注意（升级兼容与行为变更）**：
+  - 老用户现有 `config.json` 完整保留（原有的 `remote_dns` 与 `resolve_for_ip_rules` 不会被强行覆盖），升级后可在「设置 → 远端 DNS 与国内外分流解析」按需点击「一键提速关闭」或切换至 5 家极速 UDP 预设（含 OpenDNS）；
+  - `PUT /api/config` 与完整备份导入现严格校验非空核心分段，局部修改请使用各子资源的 `PATCH` 接口；非法 `If-Match` 头会返回 HTTP `400`，版本过期返回 HTTP `409`。
+
 ## v1.14.1 · 2026-12-12 · 状态卡窄版紧凑布局与节点页组内直切出口节点
 
 - **顶部状态卡收窄与紧凑布局优化**：

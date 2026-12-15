@@ -70,20 +70,23 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 
 ---
 
-## 四、IPv6 速拒与增强三模式智能分流（未匹配默认走代理）
+## 四、IPv6 速拒与增强三模式智能分流（支持代理 / 直连兜底）
 
 - **IPv6 快速拒绝（`ipv6_mode: "reject"`，默认开启）**：
   - 在路由 `sniff` 之前，对来自用户代理入站的公网 IPv6 字面量目标立即返回 `reject`（`method: "default", no_drop: true`，避免触发 sing-box 限频后降级为静默 `drop` 造成客户端长超时）；私有/局域网 IPv6 在开启 `bypass_private` 时仍允许直连；
   - 在 DNS 规则最前面仅针对代理入站将 `AAAA` 查询返回空 `NOERROR`（`action: "predefined", rcode: "NOERROR"`），消除客户端等待 IPv6 超时，同时保留默认 DNS 解析器使 IPv6-only 的 AnyTLS 上游服务器依然可以正常引导连接；
   - 直连出站 `direct` 绑定 `ipv4_only` 解析器，路由 `resolve` 同步使用 `ipv4_only`。
 - **精细化 `.srs` 规则集（8 套官方 SagerNet 规则集，参考 `v2ray-rules-dat-enhanced` 优先级）**：
-  - `bypass_cn` 模式自上而下顺序：自定义拦截 → 可选 UDP 443（QUIC）拦截 → 自定义黑名单 → 自定义白名单 → 可选广告拦截（`geosite-category-ads-all`，位于白名单之后以便用户放行误杀）→ `geosite-private` → `geosite-google`（强制代理，优先于 CN 规则避免 google.cn/gvt 等误直连）→ `geosite-cn` + `geosite-tld-cn` + `geosite-apple@cn`（直连）→ `geosite-geolocation-!cn`（直接走代理，跳过不必要的 DNS 预解析）→ 路由 `resolve` → IP 规则（`ip_is_private`、`geoip-cn`）→ 端口默认代理 → 全局兜底 `reject`。
+  - `bypass_cn` 模式自上而下顺序：自定义拦截 → 可选 UDP 443（QUIC）拦截 → 自定义黑名单 → 自定义白名单 → 可选广告拦截（`geosite-category-ads-all`，位于白名单之后以便用户放行误杀）→ `geosite-private` → `geosite-google`（强制代理，优先于 CN 规则避免 google.cn/gvt 等误直连）→ `geosite-cn` + `geosite-tld-cn` + `geosite-apple@cn`（直连）→ `geosite-geolocation-!cn`（直接走代理，跳过不必要的 DNS 预解析）→ 路由 `resolve` → IP 规则（`ip_is_private`、`geoip-cn`）→ 端口兜底出口（默认代理，可选本地直连）→ 全局兜底 `reject`。
+- **未命中流量兜底策略（`routing.final_action`）与安全边界**：
+  - 支持 `proxy`（默认，主流「未知流量走代理」）与 `direct`（兼容传统「默认直连 / 按需代理」习惯，例如配合黑名单模式实现仅黑名单走代理、其余全部直连，或配合绕过大陆实现仅已知海外域名走代理、其余直连）；
+  - **Fail-Closed 边界不变**：未绑定节点的启用端口仍在所有直连规则前被立即 `reject`，全局最终规则仍为无条件 `reject`；在 `bypass_cn` + `final_action: "direct"` 下，若海外核心规则集（`geosite-google` 或 `geosite-geolocation-!cn`）缺失，编译器自动安全退回代理兜底（`FinalDirectFallback`）而不静默直连泄露。
 
-| 模式 | 直连规则 | 代理 / 拦截规则 | 未匹配默认出口 |
+| 模式 | 直连规则 | 代理 / 拦截规则 | 未匹配兜底出口（`final_action`） |
 |---|---|---|---|
-| `bypass_cn`（默认 · 绕过中国大陆） | 自定义白名单 + 局域网/私有地址 + `geosite-private` + `geosite-cn` + `geosite-tld-cn` + `geosite-apple@cn` + `geoip-cn` | 自定义拦截（拒绝）、可选广告/UDP 443 拦截、自定义黑名单、`geosite-google`、`geosite-geolocation-!cn`（强制代理） | 当前端口代理 `pool-<ep>` |
-| `whitelist`（白名单模式） | 仅自定义白名单 + 局域网/私有地址（不绕过中国大陆） | 自定义拦截（拒绝）、可选广告/UDP 443 拦截 | 当前端口代理 `pool-<ep>` |
-| `blacklist`（黑名单模式） | 自定义白名单例外 + 局域网/私有地址 | 自定义拦截（拒绝）、可选广告/UDP 443 拦截；黑名单按 `blacklist_action` 执行代理或拦截 | 当前端口代理 `pool-<ep>` |
+| `bypass_cn`（默认 · 绕过中国大陆） | 自定义白名单 + 局域网/私有地址 + `geosite-private` + `geosite-cn` + `geosite-tld-cn` + `geosite-apple@cn` + `geoip-cn` | 自定义拦截（拒绝）、可选广告/UDP 443 拦截、自定义黑名单、`geosite-google`、`geosite-geolocation-!cn`（强制代理） | 默认走代理 `pool-<ep>`；设为 `direct` 时走本机直连 |
+| `whitelist`（白名单模式） | 仅自定义白名单 + 局域网/私有地址（不绕过中国大陆） | 自定义拦截（拒绝）、可选广告/UDP 443 拦截 | 默认走代理 `pool-<ep>`；设为 `direct` 时全局直连 |
+| `blacklist`（黑名单模式） | 自定义白名单例外 + 局域网/私有地址 | 自定义拦截（拒绝）、可选广告/UDP 443 拦截；黑名单按 `blacklist_action` 执行代理或拦截 | 默认走代理 `pool-<ep>`；设为 `direct` 时按需精准代理 |
 
 ---
 
@@ -93,9 +96,10 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
   - **`direct_proxy`（默认 · 极速直交）**：新装默认 `resolve_for_ip_rules: false`。已知中国大陆、私有与白名单域名走 `dns-direct`，其余海外与未收录域名不经本地 DNS 解析，直接随代理连接交由远端 AnyTLS 节点出口就近解析（0 额外本地 RTT，且零本地域名泄露）。老用户升级保持原配置不破坏，并在界面提供非破坏性一键提速入口。
   - **`cn_whitelist`（国内 IP 白名单加速）**：基于 `sing-box 1.14` `evaluate` + `match_response` + `geoip-cn`（`china_ip_list`）+ `race` + `speculative`，未收录域名由 `dns-direct` 与远端 DNS 并行竞速——命中中国大陆 IP 立即零代理等待返回，命中非大陆或被污染 IP 则无缝采用远端解析结果。
   - **`strict`（严防泄露复查）**：未收录域名优先由远端 DNS 解析，仅当应答落入 `geoip-cn` 时再交由 `dns-direct` 复查获取就近国内 CDN，绝不向国内解析器发送海外域名。
-- **远端 DNS 极速通道与 5 大厂商预设（含 OpenDNS）**：
-  - 远端 DNS 流量已位于加密的 AnyTLS 隧道之内，无需再叠加 TLS-over-TLS：新装默认内置 5 家代理直通 UDP 预设（`Cloudflare 1.1.1.1`、`Google 8.8.8.8`、`Quad9 9.9.9.9`、`AdGuard 94.140.14.14`、`OpenDNS 208.67.222.222`），同时提供 5 家纯 IP 加密 DoH 预设（含 OpenDNS `https://146.112.41.2/dns-query`）及国内直连 DoH 快捷预设（阿里 `https://223.5.5.5/dns-query`、腾讯 `https://1.12.12.12/dns-query`）。
-  - **运行时兜底不覆盖用户配置**：当 `dns-remote` 处于活跃使用态时，后台监控周期巡检当前主 DNS；连续失败后仅在运行时临时切至最快可用备选并通知，**不改写 `config.json` 中用户保存的偏好主选**，主选恢复后自动回切。
+- **远端与直连双池 DNS 冗余、内核逐次容灾与预设目录**：
+  - **远端 DNS 候选池（含 OpenDNS）**：远端 DNS 流量已位于加密的 AnyTLS 隧道之内，无需再叠加 TLS-over-TLS：新装默认内置 5 家代理直通 UDP 预设（`Cloudflare 1.1.1.1`、`Google 8.8.8.8`、`Quad9 9.9.9.9`、`AdGuard 94.140.14.14`、`OpenDNS 208.67.222.222`），同时提供 5 家纯 IP 加密 DoH 预设（含 OpenDNS `https://146.112.41.2/dns-query`）。
+  - **直连 DNS 冗余候选池（`dns.direct_dns_list`）与逐次容灾**：新装默认内置国内与系统默认多候选（`local`、阿里 DoH/UDP、腾讯 DNSPod DoH/UDP），并支持本机直连并发测速与一键优选最快；旧配置升级时**不静默注入外部公共 DNS**，严格保留原有信任边界。当 `auto_failover` 开启且存在备选时，编译器同时生成 `dns-direct` + `dns-direct-backup`，基于 `sing-box 1.14` `evaluate + match_response` 实现单次查询 1.5s 超时/失败即时回退，并在直连出站规则前定向插入 `action: "resolve"` 使普通直连流量同样受益（零影响代理流量）；`geosite-private` 私有域名绝不回退至公网备用 DNS，防止内网主机名泄露；关闭 `auto_failover` 时完全禁用逐次容灾与后台切换。
+  - **运行时兜底不覆盖用户配置**：后台监控周期巡检当前活跃的远端与直连 DNS；连续失败后仅在运行时临时切至最快可用备选并把失效主选移至运行时备用队尾，**不改写 `config.json` 中用户保存的偏好主选**，主选恢复后自动回切。`h3://` 因零依赖不伪装为 TCP `https://` 探测，诚实标注不支持直接测速且不误切走。
 - **DNS 缓存管理（免重启清空 + 实时解析测试）**：
   - 默认启用 **RFC 8767 乐观缓存（8192 条）**；通过 `POST /api/dns/cache/flush` 调用内核 Clash API `POST /cache/dns/flush` 实时免重启清空内存缓存，通过 `POST /api/dns/query` 实测域名解析并保留最近手动查询记录（因上游 sing-box Clash API 不提供全量内存缓存条数与枚举接口，界面与接口如实标注限制而不直接读取运行中的 `cache.db`）。
 - **手动解析（自定义 Hosts）双层生效**：

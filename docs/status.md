@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-15**（v1.15.0：代理提速、国内外分流 DNS、缓存与自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移）。
+> **最后更新：2026-12-15**（线上最新已发布 `v1.15.0`；本地工作区已完成直连 DNS 多候选冗余测速、未命中流量直连兜底、DNS 分流整合至分流页、节点页图标/浮层快切、设置页对齐重构与动效优化，并通过独立评审修复与隔离浏览器视觉验收，待用户确认后提交与发布）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -118,6 +118,39 @@
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
+
+### 2026-12-15 · 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合、节点图标快切与设置页/动效精修（未提交，待确认发布）
+
+- **改动内容（覆盖用户 6 项需求 + Codex 独立评审 16 项全量修复）**：
+  1. **设置页「远端 DNS 候选池」精简与强迫症级对齐**：精简左侧说明文案，移除冗余「+ 添加 OpenDNS」按钮（OpenDNS 已自然内置于候选列表与预设中），将预设切换收拢为与「测速全部 / 优选最快 / 保存参数」严格等高（28px）单行对齐的下拉菜单，顶部提供直达分流页的「分流解析」徽章入口。
+  2. **多厂商直连 DNS 冗余候选池与本机测速优选**：
+     - 新增 `dns.direct_dns_list`、`POST /api/dns/direct/probe`、`POST /api/dns/direct/select-fastest`、CLI `hs-prx dns set --direct-fallbacks` / `hs-prx dns probe|fastest --direct`、`DNSCacheStatus.ActiveDirectBackupDNS` 与 `StatusSnapshot.DirectDNSStatus`；
+     - 新装默认内置多候选（`local`、阿里 DoH/UDP、腾讯 DNSPod DoH/UDP），设置页折叠区提供 DoH/UDP 预设下拉、增删候选、主用切换、直连测速与优选最快；
+     - 开启 `auto_failover` 时编译 `dns-direct-backup` + `sing-box 1.14` `evaluate + match_response` 单次查询 1.5s 即时容灾，并在直连路由规则前定向插入 `action: "resolve"` 使普通直连流量同样享受逐次 DNS 容灾（不影响代理流量），后台定时巡检在运行时临时切换且不覆盖持久化主选。
+  3. **国内外 DNS 分流整合至分流页**：将「国内外 DNS 分流解析（极速直交 / 国内 IP 白名单 / 严防泄露复查）」及老配置「一键提速关闭」横幅整合进分流页，并与「未命中流量兜底」文案动态联动；设置页保留快捷跳转徽章。
+  4. **分流页新增「未命中流量兜底（走代理节点 / 本地直连）」**：
+     - 新增 `routing.final_action`（`proxy` 默认 / `direct`）、CLI `hs-prx routing final <proxy|direct>` 与前端分段切换器；状态页与状态卡同步展示「兜底直连 / 直连兜底」胶囊提示；
+     - 严格守住 Fail-Closed 边界：未绑定节点的启用端口与全局最终兜底仍无条件 `reject`；`bypass_cn` + `final_action=direct` 在海外核心规则集（`geosite-google` / `geosite-geolocation-!cn`）缺失时自动安全降级为代理兜底（`CompiledMeta.FinalDirectFallback`）。
+  5. **节点页组内直切重构为紧凑图标与多端口浮层菜单**：移除节点行内重复的端口号文字，单端口分组改用纯图标按钮一键热切，多端口分组改用带角标数字的图标按钮弹出浮层菜单（展示端口名、当前节点与 `:端口` 胶囊，支持 `ArrowUp`/`ArrowDown`/`Home`/`End`/`Escape`/`Tab` 键盘焦点管理、视口钳制与外部滚动自动关闭）。
+  6. **整体界面与状态卡动效打磨**：统一过渡曲线、Toast 进退场、状态卡入场微动效与 `prefers-reduced-motion` 降级保护；顺手修复了新建样式中的无效 `font: ... inherit` 简写以及分流页长说明截断。
+- **独立代码评审（Codex Astra 6.3 `--sandbox read-only`）与修复汇总**：
+  - 共报告 2 High、8 Medium、6 Low，全部逐条读代码确认并修复、补齐回归测试：
+    - **H1**：`bypass_cn` + `final_action=direct` 缺失海外规则集时安全降级回代理兜底；
+    - **H2**：旧配置升级不含 `direct_dns_list` 时不静默注入外部公共 DNS；关闭 `auto_failover` 时彻底抑制 `dns-direct-backup` 逐次容灾；`geosite-private` 绝不回退泄露至公网备用 DNS；
+    - **M1 / M6 / M7**：远端/直连 `select-fastest`、前端远端/直连 DNS 候选池增删改与 CLI `routing` 命令全部补齐 `If-Match` / 单字段 `PATCH` 并发防覆盖闭环（修复探测前捕获基线修订号与主选防覆盖竞态）；
+    - **M2**：修复 `strict` 模式 `appendDirectDNS` 的 `okRule`/`nxRule` 残留外层 `rule_set: ["geoip-cn"]` 导致误触发第三次解析的问题；
+    - **M3**：为直连域名与 `final_action=direct` 路由前定向补充 `action: "resolve"`，使普通直连 HTTP 请求在主用直连 DNS 挂死时同样无缝回退备用直连 DNS（已用真实 `sing-box 1.14.6` 在 AnyTLS 物理断开时实测通过）；
+    - **M4**：`h3://` 不再伪装成 TCP `https://` 误报健康，零依赖探测诚实返回不支持且后台跳过误切走；
+    - **M5**：DNS 批量探测并发提升至 4 且预填超时结果，消除 16 候选批次超时零值空条目；
+    - **M8**：`validateDNSAddress` 严格对齐编译器校验空主机名、端口范围 `1..65535`、空白字符与凭据段；
+    - **L1–L6**：后端导出真实 `active_direct_backup_dns` 对齐前端「第一兜底」标签；配置提交时裁剪 `dnsStates`/`directDNSStates` 防历史缓存无限增长；统一 `--direct-fallbacks ""` 在线/离线清空行为；修复分流与设置项保存失败后 in-flight 锁释放顺序确保即时回滚控件；修复多端口菜单监听容器、视口钳制与完整键盘焦点管理。
+- **验证情况**：
+  - `node --check internal/ui/static/app.js`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`（14 包 263 项）、`go test -tags desktop -race ./...`（14 包 264 项）、`CGO_ENABLED=0 go build ./...`、`make build`、`make build-desktop` 全部通过；`go.mod` 仍零第三方依赖；
+  - 真实隔离 `sing-box 1.14.6` 端到端测试（`TestIsolatedRealSingboxDirectDNSBackupAndFinalDirect`）通过：3 种分流模式 `sing-box check`、主用直连 DNS 挂死时手动解析与普通直连 HTTP 请求（AnyTLS 物理断开下）经 `dns-direct-backup` 均成功、黑名单流量走真实 AnyTLS、未绑定端口继续 fail-closed 拒绝；
+  - 隔离目录 + 随机端口 + Playwright（Chrome for Testing）真实视觉走查通过：设置页（1120px 宽窗与 840px 窄窗头部四控件严格单行等高对齐、直连 DNS 候选池与缓存/Hosts 卡片完整）、分流页（说明换行无截断、切换直连兜底与 DNS 分流实时联动）、节点页（单端口图标按钮与多端口浮层菜单布局/聚焦正常）、状态卡（356×600 浅色/深色主题与精致「直连兜底」胶囊），全部 0 水平溢出、0 控制台错误与告警。
+- **没做 / 待确认**：
+  - 本轮改动尚未提交 git，也未递增版本号 / 推送 `main` / 发布新 Release（遵循红线 5，待用户确认发布范围与版本号，建议发 `v1.16.0` 或 `v1.15.1`）；
+  - 原生 macOS `NSPopover` 与 Linux GTK 托盘外观未在真实系统 GUI 上手工目视复测。
 
 ### 2026-12-15 · v1.15.0 代理提速、国内外分流 DNS、缓存管理、自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移（Antigravity CLI）
 

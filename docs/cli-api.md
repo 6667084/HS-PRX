@@ -47,15 +47,16 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx port use <端口ID> <节点ID>` | 手动热切端口当前激活节点 |
 | `hs-prx port reorder <端口1,端口2,...>` | 按指定顺序重排代理端口展示与配置顺序 |
 | `hs-prx port rm <端口ID>` | 删除代理端口 |
-| `hs-prx routing get [--json]` | 查看当前分流模式、IPv6 处理策略、广告/QUIC 拦截开关与白名单 / 黑名单 / 拦截规则 |
-| `hs-prx routing mode <bypass_cn\|whitelist\|blacklist>` | 切换分流模式 |
+| `hs-prx routing get [--json]` | 查看当前分流模式、未命中流量兜底策略（`final_action`）、IPv6 处理策略、广告/QUIC 拦截开关与白名单 / 黑名单 / 拦截规则 |
+| `hs-prx routing mode <bypass_cn\|whitelist\|blacklist>` | 切换分流模式（在线直发单字段 `PATCH`） |
+| `hs-prx routing final <proxy\|direct>` | 设置未命中流量兜底策略：`proxy`（默认，走当前端口代理）或 `direct`（本地直连，兼容「默认直连 / 按需代理」习惯；未绑定节点的端口仍拒绝，`bypass_cn` 下缺失海外规则集时自动安全退回代理兜底） |
 | `hs-prx routing ipv6 <reject\|allow>` | 设置 IPv6 流量处理策略：`reject`（默认，公网 IPv6 立即拒连 + AAAA 返回空 NOERROR 避免超时）或 `allow` |
 | `hs-prx routing ads <on\|off>` | 开关广告与追踪域名拦截（`geosite-category-ads-all`，置于用户白名单之后，允许白名单覆盖误杀） |
 | `hs-prx routing udp443 <on\|off>` | 开关 UDP 443（QUIC / HTTP/3）拦截，回落至更稳定的 TCP/TLS 传输 |
-| `hs-prx routing add <whitelist\|blacklist\|block> <规则>` | 添加分流规则 |
-| `hs-prx routing rm <whitelist\|blacklist\|block> <规则>` | 删除分流规则 |
-| `hs-prx dns get\|set [--remote ...] [--fallbacks 列表] [--direct ...] [--strategy prefer_ipv4\|ipv4_only\|prefer_ipv6\|ipv6_only\|""] [--split-mode direct_proxy\|cn_whitelist\|strict] [--hijack true\|false] [--resolve-ip true\|false] [--optimistic true\|false] [--auto-failover true\|false] [--cache-capacity 8192]` | 读写多厂商远端 DNS（默认经代理直通 UDP 含 OpenDNS，支持纯 IP DoH）、国内外分流解析模式、IP 解析策略、DNS 劫持、前置远端解析开关（新装默认关闭提速）、乐观缓存（512–65536）与运行时故障切换配置 |
-| `hs-prx dns probe` / `hs-prx dns fastest` | 经当前代理出口预热多采样测速全部候选远端 DNS，或一键优选切换至最快厂商 |
+| `hs-prx routing add <whitelist\|blacklist\|block> <规则>` | 添加分流规则（在线携带 `If-Match` 局部 `PATCH`） |
+| `hs-prx routing rm <whitelist\|blacklist\|block> <规则>` | 删除分流规则（在线携带 `If-Match` 局部 `PATCH`） |
+| `hs-prx dns get\|set [--remote ...] [--fallbacks 列表] [--direct ...] [--direct-fallbacks 列表] [--strategy prefer_ipv4\|ipv4_only\|prefer_ipv6\|ipv6_only\|""] [--split-mode direct_proxy\|cn_whitelist\|strict] [--hijack true\|false] [--resolve-ip true\|false] [--optimistic true\|false] [--auto-failover true\|false] [--cache-capacity 8192]` | 读写多厂商远端 DNS（默认经代理直通 UDP 含 OpenDNS，支持纯 IP DoH）、多厂商直连 DNS 冗余候选池（`--direct-fallbacks ""` 在线/离线一致清空备用池仅保留主用）、国内外分流解析模式、IP 解析策略、DNS 劫持、前置远端解析开关、乐观缓存（512–65536）与运行时故障切换配置 |
+| `hs-prx dns probe [--direct]` / `hs-prx dns fastest [--direct]` | 经代理出口测速远端 DNS 候选池，或追加 `--direct` 本机直连测速直连 DNS 候选池；`fastest` 一键切换至有效延迟最低的可用厂商 |
 | `hs-prx dns cache [flush]` | 查看 DNS 缓存状态、配置容量、预设目录与最近手动解析记录；追加 `flush` 免重启清空内核内存 DNS 缓存 |
 | `hs-prx dns query <域名> [--type A\|AAAA\|HTTPS\|CNAME\|TXT]` | 通过当前运行内核的 Clash API 实时测试域名解析并返回应答、TTL 与耗时 |
 | `hs-prx dns hosts ls\|set\|rm` | 管理手动解析（自定义 Hosts）：`ls` 查看列表、`set <域名> <IP1,IP2> [--comment 备注] [--enabled true\|false]` 新增或更新、`rm <域名>` 删除 |
@@ -109,7 +110,7 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `GET /api/web/domains` / `PUT /api/web/domains` | 读取或整体替换经 HTTPS 反向代理访问的对外域名（`{"public_hosts":["prx.example.com"]}`） |
 | `POST /api/web/token/rotate` | 轮换 API 令牌并仅返回一次新令牌；只允许本机（命令行等非外部 Web 客户端）调用，浏览器会话会被拒绝 |
 | `PUT /api/web` | 实时开关外部浏览器 Web 管理界面（`{"enabled":true\|false}`；关闭时自动吊销外部浏览器登录会话，不影响原生桌面端与命令行） |
-| `GET /api/status` | 聚合运行快照（含单调递增 `config_revision`、内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、DNS 与 `dns_cache` 缓存状态/预设目录/最近查询记录、窗口配置、更新状态与告警事件）。其中 `stats.live_routes` 是正在传输的「端口 → 出口节点 / 直连」路径；`stats.recent_routes` 是最近一次有流量时使用的路径（`endpoint_id`、`node_id`、`is_direct`、`last_active_at`），流量停止和重启后仍保留（存于数据目录的 `stats.json`），`hs-prx stats reset` 时清空 |
+| `GET /api/status` | 聚合运行快照（含单调递增 `config_revision`、内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、远端与直连 DNS 探测状态 `dns_status`/`direct_dns_status`、`dns_cache` 缓存状态/实际内核第一备用 `active_direct_backup_dns`/预设目录/最近查询记录、窗口配置、更新状态与告警事件）。其中 `stats.live_routes` 是正在传输的「端口 → 出口节点 / 直连」路径；`stats.recent_routes` 是最近一次有流量时使用的路径（`endpoint_id`、`node_id`、`is_direct`、`last_active_at`），流量停止和重启后仍保留（存于数据目录的 `stats.json`），`hs-prx stats reset` 时清空 |
 | `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效）。请求体必须包含至少 2 个核心配置分段，空对象或单字段 JSON 返回 400 且不改动配置 |
 | `GET /api/config/export?scope=all\|nodes&format=json\|uris` | 导出配置备份：`all` 只支持 `json`，会清除 Web 密码哈希、令牌与对外域名；`nodes` 支持 `json` 或 `uris`（`anytls://` 链接列表） |
 | `POST /api/config/import` | 导入备份（`{"scope":"all\|nodes","mode":"merge\|replace","raw":"<文本>"}` 或用 `data` 传 JSON 对象；`scope=all` 仅支持 `replace`），返回导入摘要与脱敏后的配置 |
@@ -133,12 +134,13 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `POST /api/endpoints/batch-delete` | 批量删除代理端口（`{"endpoint_ids":["..."]}`） |
 | `POST /api/endpoints/batch-bind-group` | 批量把端口绑定到分组（`{"endpoint_ids":["..."],"group_id":"..."}`）；`group_id` 不能为空 |
 | `POST /api/endpoints/{id}/select` | 手动热切端口当前活跃节点（`{"node_id":"..."}`） |
-| `GET /api/routing` / `PUT`·`PATCH /api/routing` | 读写分流模式、IPv6 处理策略（`ipv6_mode`）、广告/UDP 443 拦截开关（`block_ads`、`block_udp_443`）与规则列表（支持指针局部合并与 `If-Match` `409` 防覆盖） |
-| `GET /api/dns` / `PUT`·`PATCH /api/dns` | 读写远端 DNS 候选池、国内外分流模式（`split_mode`：`direct_proxy\|cn_whitelist\|strict`）、手动解析（`hosts`）、缓存容量、乐观缓存与运行时自动故障切换配置（支持指针局部合并与 `If-Match` `409` 防覆盖） |
-| `GET /api/dns/cache` / `POST /api/dns/cache/flush` | 查看 DNS 缓存元数据（容量、乐观缓存、最近清空时间与次数、预设目录、最近手动解析记录及上游内核枚举限制说明）或免重启清空内核内存 DNS 缓存 |
+| `GET /api/routing` / `PUT`·`PATCH /api/routing` | 读写分流模式、未命中流量兜底（`final_action`：`proxy\|direct`）、IPv6 处理策略（`ipv6_mode`）、广告/UDP 443 拦截开关（`block_ads`、`block_udp_443`）与规则列表（支持指针局部合并与 `If-Match` `409` 防覆盖） |
+| `GET /api/dns` / `PUT`·`PATCH /api/dns` | 读写远端 DNS 候选池、直连 DNS 冗余候选池（`direct_dns_list`）、国内外分流模式（`split_mode`：`direct_proxy\|cn_whitelist\|strict`）、手动解析（`hosts`）、缓存容量、乐观缓存与运行时自动故障切换配置（支持指针局部合并与 `If-Match` `409` 防覆盖） |
+| `GET /api/dns/cache` / `POST /api/dns/cache/flush` | 查看 DNS 缓存元数据（容量、乐观缓存、远端/直连实际生效与第一备用地址、最近清空时间与次数、预设目录、最近手动解析记录及上游内核枚举限制说明）或免重启清空内核内存 DNS 缓存 |
 | `POST /api/dns/query` | 通过运行内核实时解析指定域名（`{"domain":"example.com","type":"A"}`）并记入最近手动查询历史 |
 | `POST /api/dns/hosts/parse` | 解析并校验标准 `/etc/hosts` 文本（`{"text":"10.0.0.8 api.example # 备注"}`），返回结构化条目供批量导入 |
-| `POST /api/dns/probe` / `POST /api/dns/select-fastest` | 经当前代理出口预热多采样测速全部候选远端 DNS 稳态延迟与抖动（`jitter_ms`），或自动切换至有效延迟最低的可用厂商（当前健康 DNS 与最快候选差距 < 10 ms 时返回 `kept_current: true` 保持不重载） |
+| `POST /api/dns/probe` / `POST /api/dns/select-fastest` | 经当前代理出口预热多采样测速全部候选远端 DNS 稳态延迟与抖动（`jitter_ms`），或自动切换至有效延迟最低的可用厂商（`select-fastest` 支持 `If-Match` `409` 乐观并发校验；差距 < 10 ms 时返回 `kept_current: true` 保持不重载；`h3://` 因零依赖诚实返回不支持直接探测而不误报） |
+| `POST /api/dns/direct/probe` / `POST /api/dns/direct/select-fastest` | 本机直连并发测速全部候选直连 DNS 稳态延迟与抖动，或自动切换至最快可用直连 DNS（`select-fastest` 支持 `If-Match` `409` 乐观并发校验与 10 ms 防抖动阈值） |
 | `GET /api/health-config` / `PUT`·`PATCH /api/health-config` | 读写健康检测与故障转移阈值参数（支持指针局部合并与 `If-Match` `409`） |
 | `GET /api/alerts` / `PUT`·`PATCH /api/alerts` / `POST /api/alerts/test` | 读写告警配置（含 `notify_events` 分类开关；支持指针局部合并与 `If-Match` `409`，外部 Web 会话仅可修改 `webhook_url` 而不可改宿主机通知与分类开关）或触发测试通知/弹窗 |
 | `GET /api/alerts/permission` / `POST /api/alerts/request-permission` | 查询原生系统通知权限状态，或弹出 macOS 授权请求 / 直达系统通知设置 |

@@ -9,9 +9,9 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.15.1 · 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合、节点图标快切与设置页/动效精修**（2026-12-15，发布流水线进行中）；上一版 **v1.15.0**（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.0> |
+| 最新发布 | **v1.15.1 · 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合与界面精修**（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.1>；上一版 v1.15.0（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.0> |
 | 代码中的版本号 | `Makefile` `VERSION ?= 1.15.1`，`internal/app/engine.go` `Version = "1.15.1"` |
-| 最近一次 CI / Release | CI（运行 `49514667405`）与 Release 工作流（运行 `49515464167`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
+| 最近一次 CI / Release | CI（运行 `49544359955`）与 Release 工作流（运行 `49545101395`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
 | Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
 | 容器镜像 | `ghcr.io/6667084/hs-prx:1.15.1` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
@@ -148,8 +148,12 @@
   - `node --check internal/ui/static/app.js`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`（14 包 263 项）、`go test -tags desktop -race ./...`（14 包 264 项）、`CGO_ENABLED=0 go build ./...`、`make build`、`make build-desktop` 全部通过；`go.mod` 仍零第三方依赖；
   - 真实隔离 `sing-box 1.14.6` 端到端测试（`TestIsolatedRealSingboxDirectDNSBackupAndFinalDirect`）通过：3 种分流模式 `sing-box check`、主用直连 DNS 挂死时手动解析与普通直连 HTTP 请求（AnyTLS 物理断开下）经 `dns-direct-backup` 均成功、黑名单流量走真实 AnyTLS、未绑定端口继续 fail-closed 拒绝；
   - 隔离目录 + 随机端口 + Playwright（Chrome for Testing）真实视觉走查通过：设置页（1120px 宽窗与 840px 窄窗头部四控件严格单行等高对齐、直连 DNS 候选池与缓存/Hosts 卡片完整）、分流页（说明换行无截断、切换直连兜底与 DNS 分流实时联动）、节点页（单端口图标按钮与多端口浮层菜单布局/聚焦正常）、状态卡（356×600 浅色/深色主题与精致「直连兜底」胶囊），全部 0 水平溢出、0 控制台错误与告警。
-- **没做 / 待确认**：
-  - 本轮改动尚未提交 git，也未递增版本号 / 推送 `main` / 发布新 Release（遵循红线 5，待用户确认发布范围与版本号，建议发 `v1.16.0` 或 `v1.15.1`）；
+- **发布与校验**：
+  - CI（运行 `49544359955`：`container`、`test-linux`、`test-macos`）与 Release 工作流（运行 `49545101395`：`build-macos`、`build-linux-arm64-desktop`、`build-linux-amd64`、`build-image`、`publish`）全部成功；
+  - 23 个 Release 附件下载后对照 `SHA256SUMS.txt` 全量 `shasum -a 256 -c` 校验通过（22/22 OK）；`compose.yml` 与 `compose.bridge.yml` 均指向 `ghcr.io/6667084/hs-prx:${HS_PRX_VERSION:-1.15.1}`；
+  - `hs-prx-image_1.15.1_linux_arm64.tar.gz` 离线包 `docker load` 成功，核对 `Arch=arm64`、`OS=linux`、`User=65532:65532`、`Entrypoint=[/usr/bin/hs-prx]`、`Cmd=[serve --daemon]` 并已清理；
+  - GitHub Release 标题与正文已改写为简体中文：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.1>。
+- **没做 / 待验证**：
   - 原生 macOS `NSPopover` 与 Linux GTK 托盘外观未在真实系统 GUI 上手工目视复测。
 
 ### 2026-12-15 · v1.15.0 代理提速、国内外分流 DNS、缓存管理、自定义 Hosts、OpenDNS、配置防覆盖与精准故障转移（Antigravity CLI）

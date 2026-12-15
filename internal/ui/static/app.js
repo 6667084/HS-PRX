@@ -98,13 +98,26 @@ let statsReport = null;
 let activeTab = 'ports';
 let focusedEndpointId = '';
 let routingDirty = false;
+const routingDirtyAreas = new Set();
+let routingBaseRev = 0;
+let routingEditSeq = 0;
+let routingInFlight = 0;
+let desktopInFlight = 0;
+let lastKnownConfigRev = 0;
+let statusFetchSeq = 0;
+let modalSessionSeq = 0;
+const dirtyTabs = new Set(['ports', 'nodes', 'stats', 'routing', 'system']);
 // Settings inputs with unsaved edits. Tracked per field so saving one card (e.g. DNS) never
 // overwrites another card's draft (e.g. health-check interval) on the next status push.
 // Each edit gets a sequence number, so a save only clears the edits it actually submitted: typing
 // on while the request is in flight keeps the newer draft.
 const sysDirtyIds = new Map();
+const sysFieldBaseRev = new Map();
+const inFlightSysFields = new Map();
 let sysEditSeq = 0;
+const SYS_FIELDS_UPDATES_MANUAL = ['uMirror'];
 const SYS_FIELDS_UPDATES = ['uMirror', 'coreAutoChk', 'coreIntervalNum', 'rulesAutoChk', 'rulesIntervalNum'];
+const SYS_FIELDS_HEALTH_MANUAL = ['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl'];
 const SYS_FIELDS_HEALTH = ['hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover'];
 const NOTIFY_EVENT_FIELDS = [
   { id: 'aEvFastestChk', key: 'fastest_switch' },
@@ -115,10 +128,45 @@ const NOTIFY_EVENT_FIELDS = [
   { id: 'aEvUpdatesChk', key: 'updates' },
   { id: 'aEvSystemChk', key: 'system' }
 ];
+const SYS_FIELDS_ALERTS_MANUAL = ['aWebhook'];
 const SYS_FIELDS_ALERTS = ['aDesktopChk', 'aCriticalChk', 'aWebhook', ...NOTIFY_EVENT_FIELDS.map(f => f.id)];
+const SYS_FIELDS_DNS_MANUAL = ['dnsDirect', 'dnsStrategy', 'dnsCacheCapNum'];
 const SYS_FIELDS_DNS = ['dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'];
+function currentConfigRev() {
+  return Number((status && status.config_revision) || lastKnownConfigRev || 0);
+}
+function ifMatchHeaders(baseRev) {
+  const rev = Number(baseRev) || 0;
+  return rev > 0 ? { 'If-Match': `"${rev}"` } : null;
+}
+function baseRevForSysFields(ids) {
+  let base = 0;
+  ids.forEach(id => {
+    const r = Number(sysFieldBaseRev.get(id)) || 0;
+    if (r > 0 && (base === 0 || r < base)) base = r;
+  });
+  return base || currentConfigRev();
+}
 function markSysDirty(id) {
+  if (!sysFieldBaseRev.has(id)) {
+    const rev = currentConfigRev();
+    if (rev > 0) sysFieldBaseRev.set(id, rev);
+  }
   sysDirtyIds.set(id, ++sysEditSeq);
+  updateDirtyBadges();
+}
+function isSysFieldProtected(id) {
+  return sysDirtyIds.has(id) || (inFlightSysFields.get(id) || 0) > 0;
+}
+function beginSysInFlight(ids) {
+  ids.forEach(id => inFlightSysFields.set(id, (inFlightSysFields.get(id) || 0) + 1));
+}
+function endSysInFlight(ids) {
+  ids.forEach(id => {
+    const next = (inFlightSysFields.get(id) || 0) - 1;
+    if (next <= 0) inFlightSysFields.delete(id);
+    else inFlightSysFields.set(id, next);
+  });
 }
 // Take right before building a save request; pass to clearSysDirty after it succeeds.
 function sysDirtySnapshot(ids) {
@@ -128,8 +176,29 @@ function sysDirtySnapshot(ids) {
 }
 function clearSysDirty(ids, snap) {
   ids.forEach(id => {
-    if (!snap || sysDirtyIds.get(id) === snap.get(id)) sysDirtyIds.delete(id);
+    if (!snap || sysDirtyIds.get(id) === snap.get(id)) {
+      sysDirtyIds.delete(id);
+      sysFieldBaseRev.delete(id);
+    }
   });
+  updateDirtyBadges();
+}
+function updateDirtyBadges() {
+  const toggleBadge = (badgeId, dirty) => {
+    const el = document.getElementById(badgeId);
+    if (el) el.classList.toggle('hidden', !dirty);
+  };
+  toggleBadge('routingDirtyBadge', routingDirty || routingDirtyAreas.size > 0);
+  toggleBadge('healthDirtyBadge', SYS_FIELDS_HEALTH_MANUAL.some(id => sysDirtyIds.has(id)));
+  toggleBadge('updatesDirtyBadge', SYS_FIELDS_UPDATES_MANUAL.some(id => sysDirtyIds.has(id)));
+  toggleBadge('alertsDirtyBadge', SYS_FIELDS_ALERTS_MANUAL.some(id => sysDirtyIds.has(id)));
+  toggleBadge('dnsDirtyBadge', SYS_FIELDS_DNS_MANUAL.some(id => sysDirtyIds.has(id)));
+}
+function recordConfigRevision(rev) {
+  const n = Number(rev) || 0;
+  if (n > lastKnownConfigRev) {
+    lastKnownConfigRev = n;
+  }
 }
 let toastTimer = null;
 let lastStatsFetchAt = 0;
@@ -493,8 +562,8 @@ function hideAuthGate() {
   if (passInp) passInp.value = '';
 }
 
-async function api(method, path, body, { timeoutMs = 0 } = {}) {
-  const opts = { method, headers: {}, credentials: 'same-origin' };
+async function api(method, path, body, { timeoutMs = 0, headers = null } = {}) {
+  const opts = { method, headers: headers ? { ...headers } : {}, credentials: 'same-origin' };
   let abortTimer = null;
   if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
     const ctrl = new AbortController();
@@ -517,7 +586,14 @@ async function api(method, path, body, { timeoutMs = 0 } = {}) {
     clearTimeout(abortTimer);
   }
   let data = {};
-  try { data = text ? JSON.parse(text) : {}; } catch {}
+  let parseFailed = false;
+  if (text && text.trim()) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      parseFailed = true;
+    }
+  }
   if (resp.status === 401) {
     if (apiWasAuthed && !authGateOpen && !isDesktopClient()) {
       // Session expired: reload so the server serves the neutral sign-in page.
@@ -529,9 +605,28 @@ async function api(method, path, body, { timeoutMs = 0 } = {}) {
     err.status = 401;
     throw err;
   }
-  if (resp.ok) apiWasAuthed = true;
+  if (resp.ok) {
+    apiWasAuthed = true;
+    const hdrRev = Number(resp.headers.get('X-Config-Revision')) || 0;
+    if (hdrRev > 0 && method !== 'GET') {
+      recordConfigRevision(hdrRev);
+    }
+    if (parseFailed) {
+      const err = new Error('服务端返回了无法解析的响应内容');
+      err.status = resp.status;
+      throw err;
+    }
+  }
   if (!resp.ok) {
-    const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+    if (resp.status === 409) {
+      const curRev = Number(data && data.current_revision) || 0;
+      if (curRev > 0) lastKnownConfigRev = curRev;
+      const err = new Error('配置已被其他窗口或命令行修改，已保留当前草稿，请刷新核对后再保存');
+      err.status = 409;
+      err.conflict = true;
+      throw err;
+    }
+    const err = new Error((data && data.error) || `请求失败（HTTP ${resp.status}）`);
     err.status = resp.status;
     throw err;
   }
@@ -1116,18 +1211,31 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
   });
 }
 
-async function selectRoutingMode(mode) {
-  if (!status || !mode || status.routing.mode === mode) return;
-  syncRouteSelectors(mode);
+async function patchRouting(partial, successMsg = t('msg.saved')) {
+  routingInFlight++;
   try {
-    // Saved rules + new mode only; unsaved rule drafts in the routing page stay as they are.
-    await api('PUT', '/api/routing', { ...status.routing, mode });
-    toast(`已切换至「${t('routing.' + mode)}」模式`);
+    const saved = await api('PATCH', '/api/routing', partial);
+    if (status && saved && typeof saved === 'object') {
+      status.routing = saved;
+    }
+    toast(successMsg);
     await refresh();
   } catch (err) {
     toast(err.message);
-    if (status && status.routing) syncRouteSelectors(status.routing.mode);
+    if (status && status.routing) {
+      syncRouteSelectors(status.routing.mode);
+      if (activeTab === 'routing') renderRouting();
+    }
+  } finally {
+    routingInFlight = Math.max(0, routingInFlight - 1);
   }
+}
+
+async function selectRoutingMode(mode) {
+  if (!status || !mode || status.routing.mode === mode) return;
+  syncRouteSelectors(mode);
+  // Surgical PATCH: only updates mode, never overwrites unsaved rule drafts or sibling switches.
+  await patchRouting({ mode }, `已切换至「${t('routing.' + mode)}」模式`);
 }
 
 function syncRouteSelectors(mode) {
@@ -1230,6 +1338,9 @@ function switchTab(tab, focus = '') {
       v.classList.add('view-enter');
     }
   });
+  if (status && dirtyTabs.has(activeTab)) {
+    renderActiveTab();
+  }
   if (activeTab === 'ports') {
     lastFlowSig = '';
     drawFlowLines(true);
@@ -2201,6 +2312,7 @@ function renderDesktopChrome() {
   const prefs = normalizePopoverPrefs(desk);
   const shell = document.getElementById('appShell');
   shell.classList.toggle('hide-status-bar', isDesktopClient() && !!desk.hide_status_bar);
+  if (desktopInFlight > 0) return;
 
   setSwitch(document.getElementById('deskPopoverChk'), !!desk.popover_mode);
   setSwitch(document.getElementById('deskHideDockChk'), !!desk.hide_dock_icon);
@@ -2224,6 +2336,83 @@ function renderDesktopChrome() {
   document.getElementById('deskHideDockChk').disabled = !!desk.hide_menu_bar_icon;
 }
 
+function applyIncomingStatus(next, { allowRevReset = false } = {}) {
+  if (!next || typeof next !== 'object') return false;
+  const rev = Number(next.config_revision) || 0;
+  // Drop stale snapshots from BOTH delayed GETs and delayed SSE frames (backend revisions are monotonic across restarts).
+  if (!allowRevReset && rev > 0 && lastKnownConfigRev > 0 && rev < lastKnownConfigRev) {
+    return false;
+  }
+  if (rev > 0) {
+    lastKnownConfigRev = rev;
+  }
+  status = next;
+  renderAll();
+  return true;
+}
+
+function renderLiveTrafficStrip() {
+  if (!status || IS_POPOVER) return;
+  const hostOffline = isHostOffline(status);
+  const hasCrit = !hostOffline && !!(status.critical_down && status.critical_down.length > 0);
+  const stLive = status.stats || {};
+  const liveFlowingEpCount = (stLive.live_endpoints || []).filter(e => e.flowing).length;
+  const flowLiveDot = document.getElementById('flowLiveDot');
+  if (flowLiveDot) {
+    flowLiveDot.className = 'dot ' + (status.core.running
+      ? (hostOffline ? 'warn' : (hasCrit ? 'down' : (liveFlowingEpCount > 0 ? 'ok pulse-ok' : 'ok')))
+      : '');
+  }
+  const flowLiveSub = document.getElementById('flowLiveSub');
+  if (flowLiveSub) {
+    flowLiveSub.textContent = status.core.running
+      ? (hostOffline
+          ? '等待本机联网'
+          : (liveFlowingEpCount > 0
+              ? `实时传输中 · ↓ ${fmtRate(stLive.down_bps || 0)} · ↑ ${fmtRate(stLive.up_bps || 0)}`
+              : '实时监测 · 空闲待命'))
+      : t('core.stopped');
+  }
+}
+
+function renderActiveTab() {
+  if (!status || IS_POPOVER) return;
+  dirtyTabs.delete(activeTab);
+  if (activeTab === 'ports') {
+    renderPorts();
+  } else if (activeTab === 'nodes') {
+    renderNodes();
+  } else if (activeTab === 'routing') {
+    renderRouting();
+  } else if (activeTab === 'system') {
+    renderSystem();
+    renderAppUpdateCard();
+    renderDNSProviders();
+    renderDNSCache();
+    renderDNSHosts();
+    if (status.notification_permission) renderNotifyPermission(status.notification_permission);
+    renderEvents();
+  } else if (activeTab === 'stats') {
+    refreshStats(false);
+  }
+}
+
+function renderTrafficOnly() {
+  if (!status) return;
+  if (IS_POPOVER) {
+    renderPopover();
+    return;
+  }
+  renderLiveTrafficStrip();
+  if (activeTab === 'ports') {
+    renderPorts();
+  } else if (activeTab === 'stats') {
+    refreshStats(false);
+  } else {
+    dirtyTabs.add('ports');
+  }
+}
+
 function renderAll() {
   if (!status) return;
   document.documentElement.lang = 'zh-CN';
@@ -2245,21 +2434,11 @@ function renderAll() {
     ? (hostOffline ? (status.host_network.reason === 'system_wake' ? '唤醒恢复网络中' : '等待网络连接') : (status.core.version ? `sing-box ${status.core.version}` : t('core.running')))
     : t('core.stopped');
   setSwitch(document.getElementById('corePowerSwitch'), !!status.core.running);
-  syncRouteSelectors(status.routing.mode);
+  if (routingInFlight === 0) {
+    syncRouteSelectors(status.routing.mode);
+  }
 
-  const stLive = status.stats || {};
-  const liveFlowingEpCount = (stLive.live_endpoints || []).filter(e => e.flowing).length;
-  const flowLiveDot = document.getElementById('flowLiveDot');
-  flowLiveDot.className = 'dot ' + (status.core.running
-    ? (hostOffline ? 'warn' : (hasCrit ? 'down' : (liveFlowingEpCount > 0 ? 'ok pulse-ok' : 'ok')))
-    : '');
-  document.getElementById('flowLiveSub').textContent = status.core.running
-    ? (hostOffline
-        ? '等待本机联网'
-        : (liveFlowingEpCount > 0
-            ? `实时传输中 · ↓ ${fmtRate(stLive.down_bps || 0)} · ↑ ${fmtRate(stLive.up_bps || 0)}`
-            : '实时监测 · 空闲待命'))
-    : t('core.stopped');
+  renderLiveTrafficStrip();
 
   const offBar = document.getElementById('offlineBar');
   if (offBar) {
@@ -2297,18 +2476,13 @@ function renderAll() {
     }
   }
 
-  renderPorts();
-  renderNodes();
-  renderRouting();
-  renderSystem();
-  renderAppUpdateCard();
-  renderDNSProviders();
-  if (status.notification_permission) renderNotifyPermission(status.notification_permission);
-  renderEvents();
-
-  if (activeTab === 'stats') {
-    refreshStats(false);
-  }
+  // Lazy per-tab rendering: mark all tabs stale and render only the currently visible tab.
+  dirtyTabs.add('ports');
+  dirtyTabs.add('nodes');
+  dirtyTabs.add('routing');
+  dirtyTabs.add('system');
+  dirtyTabs.add('stats');
+  renderActiveTab();
 }
 
 function flowAccentColor(idx) {
@@ -4489,50 +4663,64 @@ function updateRuleCounts() {
 
 function renderRouting() {
   const rt = status.routing;
-  document.querySelectorAll('#routeModeSeg .seg-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.mode === rt.mode);
-  });
-  document.getElementById('routeModeSub').textContent = t('routing.sub.' + rt.mode);
-  const ipv6Mode = rt.ipv6_mode || 'reject';
-  document.querySelectorAll('#ipv6ModeSeg .seg-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.ipv6 === ipv6Mode);
-  });
-  const ipv6Sub = document.getElementById('ipv6ModeSub');
-  if (ipv6Sub) {
-    ipv6Sub.textContent = ipv6Mode === 'allow'
-      ? '允许 IPv6 流量按当前 DNS 解析策略路由（需本机或上游节点支持 IPv6）'
-      : '立即拒绝公网 IPv6 目标并返回空 AAAA 响应，避免无 IPv6 环境下连接超时（开启局域网直连时保留私有 IPv6）';
+  if (routingInFlight === 0) {
+    document.querySelectorAll('#routeModeSeg .seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.mode === rt.mode);
+    });
+    document.getElementById('routeModeSub').textContent = t('routing.sub.' + rt.mode);
+    const ipv6Mode = rt.ipv6_mode || 'reject';
+    document.querySelectorAll('#ipv6ModeSeg .seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.ipv6 === ipv6Mode);
+    });
+    const ipv6Sub = document.getElementById('ipv6ModeSub');
+    if (ipv6Sub) {
+      ipv6Sub.textContent = ipv6Mode === 'allow'
+        ? '允许 IPv6 流量按当前 DNS 解析策略路由（需本机或上游节点支持 IPv6）'
+        : '立即拒绝公网 IPv6 目标并返回空 AAAA 响应，避免无 IPv6 环境下连接超时（开启局域网直连时保留私有 IPv6）';
+    }
+    setSwitch(document.getElementById('bypassPrivateChk'), !!rt.bypass_private);
+    setSwitch(document.getElementById('blockAdsChk'), !!rt.block_ads);
+    setSwitch(document.getElementById('blockUdp443Chk'), !!rt.block_udp_443);
+
+    const blAct = rt.blacklist_action || 'proxy';
+    document.getElementById('blacklistActionSel').value = blAct;
+    document.querySelectorAll('#blacklistActionSeg .seg-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.bl === blAct);
+    });
+    document.getElementById('blacklistActionWrap').classList.toggle('hidden', rt.mode !== 'blacklist');
   }
-  setSwitch(document.getElementById('bypassPrivateChk'), !!rt.bypass_private);
-  setSwitch(document.getElementById('blockAdsChk'), !!rt.block_ads);
-  setSwitch(document.getElementById('blockUdp443Chk'), !!rt.block_udp_443);
 
-  const blAct = rt.blacklist_action || 'proxy';
-  document.getElementById('blacklistActionSel').value = blAct;
-  document.querySelectorAll('#blacklistActionSeg .seg-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.bl === blAct);
-  });
-  document.getElementById('blacklistActionWrap').classList.toggle('hidden', rt.mode !== 'blacklist');
-
-  // Mode / switches above always follow the saved state (they save immediately, and may change
-  // from the menu-bar card or another window); rule lists keep an unsaved draft untouched.
-  if (!routingDirty) {
+  // Mode / switches above save via PATCH; each rule textarea independently keeps unsaved drafts untouched.
+  if (!routingDirtyAreas.has('whitelistArea')) {
     document.getElementById('whitelistArea').value = (rt.whitelist || []).join('\n');
+  }
+  if (!routingDirtyAreas.has('blacklistArea')) {
     document.getElementById('blacklistArea').value = (rt.blacklist || []).join('\n');
+  }
+  if (!routingDirtyAreas.has('blockArea')) {
     document.getElementById('blockArea').value = (rt.block || []).join('\n');
   }
   updateRuleCounts();
+  updateDirtyBadges();
 
   const loaded = status.core.loaded_rule_sets || [];
   document.getElementById('ruleSetsSummary').textContent = loaded.length ? `已加载 ${loaded.length} 套规则` : '未加载规则集';
 }
 
+const DNS_SPLIT_MODE_DESC = {
+  direct_proxy: '已知中国大陆与私有域名走直连 DNS，海外与未收录域名直接交由远端代理节点解析（速度最快、0 额外本地 RTT，且不向国内泄露海外域名）',
+  cn_whitelist: '未收录域名并行由直连 DNS 与远端 DNS 竞速：若返回属于国内 IP 白名单（geoip-cn / china_ip_list）则零代理等待直接返回，防污染同时保持国内新域名极速解析',
+  strict: '未收录域名先由远端 DNS 解析，仅当结果命中中国大陆 IP（geoip-cn）时再转由直连 DNS 复查获取就近国内 CDN（最严防域名泄露）'
+};
+
 function renderSystem() {
   const setVal = (id, v) => {
-    if (!sysDirtyIds.has(id)) document.getElementById(id).value = v;
+    const el = document.getElementById(id);
+    if (el && !isSysFieldProtected(id)) el.value = v;
   };
   const setSw = (id, v) => {
-    if (!sysDirtyIds.has(id)) setSwitch(document.getElementById(id), v);
+    const el = document.getElementById(id);
+    if (el && !isSysFieldProtected(id)) setSwitch(el, v);
   };
   const uc = status.update_config;
   const us = status.update_state;
@@ -4588,6 +4776,7 @@ function renderSystem() {
   }
 
   const dns = status.dns || {};
+  const splitMode = dns.split_mode || 'direct_proxy';
   setVal('dnsDirect', dns.direct_dns || 'local');
   setVal('dnsStrategy', dns.strategy ?? 'prefer_ipv4');
   setVal('dnsCacheCapNum', dns.cache_capacity || 8192);
@@ -4595,12 +4784,41 @@ function renderSystem() {
   setSw('dnsOptimisticChk', dns.optimistic_cache !== false);
   setSw('dnsHijackChk', !!dns.hijack_dns);
   setSw('dnsResolveIPChk', !!dns.resolve_for_ip_rules);
+
+  if (!isSysFieldProtected('dnsSplitModeSeg')) {
+    document.querySelectorAll('#dnsSplitModeSeg .seg-btn[data-dns-split]').forEach(btn => {
+      const on = btn.dataset.dnsSplit === splitMode;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    const splitSub = document.getElementById('dnsSplitModeSub');
+    if (splitSub) splitSub.textContent = DNS_SPLIT_MODE_DESC[splitMode] || DNS_SPLIT_MODE_DESC.direct_proxy;
+  }
+
+  // Non-destructive speedup tip for existing users upgrading with resolve_for_ip_rules=true.
+  const legacyBanner = document.getElementById('dnsLegacySpeedupBanner');
+  if (legacyBanner) {
+    const showLegacy = splitMode === 'direct_proxy' && !!dns.resolve_for_ip_rules;
+    legacyBanner.classList.toggle('hidden', !showLegacy);
+  }
+
+  const directChips = document.getElementById('dnsDirectPresets');
+  if (directChips) {
+    const presets = getDNSPresetCatalog().direct;
+    const curDirect = (dns.direct_dns || 'local').trim();
+    directChips.innerHTML = `<span class="small muted">直连快捷：</span>` + presets.map(p => {
+      const isCur = p.address === curDirect;
+      return `<button type="button" class="chip-btn ${isCur ? 'is-active' : ''}" data-direct-dns="${esc(p.address)}" title="${esc(p.address)}">${esc(p.label || p.provider)}</button>`;
+    }).join('');
+  }
+
   const dnsAdvBadge = document.getElementById('dnsAdvSummaryBadge');
   if (dnsAdvBadge) {
-    const stratLabels = { prefer_ipv4: '优先 IPv4', ipv4_only: '仅 IPv4', prefer_ipv6: '优先 IPv6', '': '自动' };
+    const stratLabels = { prefer_ipv4: '优先 IPv4', ipv4_only: '仅 IPv4', prefer_ipv6: '优先 IPv6', ipv6_only: '仅 IPv6', '': '自动' };
     const parts = [stratLabels[dns.strategy ?? 'prefer_ipv4'] || '自动'];
     if (dns.optimistic_cache !== false) parts.push('乐观缓存');
-    if (dns.auto_failover !== false) parts.push('自动切备');
+    if (dns.resolve_for_ip_rules) parts.push('前置远端解析');
+    else parts.push('直交远端');
     dnsAdvBadge.textContent = parts.join(' · ');
   }
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.deployment_label || buildModeLabel(status.build_mode)}`;
@@ -4613,6 +4831,7 @@ function renderSystem() {
   if (nodesBadge) {
     nodesBadge.textContent = `${(status.groups || []).length} 分组 · ${(status.nodes || []).length} 节点`;
   }
+  updateDirtyBadges();
 }
 
 async function fetchAppUpdateInfo() {
@@ -4735,32 +4954,130 @@ function renderAppUpdateCard() {
   }
 }
 
-const DEFAULT_REMOTE_DNS_PRESETS = [
-  'https://1.1.1.1/dns-query',
-  'https://8.8.8.8/dns-query',
-  'https://9.9.9.9/dns-query',
-  'https://94.140.14.14/dns-query'
-];
+const FALLBACK_DNS_PRESETS = {
+  remote_udp: [
+    { address: '1.1.1.1', provider: 'Cloudflare', label: 'Cloudflare UDP' },
+    { address: '8.8.8.8', provider: 'Google', label: 'Google UDP' },
+    { address: '9.9.9.9', provider: 'Quad9', label: 'Quad9 UDP' },
+    { address: '94.140.14.14', provider: 'AdGuard', label: 'AdGuard UDP' },
+    { address: '208.67.222.222', provider: 'OpenDNS', label: 'OpenDNS UDP' }
+  ],
+  remote_doh: [
+    { address: 'https://1.1.1.1/dns-query', provider: 'Cloudflare', label: 'Cloudflare DoH' },
+    { address: 'https://8.8.8.8/dns-query', provider: 'Google', label: 'Google DoH' },
+    { address: 'https://9.9.9.9/dns-query', provider: 'Quad9', label: 'Quad9 DoH' },
+    { address: 'https://94.140.14.14/dns-query', provider: 'AdGuard', label: 'AdGuard DoH' },
+    { address: 'https://146.112.41.2/dns-query', provider: 'OpenDNS', label: 'OpenDNS DoH' }
+  ],
+  direct: [
+    { address: 'local', provider: '系统默认 DNS', label: '系统默认' },
+    { address: 'https://223.5.5.5/dns-query', provider: '阿里 DNS', label: '阿里 DoH' },
+    { address: 'https://1.12.12.12/dns-query', provider: '腾讯 DNSPod', label: '腾讯 DoH' },
+    { address: '223.5.5.5', provider: '阿里 DNS', label: '阿里 UDP' },
+    { address: '119.29.29.29', provider: '腾讯 DNSPod', label: '腾讯 UDP' }
+  ]
+};
+
+function getDNSPresetCatalog() {
+  const srv = status && status.dns_cache && status.dns_cache.presets;
+  return {
+    remote_udp: (srv && Array.isArray(srv.remote_udp) && srv.remote_udp.length) ? srv.remote_udp : FALLBACK_DNS_PRESETS.remote_udp,
+    remote_doh: (srv && Array.isArray(srv.remote_doh) && srv.remote_doh.length) ? srv.remote_doh : FALLBACK_DNS_PRESETS.remote_doh,
+    direct: (srv && Array.isArray(srv.direct) && srv.direct.length) ? srv.direct : FALLBACK_DNS_PRESETS.direct
+  };
+}
+
+function extractDNSHostClient(addr) {
+  const s = String(addr || '').trim();
+  if (!s) return '';
+  if (s.toLowerCase() === 'local') return 'local';
+  if (!s.includes('://')) {
+    return s.replace(/^\[|\]$/g, '').split(':')[0].toLowerCase();
+  }
+  try {
+    return new URL(s).hostname.replace(/\.$/, '').toLowerCase();
+  } catch {
+    return s.toLowerCase();
+  }
+}
 
 function guessDNSProviderName(addr) {
-  const low = String(addr || '').toLowerCase();
-  if (low.includes('1.1.1.1') || low.includes('1.0.0.1') || low.includes('cloudflare')) return 'Cloudflare';
-  if (low.includes('8.8.8.8') || low.includes('8.8.4.4') || low.includes('dns.google')) return 'Google';
-  if (low.includes('9.9.9.9') || low.includes('149.112.112.112') || low.includes('quad9')) return 'Quad9';
-  if (low.includes('94.140.14.14') || low.includes('94.140.15.15') || low.includes('adguard')) return 'AdGuard';
-  if (low.includes('208.67.222.222') || low.includes('opendns')) return 'OpenDNS';
-  if (low.includes('nextdns')) return 'NextDNS';
+  const host = extractDNSHostClient(addr);
+  const exact = {
+    'local': '系统默认 DNS',
+    '1.1.1.1': 'Cloudflare',
+    '1.0.0.1': 'Cloudflare',
+    'cloudflare-dns.com': 'Cloudflare',
+    'one.one.one.one': 'Cloudflare',
+    '8.8.8.8': 'Google',
+    '8.8.4.4': 'Google',
+    'dns.google': 'Google',
+    '9.9.9.9': 'Quad9',
+    '149.112.112.112': 'Quad9',
+    'dns.quad9.net': 'Quad9',
+    '94.140.14.14': 'AdGuard',
+    '94.140.15.15': 'AdGuard',
+    'dns.adguard-dns.com': 'AdGuard',
+    'dns.adguard.com': 'AdGuard',
+    '146.112.41.2': 'OpenDNS',
+    '146.112.41.3': 'OpenDNS',
+    '208.67.222.222': 'OpenDNS',
+    '208.67.220.220': 'OpenDNS',
+    'doh.opendns.com': 'OpenDNS',
+    'dns.opendns.com': 'OpenDNS',
+    '223.5.5.5': '阿里 DNS',
+    '223.6.6.6': '阿里 DNS',
+    'dns.alidns.com': '阿里 DNS',
+    '1.12.12.12': '腾讯 DNSPod',
+    '120.53.53.53': '腾讯 DNSPod',
+    '119.29.29.29': '腾讯 DNSPod',
+    'doh.pub': '腾讯 DNSPod'
+  };
+  if (exact[host]) return exact[host];
+  if (host.includes('cloudflare')) return 'Cloudflare';
+  if (host.includes('dns.google')) return 'Google';
+  if (host.includes('quad9')) return 'Quad9';
+  if (host.includes('adguard')) return 'AdGuard';
+  if (host.includes('opendns') || host.includes('umbrella')) return 'OpenDNS';
+  if (host.includes('nextdns')) return 'NextDNS';
+  if (host.includes('alidns')) return '阿里 DNS';
+  if (host.includes('dnspod') || host.includes('doh.pub')) return '腾讯 DNSPod';
   return '自定义 DNS';
+}
+
+function dnsProtocolBadge(addr) {
+  const s = String(addr || '').trim().toLowerCase();
+  if (s.startsWith('https://')) return '<span class="pill-badge mono">DoH</span>';
+  if (s.startsWith('h3://')) return '<span class="pill-badge mono">DoH3</span>';
+  if (s.startsWith('tls://')) return '<span class="pill-badge mono">DoT</span>';
+  if (s.startsWith('quic://')) return '<span class="pill-badge mono">DoQ</span>';
+  if (s.startsWith('tcp://')) return '<span class="pill-badge mono">TCP</span>';
+  return '<span class="pill-badge ok mono">代理直通 UDP</span>';
 }
 
 function renderDNSProviders() {
   const wrap = document.getElementById('dnsProvidersList');
   if (!wrap || !status) return;
   const dns = status.dns || {};
-  const activeAddr = dns.remote_dns || DEFAULT_REMOTE_DNS_PRESETS[0];
+  const cache = status.dns_cache || {};
+  const preferredAddr = dns.remote_dns || FALLBACK_DNS_PRESETS.remote_udp[0].address;
+  const activeAddr = cache.active_remote_dns || preferredAddr;
+  const isFailover = !!(cache.runtime_failover && activeAddr && activeAddr !== preferredAddr);
+
+  const foBanner = document.getElementById('dnsRuntimeFailoverBanner');
+  const foSub = document.getElementById('dnsRuntimeFailoverSub');
+  if (foBanner && foSub) {
+    if (isFailover) {
+      foBanner.classList.remove('hidden');
+      foSub.textContent = `主选 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}）暂时异常，当前运行时已临时切至 ${guessDNSProviderName(activeAddr)}（${activeAddr}），未改写您的持久化配置，主选恢复后自动回切。`;
+    } else {
+      foBanner.classList.add('hidden');
+    }
+  }
+
   let rows = Array.isArray(status.dns_status) && status.dns_status.length ? status.dns_status : null;
   if (!rows) {
-    const list = (Array.isArray(dns.remote_dns_list) && dns.remote_dns_list.length) ? dns.remote_dns_list : [activeAddr];
+    const list = (Array.isArray(dns.remote_dns_list) && dns.remote_dns_list.length) ? dns.remote_dns_list : [preferredAddr];
     rows = list.map(addr => ({
       address: addr,
       provider: guessDNSProviderName(addr),
@@ -4772,6 +5089,7 @@ function renderDNSProviders() {
 
   wrap.innerHTML = rows.map(srv => {
     const isActive = !!srv.active || srv.address === activeAddr;
+    const isPreferred = srv.address === preferredAddr;
     const isDown = srv.status === 'down';
     const isHealthy = srv.status === 'healthy';
     const dCls = isDown ? 'down' : (isHealthy ? 'ok' : '');
@@ -4785,20 +5103,120 @@ function renderDNSProviders() {
       latCls = 'down';
     }
     const canRemove = rows.length > 1;
+    let stateTag = '';
+    if (isActive && isFailover) {
+      stateTag = '<span class="pill-badge warn">临时兜底中</span>';
+    } else if (isActive) {
+      stateTag = '<span class="pill-badge ok">当前生效</span>';
+    } else if (isPreferred && isFailover) {
+      stateTag = '<span class="pill-badge">用户主选</span>';
+    }
     return `
       <div class="dns-row ${isActive ? 'is-active' : ''}">
         <div class="dns-row-main">
           <span class="dot ${dCls}"></span>
           <span class="dns-vendor">${esc(srv.provider || guessDNSProviderName(srv.address))}</span>
+          ${dnsProtocolBadge(srv.address)}
           <span class="dns-url mono" title="${esc(srv.address)}">${esc(srv.address)}</span>
-          ${isActive ? '<span class="pill-badge ok">当前生效</span>' : ''}
+          ${stateTag}
         </div>
         <div class="dns-row-right">
           <span class="lat-pill mono ${latCls}" title="${esc('经代理出口预热多采样稳态 DNS 解析耗时' + (srv.jitter_ms > 0 ? '（抖动 ±' + srv.jitter_ms + 'ms）' : ''))}">${esc(latText)}</span>
-          ${isActive ? '' : `<button type="button" class="ghost-text" data-dns-select="${esc(srv.address)}">设为主用</button>`}
+          ${isPreferred ? '' : `<button type="button" class="ghost-text" data-dns-select="${esc(srv.address)}">设为主用</button>`}
           ${canRemove ? `<button type="button" class="ghost-text danger" data-dns-remove="${esc(srv.address)}">移除</button>` : ''}
         </div>
       </div>`;
+  }).join('');
+}
+
+function renderDNSCache() {
+  if (!status) return;
+  const cache = status.dns_cache || {};
+  const dns = status.dns || {};
+  const capBadge = document.getElementById('dnsCacheCapBadge');
+  const optBadge = document.getElementById('dnsCacheOptBadge');
+  const flushBadge = document.getElementById('dnsCacheFlushBadge');
+  const scopeNote = document.getElementById('dnsCacheScopeNote');
+  const enumNote = document.getElementById('dnsCacheEnumNote');
+  const tbody = document.getElementById('dnsRecentQueriesBody');
+
+  if (capBadge) capBadge.textContent = `容量 ${cache.capacity || dns.cache_capacity || 8192} 条`;
+  if (optBadge) {
+    const opt = cache.optimistic_cache !== undefined ? !!cache.optimistic_cache : (dns.optimistic_cache !== false);
+    optBadge.textContent = opt ? '乐观缓存已开启' : '标准缓存';
+    optBadge.className = 'pill-badge' + (opt ? ' ok' : '');
+  }
+  if (flushBadge) {
+    const cnt = Number(cache.flush_count) || 0;
+    const rel = fmtRelativeTime(cache.last_flushed_at);
+    flushBadge.textContent = cnt > 0 ? `已清空 ${cnt} 次 · ${rel || fmtTime(cache.last_flushed_at)}` : '未手动清空';
+  }
+  if (scopeNote && cache.cache_scope_note) scopeNote.textContent = cache.cache_scope_note;
+  if (enumNote && cache.enumeration_note) enumNote.textContent = cache.enumeration_note;
+
+  if (!tbody) return;
+  const rows = Array.isArray(cache.recent_queries) ? cache.recent_queries : [];
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="table-empty">暂无手动解析记录，可在上方输入域名实时测试内核解析</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map(rec => {
+    const answers = Array.isArray(rec.answers) ? rec.answers : [];
+    let ansHtml = '';
+    let ttlText = '—';
+    if (rec.error) {
+      ansHtml = `<span class="dns-ans-err">${esc(rec.error)}</span>`;
+    } else if (answers.length) {
+      ansHtml = `<div class="dns-ans-list">${answers.map(a => `<span class="dns-ip-pill mono">${esc(a.data)}</span>`).join('')}</div>`;
+      const ttls = answers.map(a => Number(a.TTL ?? a.ttl)).filter(n => Number.isFinite(n) && n >= 0);
+      if (ttls.length) ttlText = `${Math.min(...ttls)}s`;
+    } else {
+      ansHtml = `<span class="muted">无记录（状态码 ${rec.status ?? 0}）</span>`;
+    }
+    const latText = rec.latency_ms > 0 ? `${rec.latency_ms} ms` : '—';
+    return `
+      <tr>
+        <td data-label="域名" class="mono">${esc(rec.domain)}</td>
+        <td data-label="类型"><span class="pill-badge mono">${esc(rec.type || 'A')}</span></td>
+        <td data-label="解析结果">${ansHtml}</td>
+        <td data-label="TTL" class="mono muted">${esc(ttlText)}</td>
+        <td data-label="耗时" class="mono">${esc(latText)}</td>
+        <td data-label="时间" class="mono muted">${esc(fmtTime(rec.queried_at))}</td>
+      </tr>`;
+  }).join('');
+}
+
+function renderDNSHosts() {
+  if (!status) return;
+  const hosts = (status.dns && Array.isArray(status.dns.hosts)) ? status.dns.hosts : [];
+  const badge = document.getElementById('dnsHostsCountBadge');
+  if (badge) badge.textContent = `${hosts.length} 条`;
+  const tbody = document.getElementById('dnsHostsList');
+  if (!tbody) return;
+  if (!hosts.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="table-empty">暂无手动解析条目，可在上方添加或批量导入标准 Hosts</td></tr>';
+    return;
+  }
+  tbody.innerHTML = hosts.map(h => {
+    const ips = Array.isArray(h.addresses) ? h.addresses : [];
+    return `
+      <tr class="${h.enabled ? '' : 'is-disabled-row'}">
+        <td data-label="域名" class="mono">${esc(h.domain)}</td>
+        <td data-label="映射 IP"><div class="dns-ans-list">${ips.map(ip => `<span class="dns-ip-pill mono">${esc(ip)}</span>`).join('')}</div></td>
+        <td data-label="备注" class="muted">${esc(h.comment || '—')}</td>
+        <td data-label="启用">
+          <label class="switch" title="启用或停用该 Hosts 条目">
+            <input type="checkbox" data-host-toggle="${esc(h.domain)}" ${h.enabled ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </td>
+        <td data-label="操作">
+          <div class="row-actions">
+            <button type="button" class="ghost-text" data-host-edit="${esc(h.domain)}">编辑</button>
+            <button type="button" class="ghost-text danger" data-host-del="${esc(h.domain)}">删除</button>
+          </div>
+        </td>
+      </tr>`;
   }).join('');
 }
 
@@ -4938,17 +5356,21 @@ function renderEvents() {
   }).join('');
 }
 
-async function refresh() {
-  status = await api('GET', '/api/status');
-  renderAll();
+async function refresh({ allowRevReset = false } = {}) {
+  const mySeq = ++statusFetchSeq;
+  const next = await api('GET', '/api/status');
+  if (mySeq < statusFetchSeq) return;
+  applyIncomingStatus(next, { allowRevReset });
 }
 
 function openModal(title, html) {
+  modalSessionSeq++;
   document.getElementById('modalTitle').textContent = title;
   document.getElementById('modalBody').innerHTML = html;
   document.getElementById('modalBackdrop').classList.remove('hidden');
 }
 function closeModal() {
+  modalSessionSeq++;
   document.getElementById('modalBackdrop').classList.add('hidden');
 }
 
@@ -5568,7 +5990,7 @@ function showGroupModal(group) {
       const wantEnableAfter = isDesktopClient() && chosenStrategy === 'fastest' && fastNotifyChk && fastNotifyChk.checked && !initialFastestNotify;
       // Apply mute BEFORE switching group strategy so immediate EvaluateNow never fires an unwanted alert.
       if (wantMuteFirst) {
-        await api('PUT', '/api/alerts', {
+        await api('PATCH', '/api/alerts', {
           notify_events: { fastest_switch: false }
         });
       }
@@ -5578,7 +6000,7 @@ function showGroupModal(group) {
         await api('POST', '/api/groups', { name, strategy: chosenStrategy, node_ids: ordered });
       }
       if (wantEnableAfter) {
-        await api('PUT', '/api/alerts', {
+        await api('PATCH', '/api/alerts', {
           notify_events: { fastest_switch: true }
         });
       }
@@ -5643,11 +6065,25 @@ function showEndpointModal(ep) {
     enabled: true
   };
 
-  const initialSelectedGroup = (data.group_id && groups.some(g => g.id === data.group_id))
-    ? data.group_id
-    : defaultGid;
+  const hasCustomQueue = isEdit && !data.group_id && Array.isArray(data.node_ids) && data.node_ids.length > 0;
+  const initialSelectedGroup = hasCustomQueue
+    ? '__custom__'
+    : ((data.group_id && groups.some(g => g.id === data.group_id)) ? data.group_id : defaultGid);
 
-  const groupOptionsHtml = groups.length ? groups.map(g => {
+  const customQueueOptionHtml = hasCustomQueue ? `
+      <label class="ep-group-option ${initialSelectedGroup === '__custom__' ? 'is-selected' : ''}" data-ep-group-opt="__custom__">
+        <div class="ep-group-option-head">
+          <span class="ep-group-option-title">
+            <input type="radio" name="group_id" value="__custom__" ${initialSelectedGroup === '__custom__' ? 'checked' : ''} />
+            <span>保留当前自定义节点队列</span>
+            <span class="pill-badge ok">自定义</span>
+          </span>
+          <span class="pill-badge mono">${data.node_ids.length} 节点</span>
+        </div>
+        <div class="ep-group-preview"><span class="small muted">保留现有跨分组/子集显式节点顺序，避免被默认分组覆盖</span></div>
+      </label>` : '';
+
+  const groupOptionsHtml = customQueueOptionHtml + (groups.length ? groups.map(g => {
     const members = nodes.filter(nr => nr.node.group_id === g.id);
     const isSel = initialSelectedGroup === g.id;
     const isFastest = g.strategy === 'fastest';
@@ -5671,7 +6107,7 @@ function showEndpointModal(ep) {
         </div>
         <div class="ep-group-preview">${previewHtml}</div>
       </label>`;
-  }).join('') : `<div class="empty" style="padding:16px;">暂无节点分组，请先前往「节点」页点击「+ 新建分组」</div>`;
+  }).join('') : (hasCustomQueue ? '' : `<div class="empty" style="padding:16px;">暂无节点分组，请先前往「节点」页点击「+ 新建分组」</div>`));
 
   const allEps = status.endpoints || [];
   const origEpOrder = allEps.map(x => x.endpoint.id);
@@ -5806,6 +6242,7 @@ function showEndpointModal(ep) {
       return;
     }
 
+    const keepCustomQueue = hasCustomQueue && chosenGroupID === '__custom__';
     const payload = {
       name: fd.get('name').trim(),
       protocol: fd.get('protocol'),
@@ -5817,8 +6254,8 @@ function showEndpointModal(ep) {
         username: (fd.get('auth_user') || '').trim(),
         password: fd.get('auth_pass') || ''
       },
-      group_id: chosenGroupID,
-      node_ids: []
+      group_id: keepCustomQueue ? '' : chosenGroupID,
+      node_ids: keepCustomQueue ? [...data.node_ids] : []
     };
     try {
       if (isEdit) {
@@ -6180,12 +6617,13 @@ async function saveDesktopConfig(partial, opts = {}) {
     payload.hide_dock_icon = false;
     payload.popover_mode = false;
   }
+  desktopInFlight++;
   if (status && status.desktop) {
     status.desktop = { ...status.desktop, ...payload };
     if (IS_POPOVER) applyPopoverLayout(normalizePopoverPrefs(status.desktop));
   }
   try {
-    await api('PUT', '/api/desktop', payload);
+    await api('PATCH', '/api/desktop', payload);
     await refresh();
     if (!opts.silentToast) {
       toast(opts.toastMsg || '窗口与状态栏设置已生效');
@@ -6193,6 +6631,9 @@ async function saveDesktopConfig(partial, opts = {}) {
   } catch (err) {
     toast(err.message);
     await refresh();
+  } finally {
+    desktopInFlight = Math.max(0, desktopInFlight - 1);
+    if (!IS_POPOVER && status) renderDesktopChrome();
   }
 }
 
@@ -7292,136 +7733,253 @@ document.getElementById('nodesList').addEventListener('change', async e => {
   await switchEndpointNodeFromNodesPage(epId, switchSel.dataset.nodeSwitchSelect, switchSel);
 });
 
-// 分流设置交互
+// 分流设置交互（所有开关与模式按钮均按单字段 PATCH，不提交未保存的规则草稿）
 document.getElementById('routeModeSeg').addEventListener('click', async e => {
-  const btn = e.target.closest('.seg-btn');
+  const btn = e.target.closest('.seg-btn[data-mode]');
   if (!btn) return;
+  const mode = btn.dataset.mode;
   document.querySelectorAll('#routeModeSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
-  document.getElementById('routeModeSub').textContent = t('routing.sub.' + btn.dataset.mode);
-  document.getElementById('blacklistActionWrap').classList.toggle('hidden', btn.dataset.mode !== 'blacklist');
-  await saveRouting();
+  document.getElementById('routeModeSub').textContent = t('routing.sub.' + mode);
+  document.getElementById('blacklistActionWrap').classList.toggle('hidden', mode !== 'blacklist');
+  syncRouteSelectors(mode);
+  await patchRouting({ mode }, `已切换至「${t('routing.' + mode)}」模式`);
 });
 
 document.getElementById('blacklistActionSeg').addEventListener('click', async e => {
-  const btn = e.target.closest('.seg-btn');
+  const btn = e.target.closest('.seg-btn[data-bl]');
   if (!btn) return;
-  document.getElementById('blacklistActionSel').value = btn.dataset.bl;
+  const action = btn.dataset.bl;
+  document.getElementById('blacklistActionSel').value = action;
   document.querySelectorAll('#blacklistActionSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
-  await saveRouting();
+  await patchRouting({ blacklist_action: action });
 });
 
 ['whitelistArea', 'blacklistArea', 'blockArea'].forEach(id => {
   document.getElementById(id).addEventListener('input', () => {
+    if (routingDirtyAreas.size === 0) {
+      routingBaseRev = currentConfigRev();
+    }
     routingDirty = true;
+    routingDirtyAreas.add(id);
+    routingEditSeq++;
     updateRuleCounts();
+    updateDirtyBadges();
   });
 });
 document.getElementById('ipv6ModeSeg')?.addEventListener('click', async e => {
   const btn = e.target.closest('.seg-btn[data-ipv6]');
   if (!btn) return;
+  const ipv6Mode = btn.dataset.ipv6;
   document.querySelectorAll('#ipv6ModeSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
-  await saveRouting();
+  await patchRouting({ ipv6_mode: ipv6Mode });
 });
-document.getElementById('bypassPrivateChk').addEventListener('change', saveRouting);
-document.getElementById('blockAdsChk')?.addEventListener('change', saveRouting);
-document.getElementById('blockUdp443Chk')?.addEventListener('change', saveRouting);
-document.getElementById('saveRoutingBtn').addEventListener('click', saveRouting);
+document.getElementById('bypassPrivateChk').addEventListener('change', e => {
+  patchRouting({ bypass_private: !!e.target.checked });
+});
+document.getElementById('blockAdsChk')?.addEventListener('change', e => {
+  patchRouting({ block_ads: !!e.target.checked });
+});
+document.getElementById('blockUdp443Chk')?.addEventListener('change', e => {
+  patchRouting({ block_udp_443: !!e.target.checked });
+});
+document.getElementById('saveRoutingBtn').addEventListener('click', saveRoutingRules);
 
-async function saveRouting() {
-  const modeBtn = document.querySelector('#routeModeSeg .seg-btn.active');
-  const ipv6Btn = document.querySelector('#ipv6ModeSeg .seg-btn.active');
+async function saveRoutingRules() {
+  const editSeqSnap = routingEditSeq;
   const splitLines = id => document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean);
+  const payload = {};
+  const dirtyList = routingDirtyAreas.size > 0
+    ? Array.from(routingDirtyAreas)
+    : ['whitelistArea', 'blacklistArea', 'blockArea'];
+  if (dirtyList.includes('whitelistArea')) payload.whitelist = splitLines('whitelistArea');
+  if (dirtyList.includes('blacklistArea')) payload.blacklist = splitLines('blacklistArea');
+  if (dirtyList.includes('blockArea')) payload.block = splitLines('blockArea');
+  const expectedRev = routingBaseRev || currentConfigRev();
+  routingInFlight++;
   try {
-    await api('PUT', '/api/routing', {
-      mode: modeBtn ? modeBtn.dataset.mode : 'bypass_cn',
-      ipv6_mode: ipv6Btn ? ipv6Btn.dataset.ipv6 : 'reject',
-      bypass_private: document.getElementById('bypassPrivateChk').checked,
-      block_ads: !!document.getElementById('blockAdsChk')?.checked,
-      block_udp_443: !!document.getElementById('blockUdp443Chk')?.checked,
-      blacklist_action: document.getElementById('blacklistActionSel').value,
-      whitelist: splitLines('whitelistArea'),
-      blacklist: splitLines('blacklistArea'),
-      block: splitLines('blockArea')
-    });
-    routingDirty = false;
-    toast(t('msg.saved'));
+    const saved = await api('PATCH', '/api/routing', payload, { headers: ifMatchHeaders(expectedRev) });
+    if (status && saved && typeof saved === 'object') status.routing = saved;
+    if (routingEditSeq === editSeqSnap) {
+      routingDirty = false;
+      routingDirtyAreas.clear();
+      routingBaseRev = 0;
+      updateDirtyBadges();
+    }
+    toast('分流规则已保存');
     await refresh();
   } catch (err) {
     toast(err.message);
+    if (err && err.conflict) {
+      await refresh({ allowRevReset: true });
+    }
+  } finally {
+    routingInFlight = Math.max(0, routingInFlight - 1);
   }
 }
 
-// 内核与规则独立自动更新设置
-async function saveUpdatesConfig() {
-  const snap = sysDirtySnapshot(SYS_FIELDS_UPDATES);
-  const next = {
-    ...status.update_config,
-    core_auto_update: document.getElementById('coreAutoChk').checked,
-    core_interval_hours: Number(document.getElementById('coreIntervalNum').value) || 24,
-    rules_auto_update: document.getElementById('rulesAutoChk').checked,
-    rules_interval_hours: Number(document.getElementById('rulesIntervalNum').value) || 24,
-    github_mirror: document.getElementById('uMirror').value.trim()
-  };
-  await api('PUT', '/api/updates', next);
-  clearSysDirty(SYS_FIELDS_UPDATES, snap);
-  toast(t('msg.saved'));
-  await refresh();
+// 内核与规则独立自动更新设置（按单字段 PATCH，不互相覆盖未保存的镜像草稿）
+async function patchUpdatesFields(fieldIds, payload, successMsg = t('msg.saved'), useIfMatch = false) {
+  const snap = sysDirtySnapshot(fieldIds);
+  const expectedRev = useIfMatch ? baseRevForSysFields(fieldIds) : 0;
+  beginSysInFlight(fieldIds);
+  try {
+    await api('PATCH', '/api/updates', payload, { headers: ifMatchHeaders(expectedRev) });
+    clearSysDirty(fieldIds, snap);
+    toast(successMsg);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+    await refresh({ allowRevReset: !!(err && err.conflict) });
+  } finally {
+    endSysInFlight(fieldIds);
+  }
 }
-['coreAutoChk', 'coreIntervalNum', 'rulesAutoChk', 'rulesIntervalNum'].forEach(id => {
-  document.getElementById(id).addEventListener('change', () => saveUpdatesConfig().catch(err => toast(err.message)));
+document.getElementById('coreAutoChk')?.addEventListener('change', e => {
+  patchUpdatesFields(['coreAutoChk'], { core_auto_update: !!e.target.checked });
+});
+document.getElementById('coreIntervalNum')?.addEventListener('change', e => {
+  patchUpdatesFields(['coreIntervalNum'], { core_interval_hours: Number(e.target.value) || 24 });
+});
+document.getElementById('rulesAutoChk')?.addEventListener('change', e => {
+  patchUpdatesFields(['rulesAutoChk'], { rules_auto_update: !!e.target.checked });
+});
+document.getElementById('rulesIntervalNum')?.addEventListener('change', e => {
+  patchUpdatesFields(['rulesIntervalNum'], { rules_interval_hours: Number(e.target.value) || 24 });
 });
 document.getElementById('saveMirrorBtn')?.addEventListener('click', () => {
-  saveUpdatesConfig().catch(err => toast(err.message));
+  patchUpdatesFields(['uMirror'], { github_mirror: document.getElementById('uMirror').value.trim() }, 'GitHub 镜像设置已保存', true);
 });
 
-// Typing in a field marks it dirty so status pushes never overwrite unsaved input (the update
-// interval boxes save on 'change', which fires only on Enter / blur).
-['coreIntervalNum', 'rulesIntervalNum', 'hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'hAutoRecover', 'aDesktopChk', 'aCriticalChk', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk', ...NOTIFY_EVENT_FIELDS.map(f => f.id)].forEach(id => {
+// Typing in manual-save fields marks them dirty so status pushes never overwrite unsaved drafts.
+['coreIntervalNum', 'rulesIntervalNum', 'hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum'].forEach(id => {
   const el = document.getElementById(id);
   if (el) el.addEventListener('input', () => markSysDirty(id));
+});
+document.getElementById('dnsStrategy')?.addEventListener('change', () => markSysDirty('dnsStrategy'));
+
+// Health auto_recover switch saves immediately via PATCH without clobbering numeric drafts.
+document.getElementById('hAutoRecover')?.addEventListener('change', async e => {
+  const fieldIds = ['hAutoRecover'];
+  beginSysInFlight(fieldIds);
+  try {
+    await api('PATCH', '/api/health-config', { auto_recover: !!e.target.checked });
+    toast(e.target.checked ? '已开启高优先级节点恢复自动切回' : '已关闭高优先级节点自动切回');
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+    await refresh();
+  } finally {
+    endSysInFlight(fieldIds);
+  }
+});
+
+// Desktop notification switches save immediately via PATCH so toggling a switch never feels lost.
+async function patchAlertField(fieldId, payload, successMsg = t('msg.saved')) {
+  beginSysInFlight([fieldId]);
+  try {
+    await api('PATCH', '/api/alerts', payload);
+    toast(successMsg);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+    await refresh();
+  } finally {
+    endSysInFlight([fieldId]);
+  }
+}
+document.getElementById('aDesktopChk')?.addEventListener('change', e => {
+  patchAlertField('aDesktopChk', { desktop_notify: !!e.target.checked });
+});
+document.getElementById('aCriticalChk')?.addEventListener('change', e => {
+  patchAlertField('aCriticalChk', { critical_popup: !!e.target.checked });
 });
 NOTIFY_EVENT_FIELDS.forEach(f => {
   const el = document.getElementById(f.id);
   if (el) {
     el.addEventListener('change', () => {
-      markSysDirty(f.id);
       updateNotifyEventsSummaryBadge();
+      patchAlertField(f.id, { notify_events: { [f.key]: !!el.checked } });
     });
   }
 });
 
-function buildDNSPayload(overrides = {}) {
-  const cur = (status && status.dns) || {};
-  const baseList = Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length
-    ? [...cur.remote_dns_list]
-    : [cur.remote_dns || DEFAULT_REMOTE_DNS_PRESETS[0]];
-  return {
-    remote_dns: overrides.remote_dns ?? cur.remote_dns ?? baseList[0],
-    remote_dns_list: overrides.remote_dns_list ?? baseList,
-    direct_dns: document.getElementById('dnsDirect').value.trim(),
-    strategy: document.getElementById('dnsStrategy').value,
-    cache_capacity: Number(document.getElementById('dnsCacheCapNum').value) || 8192,
-    optimistic_cache: document.getElementById('dnsOptimisticChk').checked,
-    auto_failover: document.getElementById('dnsAutoFailoverChk').checked,
-    hijack_dns: document.getElementById('dnsHijackChk').checked,
-    resolve_for_ip_rules: document.getElementById('dnsResolveIPChk').checked
-  };
-}
-
-async function saveDNSConfig(overrides = {}, successMsg = t('msg.saved')) {
-  const snap = sysDirtySnapshot(SYS_FIELDS_DNS);
-  await api('PUT', '/api/dns', buildDNSPayload(overrides));
-  clearSysDirty(SYS_FIELDS_DNS, snap);
-  toast(successMsg);
-  await refresh();
+// Surgical PATCH for DNS fields: never submits unrelated drafts or clobbers custom hosts.
+async function patchDNSFields(fieldIds, payload, successMsg = t('msg.saved'), { expectedRev = 0 } = {}) {
+  const ids = Array.isArray(fieldIds) ? fieldIds : [];
+  const snap = ids.length ? sysDirtySnapshot(ids) : null;
+  if (ids.length) beginSysInFlight(ids);
+  try {
+    const saved = await api('PATCH', '/api/dns', payload, { headers: ifMatchHeaders(expectedRev) });
+    if (status && saved && typeof saved === 'object') status.dns = saved;
+    if (ids.length) clearSysDirty(ids, snap);
+    toast(successMsg);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+    await refresh({ allowRevReset: !!(err && err.conflict) });
+    throw err;
+  } finally {
+    if (ids.length) endSysInFlight(ids);
+  }
 }
 
 document.getElementById('saveDnsBtn').addEventListener('click', async () => {
+  const payload = {};
+  const dirty = SYS_FIELDS_DNS_MANUAL.filter(id => sysDirtyIds.has(id));
+  const targetIds = dirty.length ? dirty : SYS_FIELDS_DNS_MANUAL;
+  if (targetIds.includes('dnsDirect')) payload.direct_dns = document.getElementById('dnsDirect').value.trim();
+  if (targetIds.includes('dnsStrategy')) payload.strategy = document.getElementById('dnsStrategy').value;
+  if (targetIds.includes('dnsCacheCapNum')) payload.cache_capacity = Number(document.getElementById('dnsCacheCapNum').value) || 8192;
   try {
-    await saveDNSConfig();
-  } catch (err) {
-    toast(err.message);
-  }
+    await patchDNSFields(targetIds, payload, 'DNS 高级参数已保存', { expectedRev: baseRevForSysFields(targetIds) });
+  } catch {}
+});
+
+document.getElementById('dnsSplitModeSeg')?.addEventListener('click', async e => {
+  const btn = e.target.closest('.seg-btn[data-dns-split]');
+  if (!btn) return;
+  const mode = btn.dataset.dnsSplit;
+  document.querySelectorAll('#dnsSplitModeSeg .seg-btn[data-dns-split]').forEach(b => {
+    const on = b === btn;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  const sub = document.getElementById('dnsSplitModeSub');
+  if (sub) sub.textContent = DNS_SPLIT_MODE_DESC[mode] || DNS_SPLIT_MODE_DESC.direct_proxy;
+  const labels = { direct_proxy: '极速直交', cn_whitelist: '国内 IP 白名单加速', strict: '严防泄露复查' };
+  try {
+    await patchDNSFields(['dnsSplitModeSeg'], { split_mode: mode }, `已切换至「${labels[mode] || mode}」分流解析模式`);
+  } catch {}
+});
+
+document.getElementById('dnsLegacySpeedupBtn')?.addEventListener('click', async () => {
+  try {
+    await patchDNSFields(['dnsResolveIPChk'], { resolve_for_ip_rules: false }, '已关闭前置远端解析，海外流量将直交远端节点解析提速');
+  } catch {}
+});
+
+[
+  { id: 'dnsAutoFailoverChk', key: 'auto_failover' },
+  { id: 'dnsOptimisticChk', key: 'optimistic_cache' },
+  { id: 'dnsHijackChk', key: 'hijack_dns' },
+  { id: 'dnsResolveIPChk', key: 'resolve_for_ip_rules' }
+].forEach(item => {
+  document.getElementById(item.id)?.addEventListener('change', async e => {
+    try {
+      await patchDNSFields([item.id], { [item.key]: !!e.target.checked });
+    } catch {}
+  });
+});
+
+document.getElementById('dnsDirectPresets')?.addEventListener('click', async e => {
+  const chip = e.target.closest('[data-direct-dns]');
+  if (!chip) return;
+  const addr = chip.dataset.directDns;
+  const inp = document.getElementById('dnsDirect');
+  if (inp) inp.value = addr;
+  try {
+    await patchDNSFields(['dnsDirect'], { direct_dns: addr }, `直连 DNS 已切换至 ${guessDNSProviderName(addr)}`);
+  } catch {}
 });
 
 document.getElementById('dnsProvidersList').addEventListener('click', async e => {
@@ -7429,10 +7987,8 @@ document.getElementById('dnsProvidersList').addEventListener('click', async e =>
   if (selBtn) {
     const addr = selBtn.dataset.dnsSelect;
     try {
-      await saveDNSConfig({ remote_dns: addr }, `已切换主远端 DNS 至 ${guessDNSProviderName(addr)}`);
-    } catch (err) {
-      toast(err.message);
-    }
+      await patchDNSFields([], { remote_dns: addr }, `已切换主远端 DNS 至 ${guessDNSProviderName(addr)}`);
+    } catch {}
     return;
   }
   const rmBtn = e.target.closest('[data-dns-remove]');
@@ -7441,15 +7997,13 @@ document.getElementById('dnsProvidersList').addEventListener('click', async e =>
     const cur = (status && status.dns) || {};
     const list = (cur.remote_dns_list || [cur.remote_dns]).filter(x => x && x !== addr);
     if (!list.length) {
-      toast('至少保留一个远端加密 DNS 候选地址');
+      toast('至少保留一个远端 DNS 候选地址');
       return;
     }
     const nextActive = cur.remote_dns === addr ? list[0] : cur.remote_dns;
     try {
-      await saveDNSConfig({ remote_dns: nextActive, remote_dns_list: list }, `已移除候选 DNS：${guessDNSProviderName(addr)}`);
-    } catch (err) {
-      toast(err.message);
-    }
+      await patchDNSFields([], { remote_dns: nextActive, remote_dns_list: list }, `已移除候选 DNS：${guessDNSProviderName(addr)}`);
+    } catch {}
   }
 });
 
@@ -7458,36 +8012,295 @@ async function addDNSCandidate() {
   const raw = input.value.trim();
   if (!raw) return;
   const cur = (status && status.dns) || {};
-  const list = Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length ? [...cur.remote_dns_list] : [cur.remote_dns || DEFAULT_REMOTE_DNS_PRESETS[0]];
+  const list = Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length
+    ? [...cur.remote_dns_list]
+    : [cur.remote_dns || getDNSPresetCatalog().remote_udp[0].address];
   if (!list.includes(raw)) {
     list.push(raw);
   }
   try {
-    await saveDNSConfig({ remote_dns_list: list }, `已添加候选加密 DNS：${guessDNSProviderName(raw)}`);
-    // Keep whatever was typed while the request was in flight.
+    await patchDNSFields([], { remote_dns_list: list }, `已添加候选远端 DNS：${guessDNSProviderName(raw)}`);
     if (input.value.trim() === raw) input.value = '';
-  } catch (err) {
-    toast(err.message);
-  }
+  } catch {}
 }
 
 document.getElementById('dnsAddBtn').addEventListener('click', addDNSCandidate);
 document.getElementById('dnsAddInput').addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === 'Enter') {
     e.preventDefault();
     addDNSCandidate();
   }
 });
 
-document.getElementById('dnsPresetBtn').addEventListener('click', async () => {
+document.getElementById('dnsPresetUdpBtn')?.addEventListener('click', async () => {
+  const addrs = getDNSPresetCatalog().remote_udp.map(p => p.address);
   try {
-    await saveDNSConfig({
-      remote_dns: DEFAULT_REMOTE_DNS_PRESETS[0],
-      remote_dns_list: [...DEFAULT_REMOTE_DNS_PRESETS]
-    }, '已恢复 4 家多厂商加密 DNS 默认预设');
-  } catch (err) {
-    toast(err.message);
+    await patchDNSFields([], {
+      remote_dns: addrs[0],
+      remote_dns_list: addrs
+    }, '已切换为 5 家极速代理直通 UDP 预设（含 OpenDNS）');
+  } catch {}
+});
+
+document.getElementById('dnsPresetDohBtn')?.addEventListener('click', async () => {
+  const addrs = getDNSPresetCatalog().remote_doh.map(p => p.address);
+  try {
+    await patchDNSFields([], {
+      remote_dns: addrs[0],
+      remote_dns_list: addrs
+    }, '已切换为 5 家纯 IP 加密 DoH 预设（含 OpenDNS）');
+  } catch {}
+});
+
+document.getElementById('dnsAddOpenDnsBtn')?.addEventListener('click', async () => {
+  const cur = (status && status.dns) || {};
+  const list = Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length
+    ? [...cur.remote_dns_list]
+    : [cur.remote_dns || '1.1.1.1'];
+  const allDoH = list.every(a => /^https:\/\//i.test(String(a || '').trim()));
+  const openDnsAddr = allDoH ? 'https://146.112.41.2/dns-query' : '208.67.222.222';
+  if (list.includes(openDnsAddr)) {
+    toast(`候选池已包含 OpenDNS（${openDnsAddr}）`);
+    return;
   }
+  list.push(openDnsAddr);
+  try {
+    await patchDNSFields([], { remote_dns_list: list }, `已添加 OpenDNS（${openDnsAddr}）至候选池`);
+  } catch {}
+});
+
+// DNS 缓存管理：免重启清空 + 实时手动查询
+document.getElementById('flushDnsCacheBtn')?.addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  const orig = btn.textContent;
+  btn.textContent = '清空中…';
+  try {
+    await api('POST', '/api/dns/cache/flush', {});
+    toast('已清空内核 DNS 缓存（免重启立即生效）');
+    await refresh();
+  } catch (err) {
+    toast(err.message || '清空 DNS 缓存失败');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+});
+
+document.getElementById('dnsQueryForm')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const domainInp = document.getElementById('dnsQueryDomain');
+  const typeSel = document.getElementById('dnsQueryType');
+  const btn = document.getElementById('dnsQueryBtn');
+  const statusEl = document.getElementById('dnsQueryStatus');
+  const domain = (domainInp?.value || '').trim();
+  const qtype = (typeSel?.value || 'A').trim();
+  if (!domain) {
+    toast('请输入需要解析的域名');
+    domainInp?.focus();
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '解析中…';
+  }
+  if (statusEl) statusEl.textContent = `正在通过当前运行内核查询 ${domain} (${qtype})…`;
+  try {
+    const rec = await api('POST', '/api/dns/query', { domain, type: qtype });
+    const ans = Array.isArray(rec.answers) ? rec.answers : [];
+    if (rec.error) {
+      if (statusEl) statusEl.textContent = `解析失败：${rec.error}`;
+      toast(`解析 ${domain} 失败：${rec.error}`);
+    } else if (ans.length) {
+      const vals = ans.map(a => a.data).join(', ');
+      if (statusEl) statusEl.textContent = `解析成功（${rec.latency_ms} ms）：${vals}`;
+      toast(`${domain} (${qtype}) → ${ans[0].data}（${rec.latency_ms} ms）`);
+    } else {
+      if (statusEl) statusEl.textContent = `无记录（状态码 ${rec.status ?? 0}，${rec.latency_ms} ms）`;
+    }
+    await refresh();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `解析请求失败：${err.message || err}`;
+    toast(err.message || '手动 DNS 解析失败');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '立即解析';
+    }
+  }
+});
+
+// 手动解析（自定义 Hosts）管理
+function getCurrentHostsCopy() {
+  const list = (status && status.dns && Array.isArray(status.dns.hosts)) ? status.dns.hosts : [];
+  return list.map(h => ({
+    domain: String(h.domain || '').trim().toLowerCase(),
+    addresses: Array.isArray(h.addresses) ? [...h.addresses] : [],
+    enabled: !!h.enabled,
+    comment: String(h.comment || '').trim()
+  }));
+}
+
+document.getElementById('dnsHostAddForm')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const domEl = document.getElementById('dnsHostDomainInput');
+  const ipsEl = document.getElementById('dnsHostIpsInput');
+  const cmtEl = document.getElementById('dnsHostCommentInput');
+  const domain = (domEl?.value || '').trim().toLowerCase().replace(/\.$/, '');
+  const ips = (ipsEl?.value || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  const comment = (cmtEl?.value || '').trim();
+  if (!domain) {
+    toast('请输入精确域名');
+    domEl?.focus();
+    return;
+  }
+  if (!ips.length) {
+    toast('请输入至少一个目标 IPv4 / IPv6 地址');
+    ipsEl?.focus();
+    return;
+  }
+  const baseRev = currentConfigRev();
+  const hosts = getCurrentHostsCopy();
+  const idx = hosts.findIndex(h => h.domain === domain);
+  const keepEnabled = idx >= 0 ? hosts[idx].enabled : true;
+  const entry = { domain, addresses: ips, enabled: keepEnabled, comment };
+  if (idx >= 0) hosts[idx] = entry;
+  else hosts.push(entry);
+  try {
+    await patchDNSFields([], { hosts }, idx >= 0 ? `已更新自定义 Hosts：${domain}` : `已添加自定义 Hosts：${domain}`, { expectedRev: baseRev });
+    if (domEl) domEl.value = '';
+    if (ipsEl) ipsEl.value = '';
+    if (cmtEl) cmtEl.value = '';
+  } catch {}
+});
+
+document.getElementById('dnsHostsList')?.addEventListener('change', async e => {
+  const chk = e.target.closest('input[data-host-toggle]');
+  if (!chk) return;
+  const baseRev = currentConfigRev();
+  const domain = chk.dataset.hostToggle.toLowerCase();
+  const hosts = getCurrentHostsCopy();
+  const target = hosts.find(h => h.domain === domain);
+  if (!target) return;
+  target.enabled = !!chk.checked;
+  try {
+    await patchDNSFields([], { hosts }, target.enabled ? `已启用 Hosts：${domain}` : `已停用 Hosts：${domain}`, { expectedRev: baseRev });
+  } catch {}
+});
+
+document.getElementById('dnsHostsList')?.addEventListener('click', async e => {
+  const editBtn = e.target.closest('[data-host-edit]');
+  if (editBtn) {
+    const domain = editBtn.dataset.hostEdit.toLowerCase();
+    const target = getCurrentHostsCopy().find(h => h.domain === domain);
+    if (!target) return;
+    const domEl = document.getElementById('dnsHostDomainInput');
+    const ipsEl = document.getElementById('dnsHostIpsInput');
+    const cmtEl = document.getElementById('dnsHostCommentInput');
+    if (domEl) domEl.value = target.domain;
+    if (ipsEl) ipsEl.value = (target.addresses || []).join(', ');
+    if (cmtEl) cmtEl.value = target.comment || '';
+    ipsEl?.focus();
+    return;
+  }
+  const delBtn = e.target.closest('[data-host-del]');
+  if (delBtn) {
+    const baseRev = currentConfigRev();
+    const domain = delBtn.dataset.hostDel.toLowerCase();
+    const hosts = getCurrentHostsCopy().filter(h => h.domain !== domain);
+    try {
+      await patchDNSFields([], { hosts }, `已删除自定义 Hosts：${domain}`, { expectedRev: baseRev });
+    } catch {}
+  }
+});
+
+document.getElementById('dnsHostsBulkBtn')?.addEventListener('click', () => {
+  openModal('批量导入标准 Hosts', `
+    <form id="dnsHostsBulkForm" class="stack-sm">
+      <div class="small muted">支持标准 <code class="mono">/etc/hosts</code> 格式（每行 <code class="mono">IP 域名1 域名2 # 备注</code>）；支持单域名映射多个 IPv4 / IPv6。</div>
+      <div class="backup-mode-grid" id="hostsImportModeGrid">
+        <label class="backup-mode-card is-selected">
+          <input type="radio" name="hosts_mode" value="merge" checked />
+          <div>
+            <div class="backup-mode-title">合并更新（推荐）</div>
+            <div class="backup-mode-sub">保留现有条目，同名域名更新为新 IP</div>
+          </div>
+        </label>
+        <label class="backup-mode-card">
+          <input type="radio" name="hosts_mode" value="replace" />
+          <div>
+            <div class="backup-mode-title">覆盖替换</div>
+            <div class="backup-mode-sub">用下方解析出的 Hosts 替换全部现有条目</div>
+          </div>
+        </label>
+      </div>
+      <label class="field">
+        <span>Hosts 文本</span>
+        <textarea id="dnsHostsBulkText" class="code-area mono" rows="7" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="10.0.0.8 api.internal.example # 测试环境&#10;2001:db8::8 api.internal.example"></textarea>
+      </label>
+      <div class="modal-foot">
+        <button type="button" class="btn sm" onclick="closeModal()">取消</button>
+        <button type="submit" class="btn sm primary" id="dnsHostsBulkSubmitBtn">解析并保存</button>
+      </div>
+    </form>`);
+  const modeGrid = document.getElementById('hostsImportModeGrid');
+  modeGrid?.addEventListener('change', () => {
+    modeGrid.querySelectorAll('.backup-mode-card').forEach(card => {
+      const rad = card.querySelector('input[type="radio"]');
+      card.classList.toggle('is-selected', !!(rad && rad.checked));
+    });
+  });
+  document.getElementById('dnsHostsBulkForm')?.addEventListener('submit', async e => {
+    e.preventDefault();
+    const myModalSeq = modalSessionSeq;
+    const baseRev = currentConfigRev();
+    const raw = (document.getElementById('dnsHostsBulkText')?.value || '').trim();
+    if (!raw) {
+      toast('请先输入 Hosts 文本');
+      return;
+    }
+    const mode = document.querySelector('#dnsHostsBulkForm input[name="hosts_mode"]:checked')?.value || 'merge';
+    const btn = document.getElementById('dnsHostsBulkSubmitBtn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '解析中…';
+    }
+    try {
+      const parsed = await api('POST', '/api/dns/hosts/parse', { text: raw });
+      if (modalSessionSeq !== myModalSeq) return; // Modal was closed/canceled while parsing.
+      const incoming = Array.isArray(parsed.hosts) ? parsed.hosts : [];
+      if (!incoming.length) {
+        toast('未解析到有效的 Hosts 条目');
+        return;
+      }
+      let nextHosts;
+      if (mode === 'replace') {
+        nextHosts = incoming;
+      } else {
+        nextHosts = getCurrentHostsCopy();
+        const byDom = new Map(nextHosts.map((h, i) => [h.domain, i]));
+        incoming.forEach(item => {
+          const dom = String(item.domain || '').toLowerCase();
+          if (byDom.has(dom)) {
+            nextHosts[byDom.get(dom)] = item;
+          } else {
+            byDom.set(dom, nextHosts.length);
+            nextHosts.push(item);
+          }
+        });
+      }
+      await patchDNSFields([], { hosts: nextHosts }, `已导入 ${incoming.length} 条自定义 Hosts`, { expectedRev: baseRev });
+      if (modalSessionSeq === myModalSeq) closeModal();
+    } catch (err) {
+      if (modalSessionSeq === myModalSeq) toast(err.message || '解析 Hosts 失败');
+    } finally {
+      if (btn && modalSessionSeq === myModalSeq) {
+        btn.disabled = false;
+        btn.textContent = '解析并保存';
+      }
+    }
+  });
 });
 
 document.getElementById('probeDnsBtn').addEventListener('click', async e => {
@@ -7773,9 +8586,13 @@ function showBackupImportModal(scope) {
       const res = await api('POST', '/api/config/import', { scope, mode, raw });
       const sum = (res && res.summary) || {};
       closeModal();
-      sysDirtyIds.clear();
-      routingDirty = false;
       if (isAll) {
+        sysDirtyIds.clear();
+        sysFieldBaseRev.clear();
+        routingDirty = false;
+        routingDirtyAreas.clear();
+        routingBaseRev = 0;
+        updateDirtyBadges();
         toast(`已导入全部配置：${sum.imported_groups || 0} 个分组、${sum.imported_nodes || 0} 个节点、${sum.imported_endpoints || 0} 个端口`);
       } else if (sum.mode === 'replace') {
         toast(`已替换导入节点：共 ${sum.total_nodes || 0} 个节点、${sum.total_groups || 0} 个分组`);
@@ -7998,60 +8815,46 @@ document.getElementById('restartCoreBtn').addEventListener('click', async () => 
 });
 
 document.getElementById('saveHealthBtn').addEventListener('click', async () => {
+  const dirty = SYS_FIELDS_HEALTH_MANUAL.filter(id => sysDirtyIds.has(id));
+  const targetIds = dirty.length ? dirty : SYS_FIELDS_HEALTH_MANUAL;
+  const snap = sysDirtySnapshot(targetIds);
+  const expectedRev = baseRevForSysFields(targetIds);
+  const payload = {};
+  if (targetIds.includes('hInterval')) payload.interval_sec = Number(document.getElementById('hInterval').value);
+  if (targetIds.includes('hTimeout')) payload.timeout_ms = Number(document.getElementById('hTimeout').value);
+  if (targetIds.includes('hFailThr')) payload.fail_threshold = Number(document.getElementById('hFailThr').value);
+  if (targetIds.includes('hRecThr')) payload.recover_threshold = Number(document.getElementById('hRecThr').value);
+  if (targetIds.includes('hProbeUrl')) payload.probe_url = document.getElementById('hProbeUrl').value.trim();
+  beginSysInFlight(targetIds);
   try {
-    const snap = sysDirtySnapshot(SYS_FIELDS_HEALTH);
-    await api('PUT', '/api/health-config', {
-      interval_sec: Number(document.getElementById('hInterval').value),
-      timeout_ms: Number(document.getElementById('hTimeout').value),
-      fail_threshold: Number(document.getElementById('hFailThr').value),
-      recover_threshold: Number(document.getElementById('hRecThr').value),
-      probe_url: document.getElementById('hProbeUrl').value.trim(),
-      auto_recover: document.getElementById('hAutoRecover').checked
-    });
-    clearSysDirty(SYS_FIELDS_HEALTH, snap);
+    await api('PATCH', '/api/health-config', payload, { headers: ifMatchHeaders(expectedRev) });
+    clearSysDirty(targetIds, snap);
     toast(t('msg.saved'));
     await refresh();
   } catch (err) {
     toast(err.message);
+    if (err && err.conflict) await refresh({ allowRevReset: true });
+  } finally {
+    endSysInFlight(targetIds);
   }
 });
 
 document.getElementById('saveAlertsBtn').addEventListener('click', async () => {
+  const snap = sysDirtySnapshot(SYS_FIELDS_ALERTS_MANUAL);
+  const expectedRev = baseRevForSysFields(SYS_FIELDS_ALERTS_MANUAL);
+  beginSysInFlight(SYS_FIELDS_ALERTS_MANUAL);
   try {
-    const snap = sysDirtySnapshot(SYS_FIELDS_ALERTS);
-    const payload = {};
-    const deskClient = isDesktopClient();
-    if (deskClient && sysDirtyIds.has('aDesktopChk')) {
-      payload.desktop_notify = document.getElementById('aDesktopChk').checked;
-    }
-    if (deskClient && sysDirtyIds.has('aCriticalChk')) {
-      payload.critical_popup = document.getElementById('aCriticalChk').checked;
-    }
-    if (sysDirtyIds.has('aWebhook')) {
-      payload.webhook_url = document.getElementById('aWebhook').value.trim();
-    }
-    if (deskClient) {
-      const notifyEvents = {};
-      NOTIFY_EVENT_FIELDS.forEach(f => {
-        if (sysDirtyIds.has(f.id)) {
-          const el = document.getElementById(f.id);
-          if (el) notifyEvents[f.key] = !!el.checked;
-        }
-      });
-      if (Object.keys(notifyEvents).length > 0) {
-        payload.notify_events = notifyEvents;
-      }
-    }
-    if (Object.keys(payload).length === 0) {
-      toast('通知设置无未保存的更改');
-      return;
-    }
-    await api('PUT', '/api/alerts', payload);
-    clearSysDirty(SYS_FIELDS_ALERTS, snap);
-    toast(t('msg.saved'));
+    await api('PATCH', '/api/alerts', {
+      webhook_url: document.getElementById('aWebhook').value.trim()
+    }, { headers: ifMatchHeaders(expectedRev) });
+    clearSysDirty(SYS_FIELDS_ALERTS_MANUAL, snap);
+    toast('告警回调设置已保存');
     await refresh();
   } catch (err) {
     toast(err.message);
+    if (err && err.conflict) await refresh({ allowRevReset: true });
+  } finally {
+    endSysInFlight(SYS_FIELDS_ALERTS_MANUAL);
   }
 });
 
@@ -8099,9 +8902,20 @@ function connectSSE() {
   sseSource = es;
   es.addEventListener('status', ev => {
     try {
-      status = JSON.parse(ev.data);
-      renderAll();
+      applyIncomingStatus(JSON.parse(ev.data));
     } catch {}
+  });
+  es.addEventListener('traffic', ev => {
+    try {
+      const payload = JSON.parse(ev.data);
+      if (status && payload && payload.stats) {
+        status.stats = payload.stats;
+        renderTrafficOnly();
+      }
+    } catch {}
+  });
+  es.addEventListener('heartbeat', () => {
+    // Lightweight keepalive; no DOM rebuild needed.
   });
   es.addEventListener('alert', ev => {
     try {

@@ -236,9 +236,13 @@ func (e *Engine) coreConfigLocked(cfg config.Config) config.Config {
 	view, missing := e.listen.filter(cfg)
 	e.mu.RLock()
 	effRemote := e.effectiveRemoteDNSLocked(view)
+	effDirect := e.effectiveDirectDNSLocked(view)
 	e.mu.RUnlock()
 	if effRemote != "" && effRemote != view.DNS.RemoteDNS {
 		view.DNS.RemoteDNS = effRemote
+	}
+	if effDirect != "" && effDirect != view.DNS.DirectDNS {
+		applyDirectRuntimeView(&view, effDirect)
 	}
 	fresh := e.listen.record(missing)
 	for _, id := range fresh {

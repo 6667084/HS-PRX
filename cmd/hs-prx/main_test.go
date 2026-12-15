@@ -90,6 +90,23 @@ func TestCLIEndToEndOfflineAndJSON(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("routing add failed: %s", errOut)
 	}
+	code, out, errOut = captureRun(t, env, "routing", "final", "direct", "--json")
+	if code != 0 || !strings.Contains(out, `"final_action": "direct"`) {
+		t.Fatalf("routing final direct failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	code, _, _ = captureRun(t, env, "routing", "final", "bogus", "--json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for invalid routing final value")
+	}
+	code, out, errOut = captureRun(t, env, "dns", "set", "--direct", "223.5.5.5", "--direct-fallbacks", "119.29.29.29,local", "--json")
+	if code != 0 || !strings.Contains(out, `"223.5.5.5"`) || !strings.Contains(out, `"119.29.29.29"`) || !strings.Contains(out, `"local"`) {
+		t.Fatalf("dns set --direct-fallbacks failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	// L3 offline: --direct-fallbacks "" must cleanly clear backups leaving only primary direct_dns.
+	code, out, errOut = captureRun(t, env, "dns", "set", "--direct-fallbacks", "", "--json")
+	if code != 0 || strings.Contains(out, `"119.29.29.29"`) || !strings.Contains(out, `"223.5.5.5"`) {
+		t.Fatalf("offline dns set --direct-fallbacks \"\" must clear backup pool: code=%d out=%s err=%s", code, out, errOut)
+	}
 
 	// 5. Independent core & rules auto-update switches
 	code, out, errOut = captureRun(t, env, "update", "core", "--auto", "on", "--interval", "12", "--json")
@@ -185,5 +202,66 @@ func TestStartOrAttachRuntimeWaitsThroughTransientRestartLock(t *testing.T) {
 	}()
 	if attached || uiURL == "" {
 		t.Fatalf("expected clean standalone takeover after lock release, got attached=%v uiURL=%q", attached, uiURL)
+	}
+}
+
+func TestOnlineCLIRoutingPatchAndDirectFallbacksClear(t *testing.T) {
+	dir := t.TempDir()
+	env := map[string]string{
+		"HS_PRX_CONFIG_DIR": filepath.Join(dir, "cfg"),
+		"HS_PRX_DATA_DIR":   filepath.Join(dir, "data"),
+	}
+	t.Setenv("HS_PRX_CONFIG_DIR", env["HS_PRX_CONFIG_DIR"])
+	t.Setenv("HS_PRX_DATA_DIR", env["HS_PRX_DATA_DIR"])
+
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := paths.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Routing.Whitelist = []string{"domain:keep-online.cn"}
+	cfg.DNS.DirectDNS = "223.5.5.5"
+	cfg.DNS.DirectDNSList = []string{"223.5.5.5", "119.29.29.29", "local"}
+	store := config.NewStore(paths)
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	cliCtx := &cliContext{paths: paths, store: store}
+	lock, eng, srv, uiURL, _, err := startOrAttachRuntime(cliCtx, "127.0.0.1:0", true)
+	if err != nil {
+		t.Fatalf("startOrAttachRuntime failed: %v", err)
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		_ = eng.Shutdown()
+		lock.Release()
+	}()
+	baseAPI := "http://" + srv.Addr()
+	if uiURL == "" {
+		t.Fatal("expected non-empty uiURL")
+	}
+
+	// M7: online `routing final direct` uses surgical PATCH and preserves whitelist.
+	code, out, errOut := captureRun(t, env, "--api", baseAPI, "routing", "final", "direct", "--json")
+	if code != 0 || !strings.Contains(out, `"final_action": "direct"`) || !strings.Contains(out, "domain:keep-online.cn") {
+		t.Fatalf("online routing final direct failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// M7: online `routing add` preserves final_action and existing whitelist while sending If-Match PATCH.
+	code, out, errOut = captureRun(t, env, "--api", baseAPI, "routing", "add", "whitelist", "domain:added-online.cn", "--json")
+	if code != 0 || !strings.Contains(out, "domain:keep-online.cn") || !strings.Contains(out, "domain:added-online.cn") || !strings.Contains(out, `"final_action": "direct"`) {
+		t.Fatalf("online routing add failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// L3: online `dns set --direct-fallbacks ""` matches offline behavior by clearing backup pool to [primary].
+	code, out, errOut = captureRun(t, env, "--api", baseAPI, "dns", "set", "--direct-fallbacks", "", "--json")
+	if code != 0 || strings.Contains(out, `"119.29.29.29"`) || !strings.Contains(out, `"223.5.5.5"`) {
+		t.Fatalf("online dns set --direct-fallbacks \"\" must clear backup pool: code=%d out=%s err=%s", code, out, errOut)
 	}
 }

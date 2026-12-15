@@ -462,3 +462,209 @@ func TestIsolatedRealSingboxDNSSplitHostsCacheAndReload(t *testing.T) {
 		t.Fatalf("strict expected CN direct re-resolve 114.114.114.115, got %+v", strictCN)
 	}
 }
+
+// TestIsolatedRealSingboxDirectDNSBackupAndFinalDirect runs a real isolated sing-box 1.14.x core
+// verifying:
+// 1. All 3 routing modes with final_action=direct + direct DNS backup pass `sing-box check`.
+// 2. When the primary direct DNS is a silent blackhole, sing-box's in-core `evaluate` fallback
+//    seamlessly resolves via `dns-direct-backup` without needing a restart.
+// 3. With routing.mode=blacklist, blacklist_action=proxy, final_action=direct:
+//    - Unmatched traffic goes DIRECT (AnyTLS tcpGate bytes unchanged).
+//    - Blacklisted traffic traverses real AnyTLS proxy (tcpGate bytes increase).
+//    - An enabled unbound endpoint STILL fails closed (connection rejected).
+func TestIsolatedRealSingboxDirectDNSBackupAndFinalDirect(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real sing-box integration test in -short mode")
+	}
+
+	workDir := t.TempDir()
+	binPath, rulesSrcDir := locateIsolatedSingboxForTest(t, workDir)
+
+	paths := config.PathsFromDirs(filepath.Join(workDir, "cfg"), filepath.Join(workDir, "data"))
+	t.Setenv("HS_PRX_BUNDLED_DIR", filepath.Join(workDir, "no-bundled"))
+	copyRulesDir(t, rulesSrcDir, paths.RulesDir)
+
+	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "ECHO host=%s", r.Host)
+	}))
+	defer echoSrv.Close()
+	echoURL, _ := url.Parse(echoSrv.URL)
+	echoPort := echoURL.Port()
+
+	certPath, keyPath := generateSelfSignedCert(t, workDir)
+	anytlsAddr := startRealAnyTLSServer(t, binPath, workDir, "test-user", "placeholder-anytls-pass", certPath, keyPath)
+	gate := newTCPGate(t, anytlsAddr)
+
+	// Dead primary direct DNS (silent UDP sink) + healthy backup direct DNS + remote DNS.
+	deadPrimaryDirect := startSilentDeadUDPDNS(t)
+	backupDirect := startRecordMockUDPDNS(t, map[string][4]byte{
+		"cn-fallback.hsprx-unit.net":       {114, 114, 114, 119},
+		"direct-via-backup.hsprx-unit.net": {127, 0, 0, 1},
+	})
+	remoteDNS := startRecordMockUDPDNS(t, map[string][4]byte{
+		"proxy-only.hsprx-unit.net": {93, 184, 216, 44},
+	})
+
+	// 1. `sing-box check` across all 3 routing modes with final_action=direct + direct DNS backup.
+	for _, mode := range []string{config.RouteBypassCN, config.RouteWhitelist, config.RouteBlacklist} {
+		checkCfg := config.DefaultConfig()
+		checkCfg.Nodes = []config.Node{{
+			ID: "n1", Name: "Loopback-AnyTLS", Server: "127.0.0.1", Port: gate.Port(),
+			Password: "placeholder-anytls-pass", SNI: "localhost", Insecure: true, Enabled: true,
+		}}
+		checkCfg.Endpoints = []config.Endpoint{
+			{ID: "ep-default", Name: "Bound", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: pickFreeTCPPort(t), NodeIDs: []string{"n1"}, Enabled: true},
+			{ID: "ep-unbound", Name: "Unbound", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: pickFreeTCPPort(t), NodeIDs: nil, Enabled: true},
+		}
+		checkCfg.Routing.Mode = mode
+		checkCfg.Routing.FinalAction = config.FinalActionDirect
+		checkCfg.Routing.Blacklist = []string{"full:proxy-only.hsprx-unit.net"}
+		checkCfg.Routing.BlacklistAction = config.BlacklistActionProxy
+		checkCfg.DNS.DirectDNS = deadPrimaryDirect
+		checkCfg.DNS.DirectDNSList = []string{deadPrimaryDirect, "udp://" + backupDirect.Addr()}
+		checkCfg.DNS.RemoteDNS = "udp://" + remoteDNS.Addr()
+		checkCfg.DNS.RemoteDNSList = []string{"udp://" + remoteDNS.Addr()}
+		checkCfg.Normalize()
+
+		compiled, _, err := singbox.Compile(singbox.CompileOptions{
+			Config:      checkCfg,
+			RulesDir:    paths.RulesDir,
+			ClashAddr:   fmt.Sprintf("127.0.0.1:%d", pickFreeTCPPort(t)),
+			ClashSecret: "placeholder-secret",
+			ProbeAddr:   fmt.Sprintf("127.0.0.1:%d", pickFreeTCPPort(t)),
+		})
+		if err != nil {
+			t.Fatalf("Compile(mode=%s, final=direct): %v", mode, err)
+		}
+		cfgPath := filepath.Join(workDir, "check-direct-"+mode+".json")
+		if err := os.WriteFile(cfgPath, compiled, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(binPath, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			t.Fatalf("sing-box check failed for mode=%s final=direct: %v\n%s", mode, err, string(out))
+		}
+	}
+
+	// 2. Start isolated Engine with dead primary direct DNS + healthy backup + final_action=direct + unbound endpoint.
+	boundPort := pickFreeTCPPort(t)
+	unboundPort := pickFreeTCPPort(t)
+	cfg := config.DefaultConfig()
+	cfg.Updates.CoreBinaryPath = binPath
+	cfg.Updates.CoreAutoUpdate = false
+	cfg.Updates.RulesAutoUpdate = false
+	cfg.Health.IntervalSec = 300
+	cfg.Health.ProbeURL = echoSrv.URL
+	cfg.Nodes = []config.Node{{
+		ID: "n1", Name: "Loopback-AnyTLS", Server: "127.0.0.1", Port: gate.Port(),
+		Password: "placeholder-anytls-pass", SNI: "localhost", Insecure: true, Enabled: true,
+	}}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-default", Name: "BoundProxy", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: boundPort, NodeIDs: []string{"n1"}, Enabled: true},
+		{ID: "ep-unbound", Name: "UnboundProxy", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: unboundPort, NodeIDs: nil, Enabled: true},
+	}
+	cfg.Routing.Mode = config.RouteBlacklist
+	cfg.Routing.BlacklistAction = config.BlacklistActionProxy
+	cfg.Routing.FinalAction = config.FinalActionDirect
+	cfg.Routing.Blacklist = []string{"full:proxy-only.hsprx-unit.net"}
+	cfg.DNS.DirectDNS = deadPrimaryDirect
+	cfg.DNS.DirectDNSList = []string{deadPrimaryDirect, "udp://" + backupDirect.Addr()}
+	cfg.DNS.RemoteDNS = "udp://" + remoteDNS.Addr()
+	cfg.DNS.RemoteDNSList = []string{"udp://" + remoteDNS.Addr()}
+	cfg.DNS.Hosts = []config.HostEntry{
+		{Domain: "direct-default.hsprx-unit.net", Addresses: []string{"127.0.0.1"}, Enabled: true},
+		{Domain: "proxy-only.hsprx-unit.net", Addresses: []string{"127.0.0.1"}, Enabled: true},
+	}
+
+	if err := config.NewStore(paths).Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(paths)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	eng.Notifier().SetSuppressOS(true)
+	t.Cleanup(func() { _ = eng.Shutdown() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if err := eng.Start(ctx); err != nil {
+		t.Fatalf("Engine.Start: %v", err)
+	}
+
+	// 2a. Dead primary direct DNS must seamlessly fall back in-core to backup direct DNS!
+	fbRec, err := eng.QueryDNS(ctx, "cn-fallback.hsprx-unit.net", "A")
+	if err != nil {
+		t.Fatalf("QueryDNS with dead primary direct DNS failed: %v", err)
+	}
+	if len(fbRec.Answers) == 0 || fbRec.Answers[0].Data != "114.114.114.119" {
+		t.Fatalf("expected backup direct DNS answer 114.114.114.119, got %+v", fbRec)
+	}
+	if backupDirect.QueryCount("cn-fallback.hsprx-unit.net") == 0 {
+		t.Fatalf("expected backup direct DNS to receive fallback query")
+	}
+
+	// 2b. Unmatched domain goes DIRECT — physically sever AnyTLS gate so proxy traversal is impossible!
+	gate.SetUp(false)
+	boundURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", boundPort))
+	boundClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(boundURL)},
+		Timeout:   5 * time.Second,
+	}
+	respDirect, err := boundClient.Get(fmt.Sprintf("http://direct-default.hsprx-unit.net:%s/", echoPort))
+	if err != nil {
+		t.Fatalf("unmatched direct-fallback HTTP request failed with AnyTLS severed: %v", err)
+	}
+	bodyDirect, _ := io.ReadAll(respDirect.Body)
+	_ = respDirect.Body.Close()
+	if respDirect.StatusCode != 200 || !strings.Contains(string(bodyDirect), "direct-default.hsprx-unit.net") {
+		t.Fatalf("direct-fallback mismatch: status=%d body=%q", respDirect.StatusCode, string(bodyDirect))
+	}
+
+	// 2b-bis (M3 real e2e): Ordinary unmatched HTTP domain WITHOUT static Hosts must ALSO succeed
+	// directly while AnyTLS gate is severed AND primary direct DNS is dead, via action=resolve -> dns.rules -> dns-direct-backup!
+	respBackupDial, err := boundClient.Get(fmt.Sprintf("http://direct-via-backup.hsprx-unit.net:%s/", echoPort))
+	if err != nil {
+		t.Fatalf("M3: ordinary direct HTTP request with dead primary direct DNS failed: %v", err)
+	}
+	bodyBackupDial, _ := io.ReadAll(respBackupDial.Body)
+	_ = respBackupDial.Body.Close()
+	if respBackupDial.StatusCode != 200 || !strings.Contains(string(bodyBackupDial), "direct-via-backup.hsprx-unit.net") {
+		t.Fatalf("M3: backup-resolved direct HTTP mismatch: status=%d body=%q", respBackupDial.StatusCode, string(bodyBackupDial))
+	}
+	if backupDirect.QueryCount("direct-via-backup.hsprx-unit.net") == 0 {
+		t.Fatalf("M3: expected backup direct DNS to resolve direct-via-backup.hsprx-unit.net during ordinary HTTP dial")
+	}
+	if remoteDNS.QueryCount("direct-via-backup.hsprx-unit.net") != 0 {
+		t.Fatalf("M3: direct fallback domain must not leak to remote DNS")
+	}
+
+	// 2c. Re-enable AnyTLS gate: blacklisted domain traverses real AnyTLS proxy (tcpGate bytes increase).
+	gate.SetUp(true)
+	bytesBeforeProxy := gate.Bytes()
+	respProxy, err := boundClient.Get(fmt.Sprintf("http://proxy-only.hsprx-unit.net:%s/", echoPort))
+	if err != nil {
+		t.Fatalf("blacklisted proxy HTTP request failed: %v", err)
+	}
+	bodyProxy, _ := io.ReadAll(respProxy.Body)
+	_ = respProxy.Body.Close()
+	if respProxy.StatusCode != 200 || !strings.Contains(string(bodyProxy), "proxy-only.hsprx-unit.net") {
+		t.Fatalf("blacklisted proxy mismatch: status=%d body=%q", respProxy.StatusCode, string(bodyProxy))
+	}
+	if gate.Bytes() <= bytesBeforeProxy {
+		t.Fatalf("blacklisted traffic under final_action=direct must traverse AnyTLS proxy (gate bytes %d -> %d)", bytesBeforeProxy, gate.Bytes())
+	}
+
+	// 2d. Fail-closed check: enabled unbound endpoint MUST reject requests even when final_action=direct!
+	unboundURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", unboundPort))
+	unboundClient := &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(unboundURL)},
+		Timeout:   3 * time.Second,
+	}
+	respUnbound, err := unboundClient.Get(fmt.Sprintf("http://direct-default.hsprx-unit.net:%s/", echoPort))
+	if err == nil {
+		_ = respUnbound.Body.Close()
+		if respUnbound.StatusCode == 200 {
+			t.Fatalf("security failure: unbound endpoint allowed traffic through under final_action=direct (status 200)")
+		}
+	}
+}

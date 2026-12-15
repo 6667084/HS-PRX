@@ -1855,8 +1855,8 @@ func cmdRouting(ctx *cliContext, args []string) int {
 		if ctx.jsonOut {
 			return printJSON(rt)
 		}
-		fmt.Printf("mode=%s ipv6=%s bypass_private=%v block_ads=%v block_udp_443=%v blacklist_action=%s whitelist=%d blacklist=%d block=%d\n",
-			rt.Mode, rt.IPv6Mode, rt.BypassPrivate, rt.BlockAds, rt.BlockUDP443, rt.BlacklistAction, len(rt.Whitelist), len(rt.Blacklist), len(rt.Block))
+		fmt.Printf("mode=%s final=%s ipv6=%s bypass_private=%v block_ads=%v block_udp_443=%v blacklist_action=%s whitelist=%d blacklist=%d block=%d\n",
+			rt.Mode, rt.FinalAction, rt.IPv6Mode, rt.BypassPrivate, rt.BlockAds, rt.BlockUDP443, rt.BlacklistAction, len(rt.Whitelist), len(rt.Blacklist), len(rt.Block))
 		return 0
 	}
 
@@ -1867,8 +1867,18 @@ func cmdRouting(ctx *cliContext, args []string) int {
 			return 2
 		}
 		mode := args[1]
-		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+		return patchRouting(ctx, map[string]any{"mode": mode}, func(rt *config.RoutingConfig) error {
 			rt.Mode = mode
+			return nil
+		})
+	case "final":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: hs-prx routing final <proxy|direct>")
+			return 2
+		}
+		finalAct := strings.ToLower(strings.TrimSpace(args[1]))
+		return patchRouting(ctx, map[string]any{"final_action": finalAct}, func(rt *config.RoutingConfig) error {
+			rt.FinalAction = finalAct
 			return nil
 		})
 	case "ipv6":
@@ -1877,7 +1887,7 @@ func cmdRouting(ctx *cliContext, args []string) int {
 			return 2
 		}
 		mode := strings.ToLower(strings.TrimSpace(args[1]))
-		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+		return patchRouting(ctx, map[string]any{"ipv6_mode": mode}, func(rt *config.RoutingConfig) error {
 			rt.IPv6Mode = mode
 			return nil
 		})
@@ -1890,7 +1900,7 @@ func cmdRouting(ctx *cliContext, args []string) int {
 		if err != nil {
 			return fail(fmt.Errorf("routing ads: %w", err))
 		}
-		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+		return patchRouting(ctx, map[string]any{"block_ads": v}, func(rt *config.RoutingConfig) error {
 			rt.BlockAds = v
 			return nil
 		})
@@ -1903,7 +1913,7 @@ func cmdRouting(ctx *cliContext, args []string) int {
 		if err != nil {
 			return fail(fmt.Errorf("routing udp443: %w", err))
 		}
-		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+		return patchRouting(ctx, map[string]any{"block_udp_443": v}, func(rt *config.RoutingConfig) error {
 			rt.BlockUDP443 = v
 			return nil
 		})
@@ -1913,18 +1923,20 @@ func cmdRouting(ctx *cliContext, args []string) int {
 			return 2
 		}
 		listName, pat := args[1], args[2]
-		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+		return mutateRoutingList(ctx, listName, func(rt *config.RoutingConfig) ([]string, error) {
 			switch listName {
 			case "whitelist":
 				rt.Whitelist = append(rt.Whitelist, pat)
+				return rt.Whitelist, nil
 			case "blacklist":
 				rt.Blacklist = append(rt.Blacklist, pat)
+				return rt.Blacklist, nil
 			case "block":
 				rt.Block = append(rt.Block, pat)
+				return rt.Block, nil
 			default:
-				return fmt.Errorf("unknown list %q (use whitelist|blacklist|block)", listName)
+				return nil, fmt.Errorf("unknown list %q (use whitelist|blacklist|block)", listName)
 			}
-			return nil
 		})
 	case "rm":
 		if len(args) < 3 {
@@ -1932,7 +1944,7 @@ func cmdRouting(ctx *cliContext, args []string) int {
 			return 2
 		}
 		listName, pat := args[1], args[2]
-		return mutateRouting(ctx, func(rt *config.RoutingConfig) error {
+		return mutateRoutingList(ctx, listName, func(rt *config.RoutingConfig) ([]string, error) {
 			remove := func(list []string) []string {
 				out := make([]string, 0, len(list))
 				for _, s := range list {
@@ -1945,14 +1957,16 @@ func cmdRouting(ctx *cliContext, args []string) int {
 			switch listName {
 			case "whitelist":
 				rt.Whitelist = remove(rt.Whitelist)
+				return rt.Whitelist, nil
 			case "blacklist":
 				rt.Blacklist = remove(rt.Blacklist)
+				return rt.Blacklist, nil
 			case "block":
 				rt.Block = remove(rt.Block)
+				return rt.Block, nil
 			default:
-				return fmt.Errorf("unknown list %q", listName)
+				return nil, fmt.Errorf("unknown list %q", listName)
 			}
-			return nil
 		})
 	default:
 		fmt.Fprintf(os.Stderr, "unknown routing subcommand %q\n", args[0])
@@ -1960,15 +1974,41 @@ func cmdRouting(ctx *cliContext, args []string) int {
 	}
 }
 
-func mutateRouting(ctx *cliContext, fn func(*config.RoutingConfig) error) int {
-	var rt config.RoutingConfig
-	err := ctx.apiDo(http.MethodGet, "/api/routing", nil, &rt)
+func patchRouting(ctx *cliContext, patch map[string]any, offlineFn func(*config.RoutingConfig) error) int {
+	var saved config.RoutingConfig
+	err := ctx.apiDo(http.MethodPatch, "/api/routing", patch, &saved)
 	if err == nil {
-		if err := fn(&rt); err != nil {
-			return fail(err)
+		return printResult(ctx, saved, "routing updated: mode="+saved.Mode)
+	}
+	if !isDaemonUnreachable(err) {
+		return fail(err)
+	}
+	var out config.RoutingConfig
+	if err := ctx.mutateOffline(func(c *config.Config) error {
+		if err := offlineFn(&c.Routing); err != nil {
+			return err
+		}
+		out = c.Routing
+		return nil
+	}); err != nil {
+		return fail(err)
+	}
+	return printResult(ctx, out, "routing updated (offline): mode="+out.Mode)
+}
+
+func mutateRoutingList(ctx *cliContext, field string, fn func(*config.RoutingConfig) ([]string, error)) int {
+	var rt config.RoutingConfig
+	rev, err := ctx.apiDoWithRev(http.MethodGet, "/api/routing", "", nil, &rt)
+	if err == nil {
+		list, mutErr := fn(&rt)
+		if mutErr != nil {
+			return fail(mutErr)
+		}
+		if list == nil {
+			list = []string{}
 		}
 		var saved config.RoutingConfig
-		if err := ctx.apiDo(http.MethodPut, "/api/routing", rt, &saved); err != nil {
+		if _, err := ctx.apiDoWithRev(http.MethodPatch, "/api/routing", rev, map[string]any{field: list}, &saved); err != nil {
 			return fail(err)
 		}
 		return printResult(ctx, saved, "routing updated: mode="+saved.Mode)
@@ -1978,7 +2018,7 @@ func mutateRouting(ctx *cliContext, fn func(*config.RoutingConfig) error) int {
 	}
 	var out config.RoutingConfig
 	if err := ctx.mutateOffline(func(c *config.Config) error {
-		if err := fn(&c.Routing); err != nil {
+		if _, err := fn(&c.Routing); err != nil {
 			return err
 		}
 		out = c.Routing
@@ -2006,8 +2046,8 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		if ctx.jsonOut {
 			return printJSON(d)
 		}
-		fmt.Printf("当前远端 DNS：%s\n候选厂商池：%s\n直连 DNS：%s | 国内外分流：%s | 策略：%s | 缓存：%d（乐观缓存=%v）| 自动故障切换=%v | 劫持 DNS=%v | IP 规则预解析=%v | 手动 Hosts：%d 条\n",
-			d.RemoteDNS, strings.Join(d.RemoteDNSList, ", "), d.DirectDNS, d.SplitMode, d.Strategy,
+		fmt.Printf("当前远端 DNS：%s\n远端候选池：%s\n当前直连 DNS：%s\n直连候选池：%s\n国内外分流：%s | 策略：%s | 缓存：%d（乐观缓存=%v）| 自动故障切换=%v | 劫持 DNS=%v | IP 规则预解析=%v | 手动 Hosts：%d 条\n",
+			d.RemoteDNS, strings.Join(d.RemoteDNSList, ", "), d.DirectDNS, strings.Join(d.DirectDNSList, ", "), d.SplitMode, d.Strategy,
 			d.CacheCapacity, d.OptimisticCache, d.AutoFailover, d.HijackDNS, d.ResolveForIPRules, len(d.Hosts))
 		return 0
 	}
@@ -2060,8 +2100,17 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		return cmdDNSHosts(ctx, args[1:])
 
 	case "probe":
+		fs := flag.NewFlagSet("dns probe", flag.ContinueOnError)
+		isDirect := fs.Bool("direct", false, "测速直连 DNS 候选池（本机直连探测）")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		endpoint := "/api/dns/probe"
+		if *isDirect {
+			endpoint = "/api/dns/direct/probe"
+		}
 		var sum app.DNSProbeSummary
-		if err := ctx.apiDo(http.MethodPost, "/api/dns/probe", map[string]string{}, &sum); err != nil {
+		if err := ctx.apiDo(http.MethodPost, endpoint, map[string]string{}, &sum); err != nil {
 			return fail(err)
 		}
 		if ctx.jsonOut {
@@ -2083,8 +2132,19 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		return 0
 
 	case "fastest":
+		fs := flag.NewFlagSet("dns fastest", flag.ContinueOnError)
+		isDirect := fs.Bool("direct", false, "优选最快直连 DNS 候选")
+		if err := parseFlagsFlexible(fs, args[1:], nil); err != nil {
+			return 2
+		}
+		endpoint := "/api/dns/select-fastest"
+		label := "远端 DNS"
+		if *isDirect {
+			endpoint = "/api/dns/direct/select-fastest"
+			label = "直连 DNS"
+		}
 		var sum app.DNSProbeSummary
-		if err := ctx.apiDo(http.MethodPost, "/api/dns/select-fastest", map[string]string{}, &sum); err != nil {
+		if err := ctx.apiDo(http.MethodPost, endpoint, map[string]string{}, &sum); err != nil {
 			return fail(err)
 		}
 		if ctx.jsonOut {
@@ -2094,7 +2154,7 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		if sum.Changed {
 			action = "已自动切换至最快"
 		}
-		fmt.Printf("%s远端加密 DNS：%s（%s，%d ms）\n", action, app.DNSProviderName(sum.Active), sum.Active, sum.LatencyMS)
+		fmt.Printf("%s%s：%s（%s，%d ms）\n", action, label, app.DNSProviderName(sum.Active), sum.Active, sum.LatencyMS)
 		for _, srv := range sum.Servers {
 			mark := "  "
 			if srv.Active {
@@ -2113,14 +2173,15 @@ func cmdDNS(ctx *cliContext, args []string) int {
 	case "set":
 		// handled below
 	default:
-		fmt.Fprintln(os.Stderr, "用法：hs-prx dns <get|set|probe|fastest|cache|query|hosts> [--remote ...] [--fallbacks 逗号分隔] [--direct ...] [--split-mode direct_proxy|strict|cn_whitelist] [--strategy ...] [--optimistic true|false] [--auto-failover true|false] [--cache-capacity 8192] [--hijack true|false] [--resolve-ip true|false]")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx dns <get|set|probe|fastest|cache|query|hosts> [--remote ...] [--fallbacks 逗号分隔] [--direct ...] [--direct-fallbacks 逗号分隔] [--split-mode direct_proxy|strict|cn_whitelist] [--strategy ...] [--optimistic true|false] [--auto-failover true|false] [--cache-capacity 8192] [--hijack true|false] [--resolve-ip true|false]")
 		return 2
 	}
 
 	fs := flag.NewFlagSet("dns set", flag.ContinueOnError)
 	remote := fs.String("remote", "", "当前主远端 DNS（经代理出口）")
 	fallbacks := fs.String("fallbacks", "", "逗号分隔的多厂商远端 DNS 候选列表")
-	direct := fs.String("direct", "", "直连 DNS（local 或国内 IP/DoH）")
+	direct := fs.String("direct", "", "主直连 DNS（local 或国内 IP/DoH）")
+	directFallbacks := fs.String("direct-fallbacks", "", "逗号分隔的直连 DNS 冗余候选列表（主用失败自动兜底）")
 	splitMode := fs.String("split-mode", "", "国内外分流模式：direct_proxy | strict | cn_whitelist")
 	strategy := fs.String("strategy", "", "解析策略：prefer_ipv4 | ipv4_only | prefer_ipv6 | ipv6_only | 空字符串(自动)")
 	hijack := fs.String("hijack", "", "true | false")
@@ -2141,7 +2202,7 @@ func cmdDNS(ctx *cliContext, args []string) int {
 			patch["remote_dns"] = *remote
 		}
 		if visited["fallbacks"] {
-			var list []string
+			list := []string{}
 			for _, item := range strings.Split(*fallbacks, ",") {
 				if trimmed := strings.TrimSpace(item); trimmed != "" {
 					list = append(list, trimmed)
@@ -2153,6 +2214,16 @@ func cmdDNS(ctx *cliContext, args []string) int {
 		if visited["direct"] {
 			d.DirectDNS = *direct
 			patch["direct_dns"] = *direct
+		}
+		if visited["direct-fallbacks"] {
+			list := []string{}
+			for _, item := range strings.Split(*directFallbacks, ",") {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					list = append(list, trimmed)
+				}
+			}
+			d.DirectDNSList = list
+			patch["direct_dns_list"] = list
 		}
 		if visited["split-mode"] {
 			d.SplitMode = *splitMode

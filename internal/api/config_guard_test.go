@@ -3,7 +3,9 @@ package api
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -446,5 +448,106 @@ func TestPatchEndpointsRevisionConflictDNSHostsAndIncrementalSSE(t *testing.T) {
 	case <-gotHeartbeat:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected lightweight event: heartbeat on SSE stream")
+	}
+}
+
+func startAPIMockUDPDNS(t *testing.T, delay time.Duration) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			pkt := append([]byte(nil), buf[:n]...)
+			go func(q []byte, to net.Addr) {
+				if delay > 0 {
+					time.Sleep(delay)
+				}
+				resp := make([]byte, len(q))
+				copy(resp, q)
+				binary.BigEndian.PutUint16(resp[2:4], 0x8180)
+				_, _ = pc.WriteTo(resp, to)
+			}(pkt, addr)
+		}
+	}()
+	return "udp://" + pc.LocalAddr().String()
+}
+
+func TestDirectDNSAndFinalActionAPIEndpoints(t *testing.T) {
+	slowAddr := startAPIMockUDPDNS(t, 45*time.Millisecond)
+	fastAddr := startAPIMockUDPDNS(t, 2*time.Millisecond)
+
+	cfg := guardConfigWithNode()
+	cfg.Routing.Whitelist = []string{"domain:keep.cn"}
+	cfg.DNS.DirectDNS = slowAddr
+	cfg.DNS.DirectDNSList = []string{slowAddr, fastAddr}
+	cfg.DNS.Hosts = []config.HostEntry{{Domain: "svc.internal.example", Addresses: []string{"10.0.0.5"}, Enabled: true}}
+	server, store := newGuardAPIServer(t, cfg)
+
+	// 1. PATCH /api/routing final_action=direct preserves mode & whitelist; bogus value returns 400.
+	recBad := sendGuardJSON(server, http.MethodPatch, "/api/routing", `{"final_action":"bogus"}`)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bogus final_action, got %d (%s)", recBad.Code, recBad.Body.String())
+	}
+	recFinal := sendGuardJSON(server, http.MethodPatch, "/api/routing", `{"final_action":"direct"}`)
+	if recFinal.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/routing final_action=direct failed: %d (%s)", recFinal.Code, recFinal.Body.String())
+	}
+	saved, _ := store.Load()
+	if saved.Routing.FinalAction != config.FinalActionDirect || !slices.Equal(saved.Routing.Whitelist, []string{"domain:keep.cn"}) {
+		t.Fatalf("PATCH final_action mismatch: %+v", saved.Routing)
+	}
+
+	// 2. PATCH /api/dns updating direct_dns_list preserves hosts & remote_dns.
+	recList := sendGuardJSON(server, http.MethodPatch, "/api/dns", `{"direct_dns_list":["`+slowAddr+`","`+fastAddr+`"]}`)
+	if recList.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/dns direct_dns_list failed: %d (%s)", recList.Code, recList.Body.String())
+	}
+	saved, _ = store.Load()
+	if len(saved.DNS.DirectDNSList) != 2 || len(saved.DNS.Hosts) != 1 {
+		t.Fatalf("PATCH direct_dns_list clobbered fields: %+v", saved.DNS)
+	}
+
+	// 3. POST /api/dns/direct/probe returns both mock direct DNS servers healthy.
+	recProbe := sendGuardJSON(server, http.MethodPost, "/api/dns/direct/probe", `{}`)
+	if recProbe.Code != http.StatusOK {
+		t.Fatalf("POST /api/dns/direct/probe failed: %d (%s)", recProbe.Code, recProbe.Body.String())
+	}
+	if !strings.Contains(recProbe.Body.String(), fastAddr) || !strings.Contains(recProbe.Body.String(), `"healthy"`) {
+		t.Fatalf("unexpected direct probe body: %s", recProbe.Body.String())
+	}
+
+	// 4. POST /api/dns/direct/select-fastest enforces If-Match 409 Conflict on stale revision (M1)
+	//    and succeeds with current revision, persisting fastAddr.
+	staleReq := httptest.NewRequest(http.MethodPost, "http://localhost/api/dns/direct/select-fastest", strings.NewReader(`{}`))
+	staleReq.RemoteAddr = "127.0.0.1:0"
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleReq.Header.Set("If-Match", `"999999"`)
+	staleRec := httptest.NewRecorder()
+	server.http.Handler.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for stale If-Match on select-fastest direct DNS, got %d (%s)", staleRec.Code, staleRec.Body.String())
+	}
+
+	recFast := sendGuardJSON(server, http.MethodPost, "/api/dns/direct/select-fastest", `{}`)
+	if recFast.Code != http.StatusOK {
+		t.Fatalf("POST /api/dns/direct/select-fastest failed: %d (%s)", recFast.Code, recFast.Body.String())
+	}
+	if recFast.Header().Get("X-Config-Revision") == "" {
+		t.Fatal("expected X-Config-Revision header on select-fastest direct DNS")
+	}
+	saved, _ = store.Load()
+	if saved.DNS.DirectDNS != fastAddr {
+		t.Fatalf("expected select-fastest to persist %s, got %s", fastAddr, saved.DNS.DirectDNS)
 	}
 }

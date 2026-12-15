@@ -702,6 +702,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/dns", s.handlePutDNS)
 	mux.HandleFunc("POST /api/dns/probe", s.handleProbeDNS)
 	mux.HandleFunc("POST /api/dns/select-fastest", s.handleSelectFastestDNS)
+	mux.HandleFunc("POST /api/dns/direct/probe", s.handleProbeDirectDNS)
+	mux.HandleFunc("POST /api/dns/direct/select-fastest", s.handleSelectFastestDirectDNS)
 	mux.HandleFunc("GET /api/dns/cache", s.handleGetDNSCache)
 	mux.HandleFunc("POST /api/dns/cache/flush", s.handleFlushDNSCache)
 	mux.HandleFunc("POST /api/dns/query", s.handleQueryDNS)
@@ -2678,6 +2680,7 @@ func (s *Server) handleGetRouting(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePutRouting(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Mode            *string   `json:"mode"`
+		FinalAction     *string   `json:"final_action"`
 		BypassPrivate   *bool     `json:"bypass_private"`
 		IPv6Mode        *string   `json:"ipv6_mode"`
 		BlockAds        *bool     `json:"block_ads"`
@@ -2700,6 +2703,9 @@ func (s *Server) handlePutRouting(w http.ResponseWriter, r *http.Request) {
 		next := c.Routing
 		if req.Mode != nil {
 			next.Mode = strings.TrimSpace(*req.Mode)
+		}
+		if req.FinalAction != nil && strings.TrimSpace(*req.FinalAction) != "" {
+			next.FinalAction = strings.TrimSpace(*req.FinalAction)
 		}
 		if req.BypassPrivate != nil {
 			next.BypassPrivate = *req.BypassPrivate
@@ -2747,6 +2753,7 @@ func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
 		RemoteDNS         *string             `json:"remote_dns"`
 		RemoteDNSList     *[]string           `json:"remote_dns_list"`
 		DirectDNS         *string             `json:"direct_dns"`
+		DirectDNSList     *[]string           `json:"direct_dns_list"`
 		Strategy          *string             `json:"strategy"`
 		SplitMode         *string             `json:"split_mode"`
 		HijackDNS         *bool               `json:"hijack_dns"`
@@ -2775,6 +2782,9 @@ func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.DirectDNS != nil {
 			next.DirectDNS = strings.TrimSpace(*req.DirectDNS)
+		}
+		if req.DirectDNSList != nil {
+			next.DirectDNSList = append([]string(nil), (*req.DirectDNSList)...)
 		}
 		if req.Strategy != nil {
 			next.Strategy = strings.TrimSpace(*req.Strategy)
@@ -2867,11 +2877,49 @@ func (s *Server) handleProbeDNS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSelectFastestDNS(w http.ResponseWriter, r *http.Request) {
-	sum, err := s.engine.SelectFastestRemoteDNS(r.Context())
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	sum, rev, err := s.engine.SelectFastestRemoteDNSChecked(r.Context(), expectedRev)
+	if err != nil {
+		if strings.Contains(err.Error(), "DNS 配置在测速期间已变更") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeConfigUpdateError(w, err)
+		return
+	}
+	setConfigRevisionHeaderValue(w, rev)
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleProbeDirectDNS(w http.ResponseWriter, r *http.Request) {
+	sum, err := s.engine.ProbeDirectDNS(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleSelectFastestDirectDNS(w http.ResponseWriter, r *http.Request) {
+	expectedRev, revErr := parseExpectedRevision(r)
+	if revErr != nil {
+		writeError(w, http.StatusBadRequest, revErr.Error())
+		return
+	}
+	sum, rev, err := s.engine.SelectFastestDirectDNSChecked(r.Context(), expectedRev)
+	if err != nil {
+		if strings.Contains(err.Error(), "DNS 配置在测速期间已变更") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeConfigUpdateError(w, err)
+		return
+	}
+	setConfigRevisionHeaderValue(w, rev)
 	writeJSON(w, http.StatusOK, sum)
 }
 

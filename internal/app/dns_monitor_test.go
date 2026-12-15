@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -179,5 +181,194 @@ func TestDNSProviderNamesOpenDNSAndDNSCacheStatusMetadata(t *testing.T) {
 	}
 	if got := eng.Config().DNS.RemoteDNS; got != "1.1.1.1" {
 		t.Fatalf("runtime failover must not mutate persisted cfg.DNS.RemoteDNS, got %q", got)
+	}
+}
+
+func startDelayedMockUDPDNS(t *testing.T, delay time.Duration) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 12 {
+				continue
+			}
+			q := append([]byte(nil), buf[:n]...)
+			go func(pkt []byte, to net.Addr) {
+				if delay > 0 {
+					time.Sleep(delay)
+				}
+				_, _ = pc.WriteTo(buildMockDNSAnswer(pkt), to)
+			}(q, addr)
+		}
+	}()
+	return "udp://" + pc.LocalAddr().String()
+}
+
+func startSilentDeadUDPDNS(t *testing.T) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			if _, _, err := pc.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+	return "udp://" + pc.LocalAddr().String()
+}
+
+func TestDirectDNSProbeSelectFastestAndRuntimeFailover(t *testing.T) {
+	// Verify newly added domestic DNS provider labels.
+	for addr, want := range map[string]string{
+		"114.114.114.114": "114 DNS",
+		"180.76.76.76":    "百度 DNS",
+		"117.50.10.10":    "OneDNS",
+		"101.226.4.6":     "DNSPai",
+	} {
+		if got := DNSProviderName(addr); got != want {
+			t.Fatalf("DNSProviderName(%q) = %q, want %q", addr, got, want)
+		}
+	}
+
+	slowAddr := startDelayedMockUDPDNS(t, 55*time.Millisecond)
+	fastAddr := startDelayedMockUDPDNS(t, 2*time.Millisecond)
+	deadAddr := startSilentDeadUDPDNS(t)
+
+	dir := t.TempDir()
+	t.Setenv("HS_PRX_BUNDLED_DIR", dir)
+	paths := config.PathsFromDirs(dir+"/cfg", dir+"/data")
+	eng, err := NewEngine(paths)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Shutdown() })
+
+	if _, err := eng.UpdateConfig(context.Background(), func(c *config.Config) error {
+		c.DNS.DirectDNS = slowAddr
+		c.DNS.DirectDNSList = []string{slowAddr, fastAddr, deadAddr}
+		return nil
+	}, false); err != nil {
+		t.Fatalf("UpdateConfig direct DNS list failed: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	// 1. ProbeDirectDNS tests all 3 local candidates without requiring a running proxy.
+	sum, err := eng.ProbeDirectDNS(ctx)
+	if err != nil {
+		t.Fatalf("ProbeDirectDNS failed: %v", err)
+	}
+	if len(sum.Servers) != 3 {
+		t.Fatalf("expected 3 direct DNS results, got %+v", sum.Servers)
+	}
+	byAddr := map[string]DNSServerStatus{}
+	for _, s := range sum.Servers {
+		byAddr[s.Address] = s
+	}
+	if byAddr[fastAddr].Status != "healthy" || byAddr[slowAddr].Status != "healthy" || byAddr[deadAddr].Status != "down" {
+		t.Fatalf("unexpected direct probe statuses: %+v", byAddr)
+	}
+	if byAddr[fastAddr].LatencyMS >= byAddr[slowAddr].LatencyMS {
+		t.Fatalf("expected fast (%dms) < slow (%dms)", byAddr[fastAddr].LatencyMS, byAddr[slowAddr].LatencyMS)
+	}
+
+	// 2. SelectFastestDirectDNS switches persisted DirectDNS to fastAddr (gap > 10ms).
+	res, err := eng.SelectFastestDirectDNS(ctx)
+	if err != nil {
+		t.Fatalf("SelectFastestDirectDNS failed: %v", err)
+	}
+	if !res.Changed || res.Active != fastAddr {
+		t.Fatalf("expected switch to fastAddr=%s, got %+v", fastAddr, res)
+	}
+	if got := eng.Config().DNS.DirectDNS; got != fastAddr {
+		t.Fatalf("expected persisted DirectDNS=%s, got %s", fastAddr, got)
+	}
+
+	// 3. Re-running SelectFastestDirectDNS stays on fastAddr with Changed=false.
+	res2, err := eng.SelectFastestDirectDNS(ctx)
+	if err != nil {
+		t.Fatalf("second SelectFastestDirectDNS failed: %v", err)
+	}
+	if res2.Changed || res2.Active != fastAddr {
+		t.Fatalf("expected no-op on already-fastest direct DNS, got %+v", res2)
+	}
+
+	// 4. applyDirectRuntimeView rotates failed primary to tail so sing-box's 1st backup is healthy.
+	viewCfg := config.DefaultConfig()
+	viewCfg.DNS.DirectDNS = deadAddr
+	viewCfg.DNS.DirectDNSList = []string{deadAddr, fastAddr, slowAddr}
+	applyDirectRuntimeView(&viewCfg, fastAddr)
+	if viewCfg.DNS.DirectDNS != fastAddr || len(viewCfg.DNS.DirectDNSList) != 3 || viewCfg.DNS.DirectDNSList[0] != fastAddr || viewCfg.DNS.DirectDNSList[1] != slowAddr || viewCfg.DNS.DirectDNSList[2] != deadAddr {
+		t.Fatalf("unexpected direct runtime view ordering: %+v", viewCfg.DNS)
+	}
+
+	// 5. Runtime direct DNS failover flag does NOT mutate persisted cfg.DNS.DirectDNS
+	//    and ActiveDirectBackupDNS matches sing-box's runtime backup order (L1).
+	eng.mu.Lock()
+	eng.runtimeDirectDNS = slowAddr
+	eng.mu.Unlock()
+	st := eng.DNSCacheStatus()
+	if !st.DirectRuntimeFailover || st.ActiveDirectDNS != slowAddr || st.PreferredDirectDNS != fastAddr {
+		t.Fatalf("unexpected direct runtime failover cache status: %+v", st)
+	}
+	if st.ActiveDirectBackupDNS != deadAddr {
+		t.Fatalf("expected ActiveDirectBackupDNS=%s (rotated away from failed preferred %s), got %q", deadAddr, fastAddr, st.ActiveDirectBackupDNS)
+	}
+	if got := eng.Config().DNS.DirectDNS; got != fastAddr {
+		t.Fatalf("runtime direct failover must not overwrite persisted DirectDNS, got %s", got)
+	}
+
+	// 6. M1: SelectFastestDirectDNSChecked rejects stale If-Match revision with ConfigConflictError.
+	_, curRev := eng.ConfigWithRevision()
+	if _, _, err := eng.SelectFastestDirectDNSChecked(ctx, curRev+99); err == nil {
+		t.Fatal("expected ConfigConflictError for stale expectedRev on SelectFastestDirectDNSChecked")
+	} else {
+		var conflict *ConfigConflictError
+		if !errors.As(err, &conflict) {
+			t.Fatalf("expected ConfigConflictError, got %T: %v", err, err)
+		}
+	}
+
+	// 7. M4: h3:// must NOT spoof TCP HTTPS health checks; return explicit unsupported error.
+	if _, _, err := probeSingleDirectDNSDetailed(ctx, "h3://1.1.1.1/dns-query", 2*time.Second); !errors.Is(err, errDNSHTTP3ProbeUnsupported) {
+		t.Fatalf("expected errDNSHTTP3ProbeUnsupported for h3:// direct probe, got %v", err)
+	}
+	if _, _, err := probeSingleRemoteDNSDetailed(ctx, "h3://1.1.1.1/dns-query", nil, 2*time.Second); !errors.Is(err, errDNSHTTP3ProbeUnsupported) {
+		t.Fatalf("expected errDNSHTTP3ProbeUnsupported for h3:// remote probe, got %v", err)
+	}
+
+	// 8. L2: Removing a candidate prunes stale entries from directDNSStates & disabling auto_failover clears ActiveDirectBackupDNS.
+	if _, err := eng.UpdateConfig(ctx, func(c *config.Config) error {
+		c.DNS.DirectDNS = fastAddr
+		c.DNS.DirectDNSList = []string{fastAddr}
+		c.DNS.AutoFailover = false
+		return nil
+	}, false); err != nil {
+		t.Fatalf("UpdateConfig prune test failed: %v", err)
+	}
+	eng.mu.RLock()
+	_, hasRemovedSlow := eng.directDNSStates[slowAddr]
+	_, hasRemovedDead := eng.directDNSStates[deadAddr]
+	eng.mu.RUnlock()
+	if hasRemovedSlow || hasRemovedDead {
+		t.Fatalf("L2 regression: removed direct DNS candidates still lingered in directDNSStates")
+	}
+	if st2 := eng.DNSCacheStatus(); st2.ActiveDirectBackupDNS != "" {
+		t.Fatalf("expected empty ActiveDirectBackupDNS when auto_failover=false, got %q", st2.ActiveDirectBackupDNS)
 	}
 }

@@ -121,12 +121,12 @@ func TestCompileModesAndUnmatchedDefaultProxy(t *testing.T) {
 		foundRemoteDetour := false
 		for _, item := range dnsServers {
 			s := item.(map[string]any)
-			if s["tag"] == TagDNSRemote && s["type"] == "https" && s["detour"] == "pool-ep-default" {
+			if s["tag"] == TagDNSRemote && s["type"] == "udp" && s["detour"] == "pool-ep-default" {
 				foundRemoteDetour = true
 			}
 		}
 		if !foundRemoteDetour {
-			t.Fatalf("mode %s missing remote DoH server detoured via pool-ep-default", mode)
+			t.Fatalf("mode %s missing fast remote UDP server detoured via pool-ep-default", mode)
 		}
 
 		// Verify unmatched catch-all for ep-default routes to pool-ep-default in ALL 3 modes,
@@ -287,6 +287,7 @@ func TestCompileIPv6RejectAndEnhancedRuleSets(t *testing.T) {
 	cfg.Routing.BlockAds = true
 	cfg.Routing.BlockUDP443 = true
 	cfg.Routing.Whitelist = []string{"allow.ads.example"}
+	cfg.DNS.ResolveForIPRules = true
 
 	raw, meta, err := Compile(CompileOptions{
 		Config:      cfg,
@@ -420,7 +421,179 @@ func TestCompileIPv6RejectAndEnhancedRuleSets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile(allow) failed: %v", err)
 	}
-	if strings.Contains(string(rawAllow), `"query_type"`) || strings.Contains(string(rawAllow), `"ip_version"`) {
-		t.Fatalf("ipv6_mode=allow must not emit AAAA or ip_version reject rules: %s", string(rawAllow))
+	if strings.Contains(string(rawAllow), `"query_type"`) {
+		t.Fatalf("ipv6_mode=allow must not emit AAAA block rule: %s", string(rawAllow))
+	}
+	var allowDoc map[string]any
+	if err := json.Unmarshal(rawAllow, &allowDoc); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range allowDoc["route"].(map[string]any)["rules"].([]any) {
+		r := item.(map[string]any)
+		if r["action"] == "reject" && (r["ip_version"] == float64(6) || r["type"] == "logical") {
+			t.Fatalf("ipv6_mode=allow must not emit IPv6 reject rule: %v", r)
+		}
+	}
+}
+
+func TestCompileDefaultSkipsResolveAndSplitsDNSAndHosts(t *testing.T) {
+	rulesDir := t.TempDir()
+	for _, f := range BundledRuleFilenames {
+		if err := os.WriteFile(filepath.Join(rulesDir, f), []byte("SRS-dummy-binary-payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Default config: resolve_for_ip_rules=false -> NO action:resolve, scoped sniff, AnyTLS warm pool, interrupt_exist_connections=false.
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "N1", Server: "n1.example.com", Port: 443, Password: "p1", Enabled: true},
+		{ID: "n2", Name: "N2", Server: "n2.example.com", Port: 443, Password: "p2", Enabled: true},
+	}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-default", Name: "Mixed", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: 23333, NodeIDs: []string{"n1", "n2"}, Enabled: true},
+	}
+	cfg.DNS.Hosts = []config.HostEntry{
+		{Domain: "custom.example.test", Addresses: []string{"192.0.2.10", "2001:db8::1"}, Enabled: true},
+		{Domain: "disabled.example.test", Addresses: []string{"192.0.2.20"}, Enabled: false},
+	}
+
+	raw, _, err := Compile(CompileOptions{
+		Config:      cfg,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile default failed: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify AnyTLS warm defaults + selector interrupt_exist_connections=false.
+	for _, item := range doc["outbounds"].([]any) {
+		ob := item.(map[string]any)
+		switch ob["tag"] {
+		case "node-n1":
+			if ob["idle_session_check_interval"] != "30s" || ob["idle_session_timeout"] != "90s" || ob["min_idle_session"] != float64(1) {
+				t.Fatalf("unexpected AnyTLS pool defaults on node-n1: %v", ob)
+			}
+		case "pool-ep-default":
+			if ob["interrupt_exist_connections"] != false {
+				t.Fatalf("expected selector interrupt_exist_connections=false, got %v", ob["interrupt_exist_connections"])
+			}
+		}
+	}
+
+	// Verify no action:resolve, no unconditional sniff, and custom host route-options BEFORE sniff.
+	routeRules := doc["route"].(map[string]any)["rules"].([]any)
+	idxHostOpt, idxFirstSniff := -1, -1
+	for i, item := range routeRules {
+		r := item.(map[string]any)
+		if r["action"] == "resolve" {
+			t.Fatalf("default config with resolve_for_ip_rules=false must not emit action:resolve")
+		}
+		if r["action"] == "route-options" && r["override_address"] == "192.0.2.10" {
+			idxHostOpt = i
+		}
+		if r["action"] == "sniff" {
+			if idxFirstSniff < 0 {
+				idxFirstSniff = i
+			}
+			if r["port"] == nil && r["ip_version"] == nil {
+				t.Fatalf("unconditional sniff must not be emitted: %v", r)
+			}
+		}
+	}
+	if idxHostOpt < 0 || idxFirstSniff < 0 || idxHostOpt >= idxFirstSniff {
+		t.Fatalf("expected custom host route-options before sniff: host=%d sniff=%d", idxHostOpt, idxFirstSniff)
+	}
+
+	// Verify dns-hosts server filters out public IPv6 when ipv6_mode=reject and sets empty path.
+	dnsServers := doc["dns"].(map[string]any)["servers"].([]any)
+	foundHostsSrv := false
+	for _, item := range dnsServers {
+		s := item.(map[string]any)
+		if s["tag"] == TagDNSHosts {
+			foundHostsSrv = true
+			predef := s["predefined"].(map[string]any)
+			ips := predef["custom.example.test"].([]any)
+			if len(ips) != 1 || ips[0] != "192.0.2.10" {
+				t.Fatalf("expected ipv6_mode=reject to keep only IPv4 in dns-hosts, got %v", ips)
+			}
+			if _, exists := predef["disabled.example.test"]; exists {
+				t.Fatalf("disabled custom host must not be compiled")
+			}
+		}
+	}
+	if !foundHostsSrv {
+		t.Fatalf("missing dns-hosts server")
+	}
+
+	// 2. cn_whitelist split mode emits evaluate + match_response + geoip-cn + speculative + action:resolve.
+	cfgCN := cfg.Clone()
+	cfgCN.DNS.SplitMode = config.DNSSplitCNWhitelist
+	rawCN, metaCN, err := Compile(CompileOptions{
+		Config:      cfgCN,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile cn_whitelist failed: %v", err)
+	}
+	if !metaCN.RemoteDNSActive {
+		t.Fatalf("expected RemoteDNSActive=true in cn_whitelist mode")
+	}
+	if !strings.Contains(string(rawCN), `"match_response"`) || !strings.Contains(string(rawCN), `"speculative"`) || !strings.Contains(string(rawCN), `"resolve"`) {
+		t.Fatalf("cn_whitelist missing expected evaluate/match_response/speculative/resolve rules")
+	}
+
+	// 3. whitelist mode must ignore stale blacklist CIDRs when deciding needsIPRules.
+	cfgWL := cfg.Clone()
+	cfgWL.Routing.Mode = config.RouteWhitelist
+	cfgWL.Routing.BypassPrivate = false
+	cfgWL.Routing.Blacklist = []string{"1.2.3.4/32"}
+	cfgWL.DNS.ResolveForIPRules = true
+	rawWL, _, err := Compile(CompileOptions{
+		Config:      cfgWL,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile whitelist failed: %v", err)
+	}
+	if strings.Contains(string(rawWL), `"action": "resolve"`) {
+		t.Fatalf("whitelist mode must not emit resolve solely for unused blacklist CIDRs")
+	}
+
+	// 4. CompileFingerprint ignores display-only changes and DNS candidate pool edits when active DNS unchanged.
+	fp1, err := CompileFingerprint(cfg, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDisplayOnly := cfg.Clone()
+	cfgDisplayOnly.Nodes[0].Name = "Renamed Node"
+	cfgDisplayOnly.Endpoints[0].Name = "Renamed Port"
+	cfgDisplayOnly.DNS.AutoFailover = !cfgDisplayOnly.DNS.AutoFailover
+	cfgDisplayOnly.DNS.RemoteDNSList = append(cfgDisplayOnly.DNS.RemoteDNSList, "https://146.112.41.2/dns-query")
+	fp2, err := CompileFingerprint(cfgDisplayOnly, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 != fp2 {
+		t.Fatalf("CompileFingerprint changed on non-data-plane edits: %s != %s", fp1, fp2)
+	}
+	cfgDataChange := cfg.Clone()
+	cfgDataChange.DNS.RemoteDNS = "8.8.8.8"
+	fp3, err := CompileFingerprint(cfgDataChange, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp3 {
+		t.Fatalf("CompileFingerprint did not change when RemoteDNS changed")
 	}
 }

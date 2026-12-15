@@ -93,9 +93,11 @@ func ParseAnyTLSURI(raw string) (Node, error) {
 
 	minIdle := 0
 	if v := strings.TrimSpace(q.Get("min_idle_session")); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
-			minIdle = parsed
+		parsed, err := strconv.Atoi(v)
+		if err != nil || parsed < 0 {
+			return Node{}, fmt.Errorf("无效的 min_idle_session 参数：%q", v)
 		}
+		minIdle = parsed
 	}
 
 	return Node{

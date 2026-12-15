@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -287,5 +288,126 @@ func TestLegacyIPv6UpgradeAndUnboundEndpointIsolation(t *testing.T) {
 	}
 	if got := cfg.EffectiveEndpointNodeIDs(ep); len(got) != 0 {
 		t.Fatalf("intentionally unbound legacy endpoint must stay empty (fail-closed), got %v", got)
+	}
+}
+
+func TestHostsParseNormalizeValidateAndLookup(t *testing.T) {
+	text := `
+# comment line
+10.0.0.8 API.Internal.Example api2.internal.example # dev cluster
+2001:db8::8 api.internal.example
+10.0.0.9 single.local
+`
+	entries, err := ParseHostsText(text)
+	if err != nil {
+		t.Fatalf("ParseHostsText failed: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 parsed host entries, got %d: %+v", len(entries), entries)
+	}
+	// api.internal.example must combine IPv4 + IPv6 in order.
+	ips, ok := LookupCustomHost(entries, "API.INTERNAL.EXAMPLE.")
+	if !ok || len(ips) != 2 || ips[0].String() != "10.0.0.8" || ips[1].String() != "2001:db8::8" {
+		t.Fatalf("LookupCustomHost mismatch: ok=%v ips=%v", ok, ips)
+	}
+	// Disabled host must not match LookupCustomHost.
+	entries[0].Enabled = false
+	if _, ok := LookupCustomHost(entries, "api.internal.example"); ok {
+		t.Fatal("disabled host entry must not match LookupCustomHost")
+	}
+
+	// Reject wildcards, IP-as-domain, ports, and invalid IPs.
+	for _, bad := range []string{"*.example.com", "1.2.3.4", "example.com:443", "bad host"} {
+		if _, err := NormalizeHostDomain(bad); err == nil {
+			t.Fatalf("expected error for invalid host domain %q", bad)
+		}
+	}
+	if err := ValidateHostEntries([]HostEntry{{Domain: "ok.example", Addresses: []string{"not-an-ip"}, Enabled: true}}); err == nil {
+		t.Fatal("expected error for invalid IP in host entry")
+	}
+}
+
+func TestDecodeConfigBytesLoadIfExistsCloneAndExplicitNodeIDs(t *testing.T) {
+	dir := t.TempDir()
+	paths := PathsFromDirs(filepath.Join(dir, "cfg"), filepath.Join(dir, "data"))
+	store := NewStore(paths)
+
+	// 1. Legacy prefer_ipv6 config loaded via LoadIfExists must match Load (ipv6_mode=allow).
+	raw := `{
+  "version": 1,
+  "dns": {"remote_dns": "https://1.1.1.1/dns-query", "direct_dns": "local", "strategy": "prefer_ipv6"},
+  "groups": [{"id":"grp-a","name":"A"},{"id":"grp-b","name":"B"}],
+  "nodes": [
+    {"id":"n1","name":"N1","group_id":"grp-a","server":"198.51.100.1","port":443,"password":"p","enabled":true},
+    {"id":"n2","name":"N2","group_id":"grp-b","server":"198.51.100.2","port":443,"password":"p","enabled":true}
+  ],
+  "endpoints": [
+    {"id":"ep-custom","name":"Custom","protocol":"mixed","listen":"127.0.0.1","port":23340,"node_ids":["n1","n2"],"enabled":true}
+  ]
+}`
+	if err := os.MkdirAll(paths.ConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.ConfigFile, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg1, exists, err := store.LoadIfExists()
+	if err != nil || !exists {
+		t.Fatalf("LoadIfExists failed: exists=%v err=%v", exists, err)
+	}
+	if cfg1.Routing.IPv6Mode != IPv6ModeAllow {
+		t.Fatalf("LoadIfExists should preserve ipv6_mode=allow for legacy prefer_ipv6, got %q", cfg1.Routing.IPv6Mode)
+	}
+	// Explicit cross-group ep.NodeIDs must stay preserved (GroupID="" and exact [n1 n2]), NOT expanded into a single group!
+	ep, ok := cfg1.FindEndpoint("ep-custom")
+	if !ok {
+		t.Fatal("ep-custom missing")
+	}
+	if ep.GroupID != "" || len(ep.NodeIDs) != 2 || ep.NodeIDs[0] != "n1" || ep.NodeIDs[1] != "n2" {
+		t.Fatalf("explicit cross-group node_ids were altered: %+v", ep)
+	}
+
+	// 2. Deep Clone must isolate slices including Hosts and NodeIDs.
+	cfg1.DNS.Hosts = []HostEntry{{Domain: "a.example", Addresses: []string{"10.0.0.1"}, Enabled: true}}
+	cp := cfg1.Clone()
+	cp.DNS.Hosts[0].Addresses[0] = "10.0.0.2"
+	cp.Endpoints[0].NodeIDs[0] = "mutated"
+	if cfg1.DNS.Hosts[0].Addresses[0] != "10.0.0.1" || cfg1.Endpoints[0].NodeIDs[0] != "n1" {
+		t.Fatal("Clone() did not deep-copy nested slices")
+	}
+
+	// 3. SplitMode validation and negative health rejection.
+	bad := DefaultConfig()
+	bad.DNS.SplitMode = "bogus_mode"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for invalid dns.split_mode")
+	}
+	badHealth := DefaultConfig()
+	badHealth.Health.IntervalSec = -5
+	if err := badHealth.Validate(); err == nil {
+		t.Fatal("expected error for negative health.interval_sec")
+	}
+
+	// 4. External Web full backup import must preserve host NotifyEvents & reject scope=all + mode=merge.
+	cur := DefaultConfig()
+	f := false
+	cur.Alerts.NotifyEvents.Failover = &f
+	env := ExportFullBackup(DefaultConfig(), "1.14.0")
+	envBytes, _ := json.Marshal(env)
+	if _, _, err := ApplyBackupImport(cur, BackupScopeAll, ImportModeMerge, envBytes, true); err == nil {
+		t.Fatal("expected error for scope=all with mode=merge")
+	}
+	// Reject malformed/empty backup envelope {"config":{}} and null-section payloads (S2).
+	for _, badRaw := range []string{`{"config":{}}`, `{"format":"hs-prx-backup","scope":"all","config":{}}`, `{"routing":null,"dns":null}`} {
+		if _, _, err := ApplyBackupImport(cur, BackupScopeAll, ImportModeReplace, []byte(badRaw), false); err == nil {
+			t.Fatalf("expected error for malformed full import %s", badRaw)
+		}
+	}
+	imported, _, err := ApplyBackupImport(cur, BackupScopeAll, ImportModeReplace, envBytes, true)
+	if err != nil {
+		t.Fatalf("external Web full import failed: %v", err)
+	}
+	if imported.Alerts.NotifyEvents.Failover == nil || *imported.Alerts.NotifyEvents.Failover != false {
+		t.Fatalf("external Web import overwrote host NotifyEvents.Failover: %+v", imported.Alerts.NotifyEvents)
 	}
 }

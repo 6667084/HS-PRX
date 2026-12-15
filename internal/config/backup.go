@@ -130,47 +130,104 @@ func ApplyBackupImport(cur Config, scope, mode string, raw []byte, isExternalWeb
 	}
 
 	if scope == BackupScopeAll {
+		if mode != ImportModeReplace {
+			return Config{}, ImportSummary{}, errors.New("完整配置导入仅支持 replace 覆盖模式（如需合并节点请使用「导入节点」）")
+		}
 		return importFullConfig(cur, trimmed, isExternalWeb)
 	}
 	return importNodesOnly(cur, mode, trimmed)
 }
 
+// ValidateFullConfigJSON verifies that raw JSON represents a genuine complete HS-PRX config object
+// (non-null object with at least 2 valid non-null core sections, and explicit array types for nodes/endpoints when present)
+// so truncated or malformed payloads like {"config":{}} or {"routing":null,"dns":null} can never wipe existing nodes/ports.
+func ValidateFullConfigJSON(raw []byte) error {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil || rawMap == nil {
+		return errors.New("完整配置必须是非空的 JSON 对象")
+	}
+	coreObjectKeys := []string{"routing", "dns", "health", "alerts", "updates", "api", "desktop"}
+	coreArrayKeys := []string{"endpoints", "nodes", "groups"}
+	nonNullCore := 0
+	for _, k := range coreObjectKeys {
+		v, ok := rawMap[k]
+		if !ok {
+			continue
+		}
+		t := bytes.TrimSpace(v)
+		if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+			return fmt.Errorf("完整配置字段 %q 不能为 null", k)
+		}
+		if t[0] != '{' {
+			return fmt.Errorf("完整配置字段 %q 必须是 JSON 对象", k)
+		}
+		nonNullCore++
+	}
+	for _, k := range coreArrayKeys {
+		v, ok := rawMap[k]
+		if !ok {
+			continue
+		}
+		t := bytes.TrimSpace(v)
+		if len(t) == 0 || bytes.Equal(t, []byte("null")) {
+			// Accept null for nodes/groups only when explicit full backup? No: require explicit array [] to clear!
+			return fmt.Errorf("完整配置字段 %q 不能为 null（如需清空请显式传 []）", k)
+		}
+		if t[0] != '[' {
+			return fmt.Errorf("完整配置字段 %q 必须是 JSON 数组", k)
+		}
+		nonNullCore++
+	}
+	if nonNullCore < 2 {
+		return errors.New("未识别到有效的 HS-PRX 完整配置文件（至少需包含两项非空核心配置段）")
+	}
+	return nil
+}
+
 func importFullConfig(cur Config, trimmed []byte, isExternalWeb bool) (Config, ImportSummary, error) {
-	var env BackupEnvelope
+	var envRaw struct {
+		Format string          `json:"format"`
+		Scope  string          `json:"scope"`
+		Config json.RawMessage `json:"config"`
+	}
 	var incoming Config
 	parsed := false
 
-	if err := json.Unmarshal(trimmed, &env); err == nil && (env.Format == BackupFormat || env.Config != nil || env.Scope != "") {
-		if env.Scope == BackupScopeNodes && env.Config == nil {
+	if err := json.Unmarshal(trimmed, &envRaw); err == nil && (envRaw.Format != "" || envRaw.Scope != "" || len(bytes.TrimSpace(envRaw.Config)) > 0) {
+		if envRaw.Format != "" && envRaw.Format != BackupFormat {
+			return Config{}, ImportSummary{}, fmt.Errorf("不支持的备份文件格式 %q", envRaw.Format)
+		}
+		if envRaw.Scope == BackupScopeNodes && len(bytes.TrimSpace(envRaw.Config)) == 0 {
 			return Config{}, ImportSummary{}, errors.New("该备份文件仅包含节点信息，请点击「导入节点」进行导入")
 		}
-		if env.Config == nil {
+		if envRaw.Scope != "" && envRaw.Scope != BackupScopeAll {
+			return Config{}, ImportSummary{}, fmt.Errorf("该备份文件范围为 %q，无法用于完整配置导入", envRaw.Scope)
+		}
+		cfgBytes := bytes.TrimSpace(envRaw.Config)
+		if len(cfgBytes) == 0 || bytes.Equal(cfgBytes, []byte("null")) {
 			return Config{}, ImportSummary{}, errors.New("备份文件中缺少完整的 config 配置字段")
 		}
-		incoming = *env.Config
+		if err := ValidateFullConfigJSON(cfgBytes); err != nil {
+			return Config{}, ImportSummary{}, fmt.Errorf("备份 config 字段无效：%w", err)
+		}
+		decoded, decErr := DecodeConfigBytes(cfgBytes)
+		if decErr != nil {
+			return Config{}, ImportSummary{}, fmt.Errorf("解析备份 config 字段失败：%w", decErr)
+		}
+		incoming = decoded
 		parsed = true
 	}
 
 	if !parsed {
 		// Also accept a raw HS-PRX config.json file directly for convenient migration.
-		var rawProbe map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &rawProbe); err != nil {
-			return Config{}, ImportSummary{}, fmt.Errorf("解析完整配置 JSON 失败：%w", err)
+		if err := ValidateFullConfigJSON(trimmed); err != nil {
+			return Config{}, ImportSummary{}, err
 		}
-		hasConfigMarker := false
-		for _, k := range []string{"endpoints", "routing", "dns", "health", "nodes"} {
-			if _, ok := rawProbe[k]; ok {
-				hasConfigMarker = true
-				break
-			}
+		decoded, decErr := DecodeConfigBytes(trimmed)
+		if decErr != nil {
+			return Config{}, ImportSummary{}, fmt.Errorf("解析配置 JSON 失败：%w", decErr)
 		}
-		if !hasConfigMarker {
-			return Config{}, ImportSummary{}, errors.New("未识别到有效的 HS-PRX 完整配置文件")
-		}
-		incoming = DefaultConfig()
-		if err := json.Unmarshal(trimmed, &incoming); err != nil {
-			return Config{}, ImportSummary{}, fmt.Errorf("解析配置 JSON 失败：%w", err)
-		}
+		incoming = decoded
 	}
 
 	// Reject redacted node backups where passwords were stripped.
@@ -187,6 +244,7 @@ func importFullConfig(cur Config, trimmed []byte, isExternalWeb bool) (Config, I
 		incoming.Desktop = cur.Desktop
 		incoming.Alerts.DesktopNotify = cur.Alerts.DesktopNotify
 		incoming.Alerts.CriticalPopup = cur.Alerts.CriticalPopup
+		incoming.Alerts.NotifyEvents = cur.Alerts.NotifyEvents
 	}
 
 	incoming.Normalize()
@@ -353,7 +411,7 @@ func importNodesOnly(cur Config, mode string, trimmed []byte) (Config, ImportSum
 		} else if _, exists := groupByID[newID]; exists {
 			newID = NewID("grp")
 		}
-		next.Groups = append(next.Groups, NodeGroup{ID: newID, Name: name})
+		next.Groups = append(next.Groups, NodeGroup{ID: newID, Name: name, Strategy: g.Strategy})
 		groupByID[newID] = newID
 		groupByName[strings.ToLower(name)] = newID
 		if origID != "" {
@@ -405,7 +463,10 @@ func nodeDedupeKey(n Node) string {
 	return strings.ToLower(strings.TrimSpace(n.Server)) + "|" +
 		fmt.Sprintf("%d", n.Port) + "|" +
 		n.Password + "|" +
-		strings.ToLower(strings.TrimSpace(n.SNI))
+		strings.ToLower(strings.TrimSpace(n.SNI)) + "|" +
+		strings.ToLower(strings.Join(n.ALPN, ",")) + "|" +
+		strings.ToLower(strings.TrimSpace(n.Fingerprint)) + "|" +
+		fmt.Sprintf("%t", n.Insecure)
 }
 
 func parseNodesPayload(trimmed []byte) ([]NodeGroup, []Node, error) {

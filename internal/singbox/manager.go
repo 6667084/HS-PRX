@@ -199,53 +199,88 @@ func QueryBinaryVersion(ctx context.Context, binPath string) (string, error) {
 	return strings.TrimSpace(strings.Split(string(out), "\n")[0]), nil
 }
 
-// ValidateConfig compiles and checks cfg against sing-box without touching any running child.
-func (m *Manager) ValidateConfig(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
+// PreparedConfig holds a compiled and pre-checked runtime sing-box configuration so Reload can
+// execute hs-prx-core check exactly ONCE (before stopping the live core) and start the verified
+// artifact directly without repeating checks during the downtime window.
+type PreparedConfig struct {
+	compiled    []byte
+	meta        *CompiledMeta
+	binInfo     BinaryInfo
+	version     string
+	clashAddr   string
+	clashSecret string
+	probeAddr   string
+	probeSecret string
+}
+
+// PrepareConfig compiles cfg and validates it once via `hs-prx-core check` without touching any running child.
+func (m *Manager) PrepareConfig(ctx context.Context, cfg config.Config, initialActive map[string]string) (*PreparedConfig, error) {
 	if err := m.paths.Ensure(); err != nil {
-		return err
+		return nil, err
 	}
 	_, _ = SeedBundledRules(m.paths.RulesDir)
 	binInfo, err := m.ResolveBinaryInfo(ctx, cfg.Updates.CoreBinaryPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	binPath := binInfo.Path
+	ver := binInfo.Version
+	if ver == "" {
+		ver, _ = QueryBinaryVersion(ctx, binInfo.Path)
+	}
 	clashAddr, probeAddr, err := allocTwoLoopbackAddrs()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	compiled, _, err := Compile(CompileOptions{
+	clashSecret := config.RandomSecret(16)
+	probeSecret := config.RandomSecret(16)
+
+	compiled, meta, err := Compile(CompileOptions{
 		Config:        cfg,
 		RulesDir:      m.paths.RulesDir,
 		ClashAddr:     clashAddr,
-		ClashSecret:   "check-secret",
+		ClashSecret:   clashSecret,
 		ProbeAddr:     probeAddr,
-		ProbeSecret:   "check-probe",
+		ProbeSecret:   probeSecret,
 		LogLevel:      "warn",
 		InitialActive: initialActive,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmpCfg := filepath.Join(m.paths.RuntimeDir, checkConfigName)
 	if err := writeFileAtomic(tmpCfg, compiled, 0o600); err != nil {
-		return err
+		return nil, err
 	}
 	defer os.Remove(tmpCfg)
 
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := coreCommand(checkCtx, binPath, "check", "-c", tmpCfg).CombinedOutput()
+	out, err := coreCommand(checkCtx, binInfo.Path, "check", "-c", tmpCfg).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(out)))
 	}
-	return nil
+	return &PreparedConfig{
+		compiled:    compiled,
+		meta:        meta,
+		binInfo:     binInfo,
+		version:     ver,
+		clashAddr:   clashAddr,
+		clashSecret: clashSecret,
+		probeAddr:   probeAddr,
+		probeSecret: probeSecret,
+	}, nil
+}
+
+// ValidateConfig compiles and checks cfg against sing-box without touching any running child.
+func (m *Manager) ValidateConfig(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
+	_, err := m.PrepareConfig(ctx, cfg, initialActive)
+	return err
 }
 
 func (m *Manager) Start(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	return m.startLocked(ctx, cfg, initialActive)
+	return m.startLocked(ctx, cfg, initialActive, nil)
 }
 
 func (m *Manager) Stop() error {
@@ -254,23 +289,44 @@ func (m *Manager) Stop() error {
 	return m.stopLocked()
 }
 
-// Reload validates the new config BEFORE stopping the currently running sing-box, so an invalid
-// candidate never takes down a working gateway.
+// Reload validates the new config ONCE BEFORE stopping the currently running sing-box, then swaps
+// directly to the verified config without repeating sing-box check during the blackout window.
 func (m *Manager) Reload(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	if err := m.ValidateConfig(ctx, cfg, initialActive); err != nil {
+	prep, err := m.PrepareConfig(ctx, cfg, initialActive)
+	if err != nil {
 		m.setError(err)
 		return err
 	}
 	if err := m.stopLocked(); err != nil {
 		return err
 	}
-	return m.startLocked(ctx, cfg, initialActive)
+	return m.startLocked(ctx, cfg, initialActive, prep)
 }
 
-func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialActive map[string]string) error {
+// ReloadPrepared swaps directly to an already-prepared and pre-checked configuration without
+// running another sing-box check.
+func (m *Manager) ReloadPrepared(ctx context.Context, cfg config.Config, initialActive map[string]string, prep *PreparedConfig) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if prep == nil {
+		var err error
+		prep, err = m.PrepareConfig(ctx, cfg, initialActive)
+		if err != nil {
+			m.setError(err)
+			return err
+		}
+	}
+	if err := m.stopLocked(); err != nil {
+		return err
+	}
+	return m.startLocked(ctx, cfg, initialActive, prep)
+}
+
+func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialActive map[string]string, prep *PreparedConfig) error {
 	m.mu.RLock()
 	alreadyRunning := m.running
 	m.mu.RUnlock()
@@ -287,50 +343,46 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 	// started by a pre-1.11 version under the old runtime file names).
 	m.reapStalePID()
 
-	binInfo, err := m.ResolveBinaryInfo(ctx, cfg.Updates.CoreBinaryPath)
-	if err != nil {
-		m.setError(err)
-		return err
+	var (
+		binInfo     BinaryInfo
+		ver         string
+		clashAddr   string
+		clashSecret string
+		probeAddr   string
+		probeSecret string
+		compiled    []byte
+		meta        *CompiledMeta
+	)
+
+	if prep != nil {
+		binInfo = prep.binInfo
+		ver = prep.version
+		clashAddr = prep.clashAddr
+		clashSecret = prep.clashSecret
+		probeAddr = prep.probeAddr
+		probeSecret = prep.probeSecret
+		compiled = prep.compiled
+		meta = prep.meta
+	} else {
+		var err error
+		prep, err = m.PrepareConfig(ctx, cfg, initialActive)
+		if err != nil {
+			m.setError(err)
+			return err
+		}
+		binInfo = prep.binInfo
+		ver = prep.version
+		clashAddr = prep.clashAddr
+		clashSecret = prep.clashSecret
+		probeAddr = prep.probeAddr
+		probeSecret = prep.probeSecret
+		compiled = prep.compiled
+		meta = prep.meta
 	}
 	binPath := binInfo.Path
-	ver := binInfo.Version
-	if ver == "" {
-		ver, _ = QueryBinaryVersion(ctx, binPath)
-	}
-
-	clashAddr, probeAddr, err := allocTwoLoopbackAddrs()
-	if err != nil {
-		return err
-	}
-	clashSecret := config.RandomSecret(16)
-	probeSecret := config.RandomSecret(16)
-
-	compiled, meta, err := Compile(CompileOptions{
-		Config:        cfg,
-		RulesDir:      m.paths.RulesDir,
-		ClashAddr:     clashAddr,
-		ClashSecret:   clashSecret,
-		ProbeAddr:     probeAddr,
-		ProbeSecret:   probeSecret,
-		LogLevel:      "warn",
-		InitialActive: initialActive,
-	})
-	if err != nil {
-		m.setError(err)
-		return err
-	}
 
 	cfgPath := m.runtimeConfigPath()
 	if err := writeFileAtomic(cfgPath, compiled, 0o600); err != nil {
-		m.setError(err)
-		return err
-	}
-
-	checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
-	defer checkCancel()
-	checkOut, checkErr := coreCommand(checkCtx, binPath, "check", "-c", cfgPath).CombinedOutput()
-	if checkErr != nil {
-		err := fmt.Errorf("sing-box config check failed: %s", strings.TrimSpace(string(checkOut)))
 		m.setError(err)
 		return err
 	}
@@ -552,6 +604,53 @@ func (m *Manager) SelectOutbound(ctx context.Context, endpointID, nodeID string)
 		return errors.New("代理内核未运行")
 	}
 	return clash.SelectOutbound(ctx, EndpointPoolTag(endpointID), NodeTag(nodeID))
+}
+
+// GetSelectedNode queries the live sing-box selector for endpointID and returns the active node ID.
+func (m *Manager) GetSelectedNode(ctx context.Context, endpointID string) (string, error) {
+	m.mu.RLock()
+	clash := m.clashClient
+	ready := m.running && m.ready
+	m.mu.RUnlock()
+	if !ready || clash == nil {
+		return "", errors.New("代理内核未运行")
+	}
+	info, err := clash.GetProxy(ctx, EndpointPoolTag(endpointID))
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimPrefix(strings.TrimSpace(info.Now), "node-"), nil
+}
+
+// FlushDNSCache clears sing-box's live DNS cache without restarting the core.
+func (m *Manager) FlushDNSCache(ctx context.Context) error {
+	m.mu.RLock()
+	clash := m.clashClient
+	ready := m.running && m.ready
+	m.mu.RUnlock()
+	if !ready || clash == nil {
+		return errors.New("代理内核未运行")
+	}
+	return clash.FlushDNSCache(ctx)
+}
+
+// QueryDNS queries sing-box's live DNS router via Clash API GET /dns/query.
+func (m *Manager) QueryDNS(ctx context.Context, name, qtype string) (DNSQueryResult, error) {
+	m.mu.RLock()
+	clash := m.clashClient
+	ready := m.running && m.ready
+	m.mu.RUnlock()
+	if !ready || clash == nil {
+		return DNSQueryResult{}, errors.New("代理内核未运行")
+	}
+	return clash.QueryDNS(ctx, name, qtype)
+}
+
+// RemoteDNSActive reports whether the currently compiled running core actively routes traffic to dns-remote.
+func (m *Manager) RemoteDNSActive() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.running && m.ready && m.meta != nil && m.meta.RemoteDNSActive
 }
 
 func (m *Manager) ProbeEndpoint() (addr, secret string, generation uint64, ok bool) {

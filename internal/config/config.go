@@ -43,17 +43,28 @@ const (
 	GroupStrategyOrder   = "order"
 	GroupStrategyFastest = "fastest"
 
-	DefaultRemoteDNS = "https://1.1.1.1/dns-query"
+	DefaultRemoteDNS = "1.1.1.1"
 	DefaultDirectDNS = "local"
 )
 
-// DefaultRemoteDNSList provides multiple independent encrypted DNS vendors using literal-IP DoH
-// so there is zero bootstrap lookup overhead and no single-provider point of failure.
+// DefaultRemoteDNSList provides multiple independent fast UDP/53 DNS vendors detoured strictly
+// through the encrypted AnyTLS proxy tunnel (zero TLS-over-TLS overhead, zero ISP leak).
 var DefaultRemoteDNSList = []string{
-	"https://1.1.1.1/dns-query",      // Cloudflare
-	"https://8.8.8.8/dns-query",      // Google
-	"https://9.9.9.9/dns-query",      // Quad9
-	"https://94.140.14.14/dns-query", // AdGuard
+	"1.1.1.1",        // Cloudflare
+	"8.8.8.8",        // Google
+	"9.9.9.9",        // Quad9
+	"94.140.14.14",   // AdGuard
+	"208.67.222.222", // OpenDNS
+}
+
+// DefaultEncryptedRemoteDNSList provides multiple independent encrypted DoH DNS vendors using
+// literal-IP TLS SAN endpoints (zero bootstrap lookup overhead) for users who explicitly want DoH.
+var DefaultEncryptedRemoteDNSList = []string{
+	"https://1.1.1.1/dns-query",       // Cloudflare
+	"https://8.8.8.8/dns-query",       // Google
+	"https://9.9.9.9/dns-query",       // Quad9
+	"https://94.140.14.14/dns-query",  // AdGuard
+	"https://146.112.41.2/dns-query",  // OpenDNS (verified IP SAN)
 }
 
 type Config struct {
@@ -199,15 +210,17 @@ type RoutingConfig struct {
 }
 
 type DNSConfig struct {
-	RemoteDNS         string   `json:"remote_dns"`           // Active/preferred encrypted DoH/DoH3/DoT routed via proxy pool
-	RemoteDNSList     []string `json:"remote_dns_list"`      // Multi-vendor backup encrypted DNS pool for failover & fastest selection
-	DirectDNS         string   `json:"direct_dns"`           // "local" or udp://IP / https://... used only for CN/LAN/bootstrap
-	Strategy          string   `json:"strategy"`             // "" | prefer_ipv4 | ipv4_only | prefer_ipv6
-	HijackDNS         bool     `json:"hijack_dns"`           // Intercept raw DNS traffic sent through proxy ports
-	ResolveForIPRules bool     `json:"resolve_for_ip_rules"` // Resolve domain via leak-free split DNS before geoip-cn / ip_cidr / ip_is_private
-	CacheCapacity     int      `json:"cache_capacity"`       // DNS in-memory cache capacity (default 8192)
-	OptimisticCache   bool     `json:"optimistic_cache"`     // RFC 8767 optimistic cache: instant 0ms hit with background refresh
-	AutoFailover      bool     `json:"auto_failover"`        // Automatically fail over to healthy backup DNS vendor on outage
+	RemoteDNS         string      `json:"remote_dns"`           // Active/preferred remote DNS (UDP/DoH/DoH3/DoT) routed via proxy pool
+	RemoteDNSList     []string    `json:"remote_dns_list"`      // Multi-vendor backup remote DNS pool for failover & fastest selection
+	DirectDNS         string      `json:"direct_dns"`           // "local" or udp://IP / https://... used for CN/LAN/bootstrap
+	Strategy          string      `json:"strategy"`             // "" | prefer_ipv4 | ipv4_only | prefer_ipv6 | ipv6_only
+	SplitMode         string      `json:"split_mode,omitempty"` // direct_proxy (default) | strict | cn_whitelist
+	HijackDNS         bool        `json:"hijack_dns"`           // Intercept raw DNS traffic sent through proxy ports
+	ResolveForIPRules bool        `json:"resolve_for_ip_rules"` // Resolve domain via split DNS before geoip-cn / ip_cidr / ip_is_private
+	CacheCapacity     int         `json:"cache_capacity"`       // DNS in-memory cache capacity (default 8192)
+	OptimisticCache   bool        `json:"optimistic_cache"`     // RFC 8767 optimistic cache: instant 0ms hit with background refresh
+	AutoFailover      bool        `json:"auto_failover"`        // Automatically fail over to healthy backup DNS vendor on outage
+	Hosts             []HostEntry `json:"hosts,omitempty"`      // Manual static domain -> IP mappings applied across direct & proxy traffic
 }
 
 type HealthConfig struct {
@@ -376,17 +389,19 @@ func DefaultConfig() Config {
 			RemoteDNSList:     append([]string(nil), DefaultRemoteDNSList...),
 			DirectDNS:         DefaultDirectDNS,
 			Strategy:          "prefer_ipv4",
+			SplitMode:         DNSSplitDirectProxy,
 			HijackDNS:         true,
-			ResolveForIPRules: true,
+			ResolveForIPRules: false,
 			CacheCapacity:     8192,
 			OptimisticCache:   true,
 			AutoFailover:      true,
+			Hosts:             []HostEntry{},
 		},
 		Health: HealthConfig{
 			IntervalSec:      10,
 			TimeoutMS:        5000,
-			FailThreshold:    2,
-			RecoverThreshold: 2,
+			FailThreshold:    3,
+			RecoverThreshold: 3,
 			ProbeURL:         "https://www.gstatic.com/generate_204",
 			AutoRecover:      true,
 		},
@@ -604,29 +619,34 @@ func (c *Config) Normalize() {
 		c.DNS.DirectDNS = DefaultDirectDNS
 	}
 	c.DNS.Strategy = strings.TrimSpace(c.DNS.Strategy)
-	if c.DNS.CacheCapacity <= 0 {
+	c.DNS.SplitMode = strings.ToLower(strings.TrimSpace(c.DNS.SplitMode))
+	if c.DNS.SplitMode == "" {
+		c.DNS.SplitMode = DNSSplitDirectProxy
+	}
+	c.DNS.Hosts = NormalizeHostEntries(c.DNS.Hosts)
+	if c.DNS.CacheCapacity == 0 {
 		c.DNS.CacheCapacity = 8192
 	}
-	if c.Health.IntervalSec <= 0 {
+	if c.Health.IntervalSec == 0 {
 		c.Health.IntervalSec = 10
 	}
-	if c.Health.TimeoutMS <= 0 {
+	if c.Health.TimeoutMS == 0 {
 		c.Health.TimeoutMS = 5000
 	}
-	if c.Health.FailThreshold <= 0 {
-		c.Health.FailThreshold = 2
+	if c.Health.FailThreshold == 0 {
+		c.Health.FailThreshold = 3
 	}
-	if c.Health.RecoverThreshold <= 0 {
-		c.Health.RecoverThreshold = 2
+	if c.Health.RecoverThreshold == 0 {
+		c.Health.RecoverThreshold = 3
 	}
 	if strings.TrimSpace(c.Health.ProbeURL) == "" {
 		c.Health.ProbeURL = "https://www.gstatic.com/generate_204"
 	}
 	c.Alerts.NotifyEvents.Normalize()
-	if c.Updates.CoreIntervalHours <= 0 {
+	if c.Updates.CoreIntervalHours == 0 {
 		c.Updates.CoreIntervalHours = 24
 	}
-	if c.Updates.RulesIntervalHours <= 0 {
+	if c.Updates.RulesIntervalHours == 0 {
 		c.Updates.RulesIntervalHours = 24
 	}
 }
@@ -722,13 +742,13 @@ func (c Config) Validate() error {
 			return fmt.Errorf("节点 %q 缺少密码", n.ID)
 		}
 		if n.IdleSessionCheckInterval != "" {
-			if _, err := time.ParseDuration(n.IdleSessionCheckInterval); err != nil {
-				return fmt.Errorf("节点 %q 空闲会话检测间隔格式无效：%w", n.ID, err)
+			if d, err := time.ParseDuration(n.IdleSessionCheckInterval); err != nil || d <= 0 {
+				return fmt.Errorf("节点 %q 空闲会话检测间隔格式无效或必须大于 0", n.ID)
 			}
 		}
 		if n.IdleSessionTimeout != "" {
-			if _, err := time.ParseDuration(n.IdleSessionTimeout); err != nil {
-				return fmt.Errorf("节点 %q 空闲会话超时格式无效：%w", n.ID, err)
+			if d, err := time.ParseDuration(n.IdleSessionTimeout); err != nil || d <= 0 {
+				return fmt.Errorf("节点 %q 空闲会话超时格式无效或必须大于 0", n.ID)
 			}
 		}
 		if n.MinIdleSession < 0 {
@@ -782,11 +802,13 @@ func (c Config) Validate() error {
 				return fmt.Errorf("代理端口 %q 引用了不存在的节点 %q", ep.ID, nid)
 			}
 		}
-		if ep.GroupID == "" {
-			return fmt.Errorf("代理端口 %q 必须绑定一个节点分组", ep.ID)
+		if ep.GroupID == "" && len(ep.NodeIDs) == 0 {
+			return fmt.Errorf("代理端口 %q 必须绑定一个节点分组或指定节点队列", ep.ID)
 		}
-		if _, ok := groupSet[ep.GroupID]; !ok {
-			return fmt.Errorf("代理端口 %q 引用了不存在的节点分组 %q", ep.ID, ep.GroupID)
+		if ep.GroupID != "" {
+			if _, ok := groupSet[ep.GroupID]; !ok {
+				return fmt.Errorf("代理端口 %q 引用了不存在的节点分组 %q", ep.ID, ep.GroupID)
+			}
 		}
 		if ep.Enabled {
 			for _, prev := range binds {
@@ -847,6 +869,14 @@ func (c Config) Validate() error {
 	case "", "prefer_ipv4", "ipv4_only", "prefer_ipv6", "ipv6_only":
 	default:
 		return fmt.Errorf("不支持的 DNS 解析策略 %q", c.DNS.Strategy)
+	}
+	switch c.DNS.SplitMode {
+	case "", DNSSplitDirectProxy, DNSSplitStrict, DNSSplitCNWhitelist:
+	default:
+		return fmt.Errorf("不支持的国内外分流解析模式 %q（仅支持 direct_proxy、strict 或 cn_whitelist）", c.DNS.SplitMode)
+	}
+	if err := ValidateHostEntries(c.DNS.Hosts); err != nil {
+		return err
 	}
 
 	if c.Health.IntervalSec < 1 || c.Health.IntervalSec > 3600 {
@@ -940,10 +970,74 @@ func addrsConflict(a, b netip.Addr) bool {
 	return false
 }
 
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 func (c Config) Clone() Config {
-	raw, _ := json.Marshal(c)
-	var out Config
-	_ = json.Unmarshal(raw, &out)
+	out := c
+	out.API.WebUIEnabled = cloneBoolPtr(c.API.WebUIEnabled)
+	out.API.PublicHosts = cloneStrings(c.API.PublicHosts)
+
+	out.Desktop.PopoverShowSwitch = cloneBoolPtr(c.Desktop.PopoverShowSwitch)
+	out.Desktop.PopoverShowRouting = cloneBoolPtr(c.Desktop.PopoverShowRouting)
+	out.Desktop.PopoverOrder = cloneStrings(c.Desktop.PopoverOrder)
+	out.Desktop.PopoverHidden = cloneStrings(c.Desktop.PopoverHidden)
+
+	if c.Groups != nil {
+		out.Groups = make([]NodeGroup, len(c.Groups))
+		copy(out.Groups, c.Groups)
+	}
+	if c.Nodes != nil {
+		out.Nodes = make([]Node, len(c.Nodes))
+		for i, n := range c.Nodes {
+			n.ALPN = cloneStrings(n.ALPN)
+			out.Nodes[i] = n
+		}
+	}
+	if c.Endpoints != nil {
+		out.Endpoints = make([]Endpoint, len(c.Endpoints))
+		for i, ep := range c.Endpoints {
+			ep.NodeIDs = cloneStrings(ep.NodeIDs)
+			out.Endpoints[i] = ep
+		}
+	}
+
+	out.Routing.Whitelist = cloneStrings(c.Routing.Whitelist)
+	out.Routing.Blacklist = cloneStrings(c.Routing.Blacklist)
+	out.Routing.Block = cloneStrings(c.Routing.Block)
+
+	out.DNS.RemoteDNSList = cloneStrings(c.DNS.RemoteDNSList)
+	if c.DNS.Hosts != nil {
+		out.DNS.Hosts = make([]HostEntry, len(c.DNS.Hosts))
+		for i, h := range c.DNS.Hosts {
+			h.Addresses = cloneStrings(h.Addresses)
+			out.DNS.Hosts[i] = h
+		}
+	}
+
+	out.Alerts.NotifyEvents = AlertEventSwitches{
+		AllDown:       cloneBoolPtr(c.Alerts.NotifyEvents.AllDown),
+		Failover:      cloneBoolPtr(c.Alerts.NotifyEvents.Failover),
+		Recovered:     cloneBoolPtr(c.Alerts.NotifyEvents.Recovered),
+		FastestSwitch: cloneBoolPtr(c.Alerts.NotifyEvents.FastestSwitch),
+		DNSSwitch:     cloneBoolPtr(c.Alerts.NotifyEvents.DNSSwitch),
+		Updates:       cloneBoolPtr(c.Alerts.NotifyEvents.Updates),
+		System:        cloneBoolPtr(c.Alerts.NotifyEvents.System),
+	}
 	return out
 }
 
@@ -1128,13 +1222,9 @@ func (c *Config) normalizeGroupsAndBindings() {
 			continue
 		}
 
-		// Overlap fallback: bind endpoint to the group that owns its primary node.
-		primaryGID := c.Nodes[nodeIdxByID[ep.NodeIDs[0]]].GroupID
-		if primaryGID == "" {
-			primaryGID = ensureDefaultGroup()
-		}
-		ep.GroupID = primaryGID
-		ep.NodeIDs = []string{}
+		// Preserve explicit custom node queue (subset or cross-group selection) intact instead of
+		// silently replacing it with an unrelated whole group.
+		ep.GroupID = ""
 	}
 
 	// 2. Assign any remaining ungrouped nodes to the default group.
@@ -1283,6 +1373,23 @@ func (s *Store) withFileLock(exclusive bool, fn func() error) error {
 	return fn()
 }
 
+// DecodeConfigBytes unmarshals persisted or imported JSON into a clean Config baseline so
+// DefaultConfig's slice defaults (such as ep-default.GroupID or ipv6_mode=reject) never leak
+// into legacy or customized configs across Load, LoadIfExists, Update, and BackupImport.
+func DecodeConfigBytes(data []byte) (Config, error) {
+	cfg := DefaultConfig()
+	cfg.Groups = nil
+	cfg.Endpoints = nil
+	cfg.Routing.IPv6Mode = ""
+	cfg.DNS.RemoteDNSList = nil
+	cfg.DNS.Hosts = nil
+	cfg.Desktop.PopoverOrder = nil
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
 // LoadIfExists reads config.json without creating one on disk (used by read-only CLI commands like help/version).
 func (s *Store) LoadIfExists() (Config, bool, error) {
 	s.mu.RLock()
@@ -1294,8 +1401,8 @@ func (s *Store) LoadIfExists() (Config, bool, error) {
 	if err != nil {
 		return Config{}, false, err
 	}
-	cfg := DefaultConfig()
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	cfg, err := DecodeConfigBytes(data)
+	if err != nil {
 		return Config{}, false, err
 	}
 	cfg.Normalize()
@@ -1317,13 +1424,8 @@ func (s *Store) Load() (Config, error) {
 		if err != nil {
 			return fmt.Errorf("read config: %w", err)
 		}
-		cfg = DefaultConfig()
-		// Clear slice defaults & IPv6Mode before unmarshaling so Go's json.Unmarshal never
-		// leaks DefaultConfig's ep-default.GroupID or ipv6_mode=reject into legacy configs.
-		cfg.Groups = nil
-		cfg.Endpoints = nil
-		cfg.Routing.IPv6Mode = ""
-		if err := json.Unmarshal(data, &cfg); err != nil {
+		cfg, err = DecodeConfigBytes(data)
+		if err != nil {
 			return fmt.Errorf("parse config %s: %w", s.paths.ConfigFile, err)
 		}
 		legacyPlain = cfg.API.WebPassword
@@ -1344,11 +1446,8 @@ func (s *Store) Load() (Config, error) {
 		if err != nil {
 			return err
 		}
-		disk := DefaultConfig()
-		disk.Groups = nil
-		disk.Endpoints = nil
-		disk.Routing.IPv6Mode = ""
-		if err := json.Unmarshal(data, &disk); err != nil {
+		disk, err := DecodeConfigBytes(data)
+		if err != nil {
 			return err
 		}
 		alreadyMigrated := disk.API.WebPassword == ""
@@ -1398,11 +1497,8 @@ func (s *Store) Update(fn func(*Config) error) (Config, error) {
 		} else if err != nil {
 			return fmt.Errorf("read config: %w", err)
 		} else {
-			cfg = DefaultConfig()
-			cfg.Groups = nil
-			cfg.Endpoints = nil
-			cfg.Routing.IPv6Mode = ""
-			if err := json.Unmarshal(data, &cfg); err != nil {
+			cfg, err = DecodeConfigBytes(data)
+			if err != nil {
 				return fmt.Errorf("parse config %s: %w", s.paths.ConfigFile, err)
 			}
 			cfg.Normalize()

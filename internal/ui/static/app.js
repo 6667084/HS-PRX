@@ -130,8 +130,8 @@ const NOTIFY_EVENT_FIELDS = [
 ];
 const SYS_FIELDS_ALERTS_MANUAL = ['aWebhook'];
 const SYS_FIELDS_ALERTS = ['aDesktopChk', 'aCriticalChk', 'aWebhook', ...NOTIFY_EVENT_FIELDS.map(f => f.id)];
-const SYS_FIELDS_DNS_MANUAL = ['dnsDirect', 'dnsStrategy', 'dnsCacheCapNum'];
-const SYS_FIELDS_DNS = ['dnsDirect', 'dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'];
+const SYS_FIELDS_DNS_MANUAL = ['dnsStrategy', 'dnsCacheCapNum'];
+const SYS_FIELDS_DNS = ['dnsStrategy', 'dnsCacheCapNum', 'dnsAutoFailoverChk', 'dnsOptimisticChk', 'dnsHijackChk', 'dnsResolveIPChk'];
 function currentConfigRev() {
   return Number((status && status.config_revision) || lastKnownConfigRev || 0);
 }
@@ -449,13 +449,35 @@ function esc(str) {
   }[s]));
 }
 
+let toastExitTimer = null;
+let modalCloseTimer = null;
+
+function prefersReducedMotion() {
+  return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
 function toast(msg) {
   const el = document.getElementById('toast');
   if (!el) return;
+  clearTimeout(toastTimer);
+  clearTimeout(toastExitTimer);
+  el.removeAttribute('data-closing');
   el.textContent = msg;
   el.classList.remove('hidden');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+  if (!prefersReducedMotion()) {
+    void el.offsetWidth;
+  }
+  toastTimer = setTimeout(() => {
+    if (prefersReducedMotion()) {
+      el.classList.add('hidden');
+      return;
+    }
+    el.setAttribute('data-closing', '1');
+    toastExitTimer = setTimeout(() => {
+      el.classList.add('hidden');
+      el.removeAttribute('data-closing');
+    }, 170);
+  }, 3200);
 }
 
 let authInfoState = { web_auth_enabled: true, token_protected: false, username: '' };
@@ -1211,34 +1233,74 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
   });
 }
 
+function routingModeSubText(mode, finalAction, blAction) {
+  const isDirect = (finalAction || 'proxy') === 'direct';
+  if (mode === 'bypass_cn') {
+    return isDirect
+      ? '已知海外域名 → 代理 · 中国大陆、局域网及未收录流量 → 本地直连'
+      : '中国大陆 / 局域网 → 直连 · 其他流量 → 代理';
+  }
+  if (mode === 'whitelist') {
+    return isDirect
+      ? '白名单与局域网 → 直连 · 其他未拦截流量 → 本地直连（全局直连）'
+      : '白名单 / 局域网 → 直连 · 其他流量 → 代理';
+  }
+  if (mode === 'blacklist') {
+    if ((blAction || 'proxy') === 'block') {
+      return isDirect
+        ? '黑名单 → 拦截 · 其他流量 → 本地直连'
+        : '黑名单 → 拦截 · 其他流量 → 代理';
+    }
+    return isDirect
+      ? '仅黑名单命中 → 代理 · 其他所有流量 → 本地直连（按需精准代理）'
+      : '黑名单 / 其他流量 → 代理（白名单与局域网直连）';
+  }
+  return t('routing.sub.' + mode);
+}
+
+function finalActionSubText(finalAction) {
+  return (finalAction || 'proxy') === 'direct'
+    ? '未命中任何规则的流量直接由本机直连发出（兼容传统代理「默认直连 / 按需代理」习惯；未绑定节点的端口仍保持拒绝）'
+    : '未命中任何直连或拦截规则的流量默认经代理节点转发（主流「绕过大陆 / 未知流量走代理」模式）';
+}
+
 async function patchRouting(partial, successMsg = t('msg.saved')) {
   routingInFlight++;
+  let released = false;
+  const release = () => {
+    if (!released) {
+      released = true;
+      routingInFlight = Math.max(0, routingInFlight - 1);
+    }
+  };
   try {
     const saved = await api('PATCH', '/api/routing', partial);
     if (status && saved && typeof saved === 'object') {
       status.routing = saved;
     }
+    release();
     toast(successMsg);
     await refresh();
   } catch (err) {
+    release();
     toast(err.message);
     if (status && status.routing) {
-      syncRouteSelectors(status.routing.mode);
+      syncRouteSelectors(status.routing.mode, status.routing.final_action);
       if (activeTab === 'routing') renderRouting();
     }
   } finally {
-    routingInFlight = Math.max(0, routingInFlight - 1);
+    release();
   }
 }
 
 async function selectRoutingMode(mode) {
   if (!status || !mode || status.routing.mode === mode) return;
-  syncRouteSelectors(mode);
+  syncRouteSelectors(mode, status.routing.final_action);
   // Surgical PATCH: only updates mode, never overwrites unsaved rule drafts or sibling switches.
   await patchRouting({ mode }, `已切换至「${t('routing.' + mode)}」模式`);
 }
 
-function syncRouteSelectors(mode) {
+function syncRouteSelectors(mode, finalAction) {
   ['#popRouteSeg .route-seg-btn', '#routeQuickSeg .route-seg-btn'].forEach(sel => {
     document.querySelectorAll(sel).forEach(btn => {
       const on = btn.dataset.mode === mode;
@@ -1246,6 +1308,12 @@ function syncRouteSelectors(mode) {
       btn.setAttribute('aria-checked', on ? 'true' : 'false');
     });
   });
+  const fa = finalAction || (status && status.routing && status.routing.final_action) || 'proxy';
+  const isDirect = fa === 'direct';
+  const statusPill = document.getElementById('statusFinalDirectPill');
+  if (statusPill) statusPill.classList.toggle('hidden', !isDirect);
+  const popPill = document.getElementById('popFinalDirectPill');
+  if (popPill) popPill.classList.toggle('hidden', !isDirect);
 }
 
 function fmtTime(iso) {
@@ -1282,28 +1350,32 @@ function stepLabel(step) {
   return '检测中';
 }
 
+const TAB_ORDER = ['ports', 'nodes', 'stats', 'routing', 'system'];
 let appFocusHighlightTimer = null;
 
 function focusTargetSection(focus) {
   if (!focus || IS_POPOVER) return;
+  let row = null;
   if (focus === 'app-update') {
-    const row = document.getElementById('appUpdateRow') || document.getElementById('updatesSectionBar');
-    if (!row) return;
-    requestAnimationFrame(() => {
-      setTimeout(() => {
-        try {
-          row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        } catch {
-          row.scrollIntoView();
-        }
-        row.classList.remove('focus-highlight');
-        void row.offsetWidth;
-        row.classList.add('focus-highlight');
-        clearTimeout(appFocusHighlightTimer);
-        appFocusHighlightTimer = setTimeout(() => row.classList.remove('focus-highlight'), 2400);
-      }, 45);
-    });
+    row = document.getElementById('appUpdateRow') || document.getElementById('updatesSectionBar');
+  } else if (focus === 'dns-split') {
+    row = document.getElementById('dnsSplitRow');
   }
+  if (!row) return;
+  requestAnimationFrame(() => {
+    setTimeout(() => {
+      try {
+        row.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+      } catch {
+        row.scrollIntoView();
+      }
+      row.classList.remove('focus-highlight');
+      void row.offsetWidth;
+      row.classList.add('focus-highlight');
+      clearTimeout(appFocusHighlightTimer);
+      appFocusHighlightTimer = setTimeout(() => row.classList.remove('focus-highlight'), 2400);
+    }, 45);
+  });
 }
 
 function switchTab(tab, focus = '') {
@@ -1314,8 +1386,10 @@ function switchTab(tab, focus = '') {
   const targetTab = tab || (focus === 'app-update' ? 'system' : '');
   const btn = document.querySelector(`#navTabs .tab[data-tab="${targetTab}"]`);
   if (!btn) return;
-  const changed = activeTab !== targetTab;
+  const prevTab = activeTab;
+  const changed = prevTab !== targetTab;
   if (changed) {
+    closeNodeSwitchMenu();
     if (portsSelectMode) {
       portsSelectMode = false;
       selectedPortIds.clear();
@@ -1327,15 +1401,18 @@ function switchTab(tab, focus = '') {
       lastSelectedNodeId = '';
     }
   }
+  const prevIdx = TAB_ORDER.indexOf(prevTab);
+  const nextIdx = TAB_ORDER.indexOf(targetTab);
+  const enterCls = nextIdx >= prevIdx ? 'view-enter-right' : 'view-enter-left';
   activeTab = targetTab;
   document.querySelectorAll('#navTabs .tab').forEach(b => b.classList.toggle('active', b === btn));
   document.querySelectorAll('.view').forEach(v => {
     const isTarget = v.id === 'view-' + activeTab;
     v.classList.toggle('active', isTarget);
-    v.classList.remove('view-enter');
-    if (isTarget && changed && document.body.classList.contains('ui-ready')) {
+    v.classList.remove('view-enter', 'view-enter-right', 'view-enter-left');
+    if (isTarget && changed && document.body.classList.contains('ui-ready') && !prefersReducedMotion()) {
       void v.offsetWidth;
-      v.classList.add('view-enter');
+      v.classList.add(enterCls);
     }
   });
   if (status && dirtyTabs.has(activeTab)) {
@@ -1358,9 +1435,22 @@ function switchTab(tab, focus = '') {
   }
 }
 
+let popEnterTimer = null;
+function triggerPopoverEntrance() {
+  if (!IS_POPOVER || prefersReducedMotion()) return;
+  const shell = document.getElementById('popoverShell');
+  if (!shell) return;
+  clearTimeout(popEnterTimer);
+  shell.classList.remove('pop-entering');
+  void shell.offsetWidth;
+  shell.classList.add('pop-entering');
+  popEnterTimer = setTimeout(() => shell.classList.remove('pop-entering'), 420);
+}
+
 window.hsprxNavigateTab = switchTab;
 window.hsprxApplyTheme = mode => applyThemeLocal(mode, false);
 window.hsprxOnPopoverShow = () => {
+  triggerPopoverEntrance();
   refresh().then(() => {
     lastPopFlowSig = '';
     drawPopFlowLines(true);
@@ -1749,11 +1839,13 @@ function drawPopFlowLines(force = false) {
   const leftPills = Array.from(stage.querySelectorAll('.pop-flow-left .pop-flow-pill[data-pop-flow-ep]'));
   const rightPills = Array.from(stage.querySelectorAll('.pop-flow-right .pop-flow-pill[data-pop-target]'));
 
+  const reducedMotion = prefersReducedMotion();
   const sigParts = [
     Math.round(sRect.width), Math.round(sRect.height),
     Math.round(hubL.x), Math.round(hubL.y), Math.round(hubR.x),
     running ? 1 : 0,
     isDarkMode() ? 'd' : 'l',
+    reducedMotion ? 'rm' : 'm',
     ...leftPills.map(el => {
       const r = el.getBoundingClientRect();
       return `l:${el.dataset.popFlowEp}:${Math.round(r.top - sRect.top)}:${Math.round(r.right - sRect.left)}:${el.dataset.epState || ''}:${flowSpeedTier(el.dataset.epBps)}:${el.dataset.epColor || ''}:${el.dataset.epDown || 0}`;
@@ -1786,6 +1878,7 @@ function drawPopFlowLines(force = false) {
     return { count: 1, dur: 2.0 };
   };
   const packets = (pathD, colors, count, durSec) => {
+    if (reducedMotion) return '';
     const palette = Array.isArray(colors) && colors.length ? colors : [cOk];
     const total = Math.max(count, Math.min(palette.length, 2));
     let out = '';
@@ -1821,8 +1914,12 @@ function drawPopFlowLines(force = false) {
     if (running && state === 'flowing') {
       const p = tierParams(tier);
       els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="3.6" class="flow-line-glow" stroke-linecap="round"/>`);
-      els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.6" stroke-dasharray="4 3.5" class="flow-line-moving-in" stroke-linecap="round"/>`);
-      els.push(packets(d, [col], p.count, p.dur * 0.92));
+      if (reducedMotion) {
+        els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.6" stroke-linecap="round"/>`);
+      } else {
+        els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.6" stroke-dasharray="4 3.5" class="flow-line-moving-in" stroke-linecap="round"/>`);
+        els.push(packets(d, [col], p.count, p.dur * 0.92));
+      }
       els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.1" fill="${col}"/>`);
     } else if (down) {
       els.push(`<path d="${d}" fill="none" stroke="${cDown}" stroke-width="1.2" stroke-dasharray="2.5 3.5" stroke-linecap="round"/>`);
@@ -1845,8 +1942,12 @@ function drawPopFlowLines(force = false) {
     if (running && state === 'flowing') {
       const p = tierParams(tier);
       els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="3.8" class="flow-line-glow" stroke-linecap="round"/>`);
-      els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="1.65" stroke-dasharray="4.5 3.5" class="flow-line-moving-out" stroke-linecap="round"/>`);
-      els.push(packets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
+      if (reducedMotion) {
+        els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="1.65" stroke-linecap="round"/>`);
+      } else {
+        els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="1.65" stroke-dasharray="4.5 3.5" class="flow-line-moving-out" stroke-linecap="round"/>`);
+        els.push(packets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
+      }
       els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.1" fill="${primaryCol}"/>`);
     } else if (state === 'recent' || state === 'flowing') {
       recentLine(d, primaryCol, x2, y2);
@@ -2011,7 +2112,7 @@ function renderPopover() {
   setSwitch(document.getElementById('popCoreSwitch'), running);
   const coreVer = status.core.version ? `sing-box ${status.core.version}` : (running ? '内核运行中' : '内核已停止');
   document.getElementById('popServiceSub').textContent = `${coreVer} · ${healthyNodes}/${nodes.length} 节点在线`;
-  syncRouteSelectors(status.routing.mode);
+  syncRouteSelectors(status.routing.mode, status.routing.final_action);
 
   // Mini 7 / 14 / 30-day heatmap
   const rangeDays = prefs.usageDays;
@@ -2388,6 +2489,7 @@ function renderActiveTab() {
     renderSystem();
     renderAppUpdateCard();
     renderDNSProviders();
+    renderDirectDNSProviders();
     renderDNSCache();
     renderDNSHosts();
     if (status.notification_permission) renderNotifyPermission(status.notification_permission);
@@ -2435,7 +2537,7 @@ function renderAll() {
     : t('core.stopped');
   setSwitch(document.getElementById('corePowerSwitch'), !!status.core.running);
   if (routingInFlight === 0) {
-    syncRouteSelectors(status.routing.mode);
+    syncRouteSelectors(status.routing.mode, status.routing.final_action);
   }
 
   renderLiveTrafficStrip();
@@ -3623,12 +3725,14 @@ function drawFlowLines(force = false) {
   const epBoxes = Array.from(stage.querySelectorAll('.flow-ep-box'));
   const nodeRows = Array.from(stage.querySelectorAll('.flow-target-row[data-flow-anchor="1"]'));
 
+  const reducedMotion = prefersReducedMotion();
   // Build layout + quantized-tier signature so 1s SSE speed jitter never resets SVG <animateMotion> particles.
   const sigParts = [
     Math.round(sRect.width), Math.round(sRect.height),
     Math.round(hubL.x), Math.round(hubL.y), Math.round(hubR.x),
     running ? 1 : 0,
     isDarkMode() ? 'd' : 'l',
+    reducedMotion ? 'rm' : 'm',
     ...epBoxes.map(el => {
       const r = el.getBoundingClientRect();
       const tier = flowSpeedTier(el.dataset.epBps);
@@ -3664,6 +3768,7 @@ function drawFlowLines(force = false) {
     return { count: 1, dur: 2.2 };
   };
   const animatedPackets = (pathD, colors, count, durSec) => {
+    if (reducedMotion) return '';
     const palette = Array.isArray(colors) && colors.length ? colors : [cOk];
     const total = Math.max(count, palette.length);
     let out = '';
@@ -3696,8 +3801,12 @@ function drawFlowLines(force = false) {
     if (running && flowing) {
       const p = tierParams(tier);
       els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="4.5" class="flow-line-glow" stroke-linecap="round"/>`);
-      els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.9" stroke-dasharray="5 4" class="flow-line-moving-in" stroke-linecap="round"/>`);
-      els.push(animatedPackets(d, [col], p.count, p.dur * 0.92));
+      if (reducedMotion) {
+        els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.9" stroke-linecap="round"/>`);
+      } else {
+        els.push(`<path d="${d}" fill="none" stroke="${col}" stroke-width="1.9" stroke-dasharray="5 4" class="flow-line-moving-in" stroke-linecap="round"/>`);
+        els.push(animatedPackets(d, [col], p.count, p.dur * 0.92));
+      }
       els.push(`<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.8" fill="${col}"/>`);
       els.push(`<circle cx="${hubL.x.toFixed(1)}" cy="${hubL.y.toFixed(1)}" r="2.8" fill="${col}"/>`);
     } else if (down) {
@@ -3727,8 +3836,12 @@ function drawFlowLines(force = false) {
     if (running && flowing) {
       const p = tierParams(tier);
       els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="5" class="flow-line-glow" stroke-linecap="round"/>`);
-      els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="2" stroke-dasharray="6 5" class="flow-line-moving-out" stroke-linecap="round"/>`);
-      els.push(animatedPackets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
+      if (reducedMotion) {
+        els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="2" stroke-linecap="round"/>`);
+      } else {
+        els.push(`<path d="${d}" fill="none" stroke="${primaryCol}" stroke-width="2" stroke-dasharray="6 5" class="flow-line-moving-out" stroke-linecap="round"/>`);
+        els.push(animatedPackets(d, cols.length ? cols : [primaryCol], p.count, p.dur));
+      }
       els.push(`<circle cx="${hubR.x.toFixed(1)}" cy="${hubR.y.toFixed(1)}" r="2.9" fill="${primaryCol}"/>`);
       els.push(`<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.9" fill="${primaryCol}"/>`);
     } else if (stState === 'recent' || (flowing && !running)) {
@@ -3782,7 +3895,10 @@ if (typeof ResizeObserver !== 'undefined') {
   }
 }
 
-function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeByIdMap = null) {
+const NODE_SWITCH_ICON_SVG = `<svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 5.2h9.2"/><path d="M9.4 2.7 12 5.2 9.4 7.7"/><path d="M13.2 10.8H4"/><path d="M6.6 8.3 4 10.8l2.6 2.5"/></svg>`;
+const NODE_ACTIVE_CHECK_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 8.4 6.5 11.4 12.6 5.2"/></svg>`;
+
+function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeByIdMap = null, ctx = null) {
   const n = nr.node;
   const h = nr.health;
   const isDown = h.status === 'down';
@@ -3823,6 +3939,9 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeBy
 
   const coreRunning = !!(status && status.core && status.core.running);
   const hostOnline = !isHostOffline(status);
+  const groupBoundCount = (ctx && Number(ctx.groupBoundCount)) || 0;
+  const isSingleGroupPort = groupBoundCount === 1;
+
   const liveActiveEps = eps.filter(e =>
     coreRunning && hostOnline && e.endpoint.enabled && !e.all_down && !e.listen_unavailable && e.active_node_id === n.id
   );
@@ -3830,14 +3949,19 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeBy
     e.endpoint.enabled && !e.all_down && e.active_node_id === n.id && !liveActiveEps.includes(e)
   );
   const isInUse = liveActiveEps.length > 0;
+  const isPinned = liveActiveEps.some(e => !!e.manual_pinned);
+
+  // Inside a single-port group, the group header already displays `绑定 :端口`; avoid repeating `:端口` on every row.
   const activePortBadges = liveActiveEps.map(e => {
     const pinTxt = e.manual_pinned ? ' · 锁定' : '';
     const tip = `端口「${e.endpoint.name}」(:${e.endpoint.port}) 当前正在使用此节点${e.manual_pinned ? '（已手动锁定）' : ''}`;
-    return `<span class="pill-badge ok mono node-inuse-badge" title="${esc(tip)}"><span class="dot ok"></span>使用中 :${e.endpoint.port}${pinTxt}</span>`;
+    const label = isSingleGroupPort && liveActiveEps.length === 1 ? `使用中${pinTxt}` : `使用中 :${e.endpoint.port}${pinTxt}`;
+    return `<span class="pill-badge ok ${isSingleGroupPort && liveActiveEps.length === 1 ? '' : 'mono '}node-inuse-badge" title="${esc(tip)}"><span class="dot ok"></span>${esc(label)}</span>`;
   }).join('') + standbySelectedEps.map(e => {
     const reason = !coreRunning ? '内核已停止' : (e.listen_unavailable ? '等待监听就绪' : '等待网络');
     const tip = `端口「${e.endpoint.name}」(:${e.endpoint.port}) 已选此节点（${reason}）`;
-    return `<span class="pill-badge mono" title="${esc(tip)}">已选 :${e.endpoint.port}</span>`;
+    const label = isSingleGroupPort && standbySelectedEps.length === 1 ? '已选出口' : `已选 :${e.endpoint.port}`;
+    return `<span class="pill-badge ${isSingleGroupPort && standbySelectedEps.length === 1 ? '' : 'mono'}" title="${esc(tip)}">${esc(label)}</span>`;
   }).join('');
 
   const switchableEps = (!nodesSelectMode && n.enabled !== false)
@@ -3848,26 +3972,39 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeBy
       })
     : [];
   const switchableEpIdSet = new Set(switchableEps.map(e => e.endpoint.id));
-  let switchControlHtml = '';
-  if (switchableEps.length === 1) {
-    const targetEp = switchableEps[0];
-    const disabledAttr = !coreRunning ? 'disabled' : '';
-    const downNote = isDown ? '（上次探测异常，仍可手动切换）' : '';
-    const tip = coreRunning
-      ? `将端口「${targetEp.endpoint.name}」(:${targetEp.endpoint.port}) 切换到节点「${n.name}」${downNote}`
-      : `代理内核未运行，启动后可将端口「${targetEp.endpoint.name}」(:${targetEp.endpoint.port}) 切换到此节点`;
-    switchControlHtml = `<button type="button" class="node-switch-btn mono" data-node-switch-ep="${esc(targetEp.endpoint.id)}" data-node-switch-node="${esc(n.id)}" ${disabledAttr} title="${esc(tip)}">切 :${targetEp.endpoint.port}</button>`;
-  } else if (switchableEps.length > 1) {
-    const disabledAttr = !coreRunning ? 'disabled' : '';
-    const tip = coreRunning
-      ? `选择要切换到「${n.name}」的代理端口`
-      : '代理内核未运行，启动后可切换端口出口节点';
-    const opts = switchableEps.map(e => {
-      const curNr = (nodeByIdMap && e.active_node_id) ? nodeByIdMap[e.active_node_id] : null;
-      const curName = curNr ? ` · 当前 ${curNr.node.name}` : '';
-      return `<option value="${esc(e.endpoint.id)}">:${e.endpoint.port} ${esc(e.endpoint.name)}${esc(curName)}</option>`;
-    }).join('');
-    switchControlHtml = `<select class="node-switch-select mono" data-node-switch-select="${esc(n.id)}" aria-label="将端口切换到节点 ${esc(n.name)}" ${disabledAttr} title="${esc(tip)}"><option value="">切换端口…</option>${opts}</select>`;
+
+  // Vertically aligned switch icon slot placed in `.row-trailing` (no repeated `:port` text).
+  let switchSlotHtml = '';
+  if (!nodesSelectMode) {
+    if (switchableEps.length === 1) {
+      const targetEp = switchableEps[0];
+      const disabledAttr = !coreRunning ? 'disabled' : '';
+      const downNote = isDown ? '（上次探测异常，仍可手动切换）' : '';
+      const tip = coreRunning
+        ? `将端口「${targetEp.endpoint.name}」(:${targetEp.endpoint.port}) 切换至「${n.name}」${downNote}`
+        : `代理内核未运行，启动后可切换至「${n.name}」`;
+      switchSlotHtml = `
+        <span class="node-switch-slot">
+          <button type="button" class="node-switch-icon-btn" data-node-switch-ep="${esc(targetEp.endpoint.id)}" data-node-switch-node="${esc(n.id)}" ${disabledAttr} title="${esc(tip)}" aria-label="${esc(tip)}">${NODE_SWITCH_ICON_SVG}</button>
+        </span>`;
+    } else if (switchableEps.length > 1) {
+      const disabledAttr = !coreRunning ? 'disabled' : '';
+      const tip = coreRunning
+        ? `选择要切换至「${n.name}」的代理端口（${switchableEps.length} 个可选）`
+        : '代理内核未运行，启动后可切换端口出口节点';
+      switchSlotHtml = `
+        <span class="node-switch-slot">
+          <button type="button" class="node-switch-icon-btn is-multi" data-node-switch-menu="${esc(n.id)}" aria-haspopup="menu" aria-expanded="false" ${disabledAttr} title="${esc(tip)}" aria-label="${esc(tip)}">${NODE_SWITCH_ICON_SVG}<span class="node-switch-count mono">${switchableEps.length}</span></button>
+        </span>`;
+    } else if (isInUse) {
+      const tip = liveActiveEps.map(e => `端口「${e.endpoint.name}」(:${e.endpoint.port}) 当前出口${e.manual_pinned ? '（已锁定）' : ''}`).join('；');
+      switchSlotHtml = `
+        <span class="node-switch-slot">
+          <span class="node-active-emblem ${isPinned ? 'is-pinned' : ''}" title="${esc(tip)}" aria-label="${esc(tip)}">${NODE_ACTIVE_CHECK_SVG}</span>
+        </span>`;
+    } else if (groupBoundCount > 0) {
+      switchSlotHtml = `<span class="node-switch-slot" aria-hidden="true"></span>`;
+    }
   }
 
   const boundPorts = eps
@@ -3896,7 +4033,6 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeBy
           <div class="row-title">
             <span>${esc(n.name)}</span>
             ${activePortBadges}
-            ${switchControlHtml}
             ${n.enabled === false ? `<span class="pill-badge warn" title="该节点已停用，点击节点名称在编辑窗口中重新启用">已停用</span>` : ''}
             ${boundPorts}
           </div>
@@ -3904,6 +4040,7 @@ function renderNodeRowHtml(nr, eps, prog, rankIdx = -1, allowDrag = true, nodeBy
         </div>
       </div>
       <div class="row-trailing">
+        ${switchSlotHtml}
         <div class="latency-group mono">
           <button type="button" class="lat-pill clickable ${realCls}" data-probe-node="${esc(n.id)}" data-probe-mode="real" title="${esc('点击单独测试真实代理延迟（预热多采样稳态值）' + (h.latency_jitter_ms > 0 ? ' · 抖动 ±' + h.latency_jitter_ms + 'ms' : '') + (h.last_error ? '（上次错误：' + h.last_error + '）' : ''))}">
             <span class="lat-k">真实</span>${esc(realText)}
@@ -4391,7 +4528,7 @@ function renderNodes() {
       ? `<button type="button" class="pill-badge ok node-strategy-badge" data-toggle-group-strategy="${esc(g.id)}" title="当前路由策略：最快节点（自动选择组内延迟最低的健康节点）· 点击切换为「顺序转移」">最快节点</button>`
       : `<button type="button" class="pill-badge node-strategy-badge" data-toggle-group-strategy="${esc(g.id)}" title="当前路由策略：顺序转移（按列表顺序优先使用，故障时顺延切换）· 点击切换为「最快节点」">顺序转移</button>`;
     const rowsHtml = members.length
-      ? members.map((nr, idx) => renderNodeRowHtml(nr, eps, prog, idx, true, nodeById)).join('')
+      ? members.map((nr, idx) => renderNodeRowHtml(nr, eps, prog, idx, true, nodeById, { groupBoundCount: boundEps.length })).join('')
       : `<div class="node-group-empty">暂无节点，可长按或拖动节点到此处，或点击右侧「编辑分组」归类节点</div>`;
     return `
       <div class="surface node-group-card ${collapsed ? 'is-collapsed' : ''}" data-group-id="${esc(g.id)}" data-sort-id="${esc(g.id)}">
@@ -4661,13 +4798,39 @@ function updateRuleCounts() {
   document.getElementById('blkCount').textContent = countNonEmptyLines(document.getElementById('blockArea').value);
 }
 
+const DNS_SPLIT_MODE_LABELS = {
+  direct_proxy: '极速直交',
+  cn_whitelist: '国内 IP 白名单',
+  strict: '严防泄露复查'
+};
+
+const DNS_SPLIT_MODE_DESC = {
+  direct_proxy: '已知中国大陆与私有域名走直连 DNS，海外与未收录域名直接交由远端代理节点解析（速度最快、0 额外本地 RTT，且不向国内泄露海外域名）',
+  cn_whitelist: '未收录域名并行由直连 DNS 与远端 DNS 竞速：若返回属于国内 IP 白名单（geoip-cn / china_ip_list）则零代理等待直接返回，防污染同时保持国内新域名极速解析',
+  strict: '未收录域名先由远端 DNS 解析，仅当结果命中中国大陆 IP（geoip-cn）时再转由直连 DNS 复查获取就近国内 CDN（最严防域名泄露）'
+};
+
 function renderRouting() {
   const rt = status.routing;
+  const dns = status.dns || {};
+  const finalAction = rt.final_action || 'proxy';
+  const blAct = rt.blacklist_action || 'proxy';
+  const splitMode = dns.split_mode || 'direct_proxy';
+
   if (routingInFlight === 0) {
     document.querySelectorAll('#routeModeSeg .seg-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.mode === rt.mode);
     });
-    document.getElementById('routeModeSub').textContent = t('routing.sub.' + rt.mode);
+    document.getElementById('routeModeSub').textContent = routingModeSubText(rt.mode, finalAction, blAct);
+
+    document.querySelectorAll('#finalActionSeg .seg-btn[data-final]').forEach(btn => {
+      const on = btn.dataset.final === finalAction;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    const finalSub = document.getElementById('finalActionSub');
+    if (finalSub) finalSub.textContent = finalActionSubText(finalAction);
+
     const ipv6Mode = rt.ipv6_mode || 'reject';
     document.querySelectorAll('#ipv6ModeSeg .seg-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.ipv6 === ipv6Mode);
@@ -4682,12 +4845,40 @@ function renderRouting() {
     setSwitch(document.getElementById('blockAdsChk'), !!rt.block_ads);
     setSwitch(document.getElementById('blockUdp443Chk'), !!rt.block_udp_443);
 
-    const blAct = rt.blacklist_action || 'proxy';
     document.getElementById('blacklistActionSel').value = blAct;
     document.querySelectorAll('#blacklistActionSeg .seg-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.bl === blAct);
     });
+    const blSub = document.getElementById('blacklistActionSub');
+    if (blSub) {
+      blSub.textContent = blAct === 'block'
+        ? '命中黑名单的域名或 IP 将被直接拦截拒绝'
+        : (finalAction === 'direct'
+            ? '命中黑名单的流量经代理节点转发，未命中流量按上方设置走本地直连'
+            : '命中黑名单的流量优先经代理节点转发');
+    }
     document.getElementById('blacklistActionWrap').classList.toggle('hidden', rt.mode !== 'blacklist');
+  }
+
+  // Integrated DNS split mode selector on Routing page
+  if (!isSysFieldProtected('dnsSplitModeSeg')) {
+    document.querySelectorAll('#dnsSplitModeSeg .seg-btn[data-dns-split]').forEach(btn => {
+      const on = btn.dataset.dnsSplit === splitMode;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    const splitSub = document.getElementById('dnsSplitModeSub');
+    if (splitSub) {
+      const baseDesc = DNS_SPLIT_MODE_DESC[splitMode] || DNS_SPLIT_MODE_DESC.direct_proxy;
+      splitSub.textContent = finalAction === 'direct'
+        ? `当前兜底为「本地直连」：已知海外与代理名单走远端 DNS，其余未收录域名直接走直连 DNS（切换回代理兜底后按「${DNS_SPLIT_MODE_LABELS[splitMode] || splitMode}」生效）`
+        : baseDesc;
+    }
+  }
+  const legacyRow = document.getElementById('dnsLegacySpeedupRow');
+  if (legacyRow) {
+    const showLegacy = finalAction !== 'direct' && splitMode === 'direct_proxy' && !!dns.resolve_for_ip_rules;
+    legacyRow.classList.toggle('hidden', !showLegacy);
   }
 
   // Mode / switches above save via PATCH; each rule textarea independently keeps unsaved drafts untouched.
@@ -4706,12 +4897,6 @@ function renderRouting() {
   const loaded = status.core.loaded_rule_sets || [];
   document.getElementById('ruleSetsSummary').textContent = loaded.length ? `已加载 ${loaded.length} 套规则` : '未加载规则集';
 }
-
-const DNS_SPLIT_MODE_DESC = {
-  direct_proxy: '已知中国大陆与私有域名走直连 DNS，海外与未收录域名直接交由远端代理节点解析（速度最快、0 额外本地 RTT，且不向国内泄露海外域名）',
-  cn_whitelist: '未收录域名并行由直连 DNS 与远端 DNS 竞速：若返回属于国内 IP 白名单（geoip-cn / china_ip_list）则零代理等待直接返回，防污染同时保持国内新域名极速解析',
-  strict: '未收录域名先由远端 DNS 解析，仅当结果命中中国大陆 IP（geoip-cn）时再转由直连 DNS 复查获取就近国内 CDN（最严防域名泄露）'
-};
 
 function renderSystem() {
   const setVal = (id, v) => {
@@ -4777,7 +4962,6 @@ function renderSystem() {
 
   const dns = status.dns || {};
   const splitMode = dns.split_mode || 'direct_proxy';
-  setVal('dnsDirect', dns.direct_dns || 'local');
   setVal('dnsStrategy', dns.strategy ?? 'prefer_ipv4');
   setVal('dnsCacheCapNum', dns.cache_capacity || 8192);
   setSw('dnsAutoFailoverChk', dns.auto_failover !== false);
@@ -4785,40 +4969,26 @@ function renderSystem() {
   setSw('dnsHijackChk', !!dns.hijack_dns);
   setSw('dnsResolveIPChk', !!dns.resolve_for_ip_rules);
 
-  if (!isSysFieldProtected('dnsSplitModeSeg')) {
-    document.querySelectorAll('#dnsSplitModeSeg .seg-btn[data-dns-split]').forEach(btn => {
-      const on = btn.dataset.dnsSplit === splitMode;
-      btn.classList.toggle('active', on);
-      btn.setAttribute('aria-checked', on ? 'true' : 'false');
-    });
-    const splitSub = document.getElementById('dnsSplitModeSub');
-    if (splitSub) splitSub.textContent = DNS_SPLIT_MODE_DESC[splitMode] || DNS_SPLIT_MODE_DESC.direct_proxy;
-  }
-
-  // Non-destructive speedup tip for existing users upgrading with resolve_for_ip_rules=true.
-  const legacyBanner = document.getElementById('dnsLegacySpeedupBanner');
-  if (legacyBanner) {
-    const showLegacy = splitMode === 'direct_proxy' && !!dns.resolve_for_ip_rules;
-    legacyBanner.classList.toggle('hidden', !showLegacy);
-  }
-
-  const directChips = document.getElementById('dnsDirectPresets');
-  if (directChips) {
-    const presets = getDNSPresetCatalog().direct;
-    const curDirect = (dns.direct_dns || 'local').trim();
-    directChips.innerHTML = `<span class="small muted">直连快捷：</span>` + presets.map(p => {
-      const isCur = p.address === curDirect;
-      return `<button type="button" class="chip-btn ${isCur ? 'is-active' : ''}" data-direct-dns="${esc(p.address)}" title="${esc(p.address)}">${esc(p.label || p.provider)}</button>`;
-    }).join('');
+  const splitLinkBtn = document.getElementById('dnsSplitLinkBtn');
+  if (splitLinkBtn) {
+    const rtFinal = (status.routing && status.routing.final_action) || 'proxy';
+    const label = rtFinal === 'direct'
+      ? '兜底直连'
+      : (DNS_SPLIT_MODE_LABELS[splitMode] || '极速直交');
+    splitLinkBtn.textContent = `分流解析：${label} ›`;
   }
 
   const dnsAdvBadge = document.getElementById('dnsAdvSummaryBadge');
   if (dnsAdvBadge) {
     const stratLabels = { prefer_ipv4: '优先 IPv4', ipv4_only: '仅 IPv4', prefer_ipv6: '优先 IPv6', ipv6_only: '仅 IPv6', '': '自动' };
-    const parts = [stratLabels[dns.strategy ?? 'prefer_ipv4'] || '自动'];
+    const directList = Array.isArray(dns.direct_dns_list) && dns.direct_dns_list.length
+      ? dns.direct_dns_list
+      : [dns.direct_dns || 'local'];
+    const primaryDirect = guessDNSProviderName(dns.direct_dns || directList[0] || 'local');
+    const backupCount = Math.max(0, directList.length - 1);
+    const parts = [backupCount > 0 ? `${primaryDirect} +${backupCount}兜底` : primaryDirect];
+    parts.push(stratLabels[dns.strategy ?? 'prefer_ipv4'] || '自动');
     if (dns.optimistic_cache !== false) parts.push('乐观缓存');
-    if (dns.resolve_for_ip_rules) parts.push('前置远端解析');
-    else parts.push('直交远端');
     dnsAdvBadge.textContent = parts.join(' · ');
   }
   document.getElementById('sysPlatform').textContent = `v${status.version} · ${status.os}/${status.arch} · ${status.deployment_label || buildModeLabel(status.build_mode)}`;
@@ -4975,6 +5145,16 @@ const FALLBACK_DNS_PRESETS = {
     { address: 'https://1.12.12.12/dns-query', provider: '腾讯 DNSPod', label: '腾讯 DoH' },
     { address: '223.5.5.5', provider: '阿里 DNS', label: '阿里 UDP' },
     { address: '119.29.29.29', provider: '腾讯 DNSPod', label: '腾讯 UDP' }
+  ],
+  direct_doh: [
+    { address: 'https://223.5.5.5/dns-query', provider: '阿里 DNS', label: '阿里 DoH' },
+    { address: 'https://1.12.12.12/dns-query', provider: '腾讯 DNSPod', label: '腾讯 DoH' },
+    { address: 'local', provider: '系统默认 DNS', label: '系统默认' }
+  ],
+  direct_udp: [
+    { address: '223.5.5.5', provider: '阿里 DNS', label: '阿里 UDP' },
+    { address: '119.29.29.29', provider: '腾讯 DNSPod', label: '腾讯 UDP' },
+    { address: 'local', provider: '系统默认 DNS', label: '系统默认' }
   ]
 };
 
@@ -4983,7 +5163,9 @@ function getDNSPresetCatalog() {
   return {
     remote_udp: (srv && Array.isArray(srv.remote_udp) && srv.remote_udp.length) ? srv.remote_udp : FALLBACK_DNS_PRESETS.remote_udp,
     remote_doh: (srv && Array.isArray(srv.remote_doh) && srv.remote_doh.length) ? srv.remote_doh : FALLBACK_DNS_PRESETS.remote_doh,
-    direct: (srv && Array.isArray(srv.direct) && srv.direct.length) ? srv.direct : FALLBACK_DNS_PRESETS.direct
+    direct: (srv && Array.isArray(srv.direct) && srv.direct.length) ? srv.direct : FALLBACK_DNS_PRESETS.direct,
+    direct_doh: (srv && Array.isArray(srv.direct_doh) && srv.direct_doh.length) ? srv.direct_doh : FALLBACK_DNS_PRESETS.direct_doh,
+    direct_udp: (srv && Array.isArray(srv.direct_udp) && srv.direct_udp.length) ? srv.direct_udp : FALLBACK_DNS_PRESETS.direct_udp
   };
 }
 
@@ -5031,7 +5213,12 @@ function guessDNSProviderName(addr) {
     '1.12.12.12': '腾讯 DNSPod',
     '120.53.53.53': '腾讯 DNSPod',
     '119.29.29.29': '腾讯 DNSPod',
-    'doh.pub': '腾讯 DNSPod'
+    'doh.pub': '腾讯 DNSPod',
+    '114.114.114.114': '114 DNS',
+    '114.114.115.115': '114 DNS',
+    '180.76.76.76': '百度 DNS',
+    '117.50.10.10': 'OneDNS',
+    '101.226.4.6': 'DNSPai'
   };
   if (exact[host]) return exact[host];
   if (host.includes('cloudflare')) return 'Cloudflare';
@@ -5124,6 +5311,111 @@ function renderDNSProviders() {
           <span class="lat-pill mono ${latCls}" title="${esc('经代理出口预热多采样稳态 DNS 解析耗时' + (srv.jitter_ms > 0 ? '（抖动 ±' + srv.jitter_ms + 'ms）' : ''))}">${esc(latText)}</span>
           ${isPreferred ? '' : `<button type="button" class="ghost-text" data-dns-select="${esc(srv.address)}">设为主用</button>`}
           ${canRemove ? `<button type="button" class="ghost-text danger" data-dns-remove="${esc(srv.address)}">移除</button>` : ''}
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function directDnsProtocolBadge(addr) {
+  const s = String(addr || '').trim().toLowerCase();
+  if (s === 'local') return '<span class="pill-badge ok mono">系统默认</span>';
+  if (s.startsWith('https://')) return '<span class="pill-badge mono">DoH</span>';
+  if (s.startsWith('h3://')) return '<span class="pill-badge mono">DoH3</span>';
+  if (s.startsWith('tls://')) return '<span class="pill-badge mono">DoT</span>';
+  if (s.startsWith('quic://')) return '<span class="pill-badge mono">DoQ</span>';
+  if (s.startsWith('tcp://')) return '<span class="pill-badge mono">TCP</span>';
+  return '<span class="pill-badge mono">直连 UDP</span>';
+}
+
+function renderDirectDNSProviders() {
+  const wrap = document.getElementById('dnsDirectList');
+  if (!wrap || !status) return;
+  const dns = status.dns || {};
+  const cache = status.dns_cache || {};
+  const preferredAddr = dns.direct_dns || 'local';
+  const activeAddr = cache.active_direct_dns || preferredAddr;
+  const isFailover = !!(cache.direct_runtime_failover && activeAddr && activeAddr !== preferredAddr);
+
+  const foBanner = document.getElementById('dnsDirectRuntimeFailoverBanner');
+  const foSub = document.getElementById('dnsDirectRuntimeFailoverSub');
+  if (foBanner && foSub) {
+    if (isFailover) {
+      foBanner.classList.remove('hidden');
+      foSub.textContent = `主选直连 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}）暂时异常，运行时已临时切换至 ${guessDNSProviderName(activeAddr)}（${activeAddr}），未改写持久化配置，主选恢复后自动回切。`;
+    } else {
+      foBanner.classList.add('hidden');
+    }
+  }
+
+  let rows = Array.isArray(status.direct_dns_status) && status.direct_dns_status.length ? status.direct_dns_status : null;
+  if (!rows) {
+    const list = (Array.isArray(dns.direct_dns_list) && dns.direct_dns_list.length) ? dns.direct_dns_list : [preferredAddr];
+    rows = list.map(addr => ({
+      address: addr,
+      provider: guessDNSProviderName(addr),
+      active: addr === activeAddr,
+      status: 'unknown',
+      latency_ms: 0
+    }));
+  }
+
+  const cntBadge = document.getElementById('dnsDirectCountBadge');
+  if (cntBadge) cntBadge.textContent = `${rows.length} 家`;
+
+  // Identify the exact active in-core backup server (matching sing-box's runtime backup order & auto_failover).
+  let firstBackupAddr = '';
+  if (dns.auto_failover !== false) {
+    if (typeof cache.active_direct_backup_dns === 'string') {
+      firstBackupAddr = cache.active_direct_backup_dns;
+    } else {
+      const nonActive = rows.filter(r => !r.active && r.address !== activeAddr);
+      const picked = isFailover
+        ? (nonActive.find(r => r.address !== preferredAddr) || nonActive[0])
+        : nonActive[0];
+      firstBackupAddr = picked ? picked.address : '';
+    }
+  }
+
+  wrap.innerHTML = rows.map(srv => {
+    const isActive = !!srv.active || srv.address === activeAddr;
+    const isPreferred = srv.address === preferredAddr;
+    const isFirstBackup = !isActive && srv.address === firstBackupAddr;
+    const isDown = srv.status === 'down';
+    const isHealthy = srv.status === 'healthy';
+    const dCls = isDown ? 'down' : (isHealthy ? 'ok' : '');
+    let latCls = '';
+    let latText = '待测速';
+    if (isHealthy && srv.latency_ms > 0) {
+      latText = `${srv.latency_ms} ms`;
+      latCls = latencyTierClass(srv.latency_ms, false);
+    } else if (isDown) {
+      latText = srv.last_error ? `异常 · ${srv.last_error}` : '探测失败';
+      latCls = 'down';
+    }
+    const canRemove = rows.length > 1;
+    let stateTag = '';
+    if (isActive && isFailover) {
+      stateTag = '<span class="pill-badge warn">临时兜底中</span>';
+    } else if (isActive) {
+      stateTag = '<span class="pill-badge ok">主用生效</span>';
+    } else if (isPreferred && isFailover) {
+      stateTag = '<span class="pill-badge">用户主选</span>';
+    } else if (isFirstBackup) {
+      stateTag = '<span class="pill-badge" title="主用直连 DNS 超时或失败时，内核将在单次查询中即时回退到此备用地址">第一兜底</span>';
+    }
+    return `
+      <div class="dns-row ${isActive ? 'is-active' : ''}">
+        <div class="dns-row-main">
+          <span class="dot ${dCls}"></span>
+          <span class="dns-vendor">${esc(srv.provider || guessDNSProviderName(srv.address))}</span>
+          ${directDnsProtocolBadge(srv.address)}
+          <span class="dns-url mono" title="${esc(srv.address)}">${esc(srv.address)}</span>
+          ${stateTag}
+        </div>
+        <div class="dns-row-right">
+          <span class="lat-pill mono ${latCls}" title="${esc('本机直连多采样稳态 DNS 解析耗时' + (srv.jitter_ms > 0 ? '（抖动 ±' + srv.jitter_ms + 'ms）' : ''))}">${esc(latText)}</span>
+          ${isPreferred ? '' : `<button type="button" class="ghost-text" data-direct-dns-select="${esc(srv.address)}">设为主用</button>`}
+          ${canRemove ? `<button type="button" class="ghost-text danger" data-direct-dns-remove="${esc(srv.address)}">移除</button>` : ''}
         </div>
       </div>`;
   }).join('');
@@ -5364,14 +5656,28 @@ async function refresh({ allowRevReset = false } = {}) {
 }
 
 function openModal(title, html) {
+  clearTimeout(modalCloseTimer);
   modalSessionSeq++;
+  const backdrop = document.getElementById('modalBackdrop');
+  backdrop.removeAttribute('data-closing');
   document.getElementById('modalTitle').textContent = title;
   document.getElementById('modalBody').innerHTML = html;
-  document.getElementById('modalBackdrop').classList.remove('hidden');
+  backdrop.classList.remove('hidden');
 }
 function closeModal() {
   modalSessionSeq++;
-  document.getElementById('modalBackdrop').classList.add('hidden');
+  const backdrop = document.getElementById('modalBackdrop');
+  if (!backdrop || backdrop.classList.contains('hidden')) return;
+  if (prefersReducedMotion()) {
+    backdrop.classList.add('hidden');
+    return;
+  }
+  backdrop.setAttribute('data-closing', '1');
+  clearTimeout(modalCloseTimer);
+  modalCloseTimer = setTimeout(() => {
+    backdrop.classList.add('hidden');
+    backdrop.removeAttribute('data-closing');
+  }, 160);
 }
 
 async function copyText(str, opts = {}) {
@@ -6673,6 +6979,9 @@ document.getElementById('routeQuickSeg').addEventListener('click', e => {
   if (!btn) return;
   selectRoutingMode(btn.dataset.mode);
 });
+document.getElementById('statusFinalDirectPill')?.addEventListener('click', () => switchTab('routing'));
+document.getElementById('popFinalDirectPill')?.addEventListener('click', () => openStandaloneWindow('routing'));
+document.getElementById('dnsSplitLinkBtn')?.addEventListener('click', () => switchTab('routing', 'dns-split'));
 
 function showWebAuthModal() {
   const hasExisting = !!(status && status.web_auth_enabled);
@@ -6936,6 +7245,11 @@ document.getElementById('modalBackdrop').addEventListener('click', e => {
 });
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
+  const swMenu = document.getElementById('nodeSwitchMenu');
+  if (swMenu && !swMenu.classList.contains('hidden')) {
+    closeNodeSwitchMenu({ restoreFocus: true });
+    return;
+  }
   if (!document.getElementById('modalBackdrop').classList.contains('hidden')) {
     closeModal();
     return;
@@ -7529,12 +7843,168 @@ document.getElementById('nodesBatchDeleteBtn').addEventListener('click', () => {
   });
 });
 
+let activeSwitchMenuBtn = null;
+let activeSwitchMenuNodeId = '';
+
+function closeNodeSwitchMenu({ restoreFocus = false } = {}) {
+  const menu = document.getElementById('nodeSwitchMenu');
+  const prevBtn = activeSwitchMenuBtn;
+  if (menu) {
+    menu.classList.add('hidden');
+    menu.style.maxHeight = '';
+    menu.innerHTML = '';
+  }
+  if (prevBtn) {
+    prevBtn.setAttribute('aria-expanded', 'false');
+    activeSwitchMenuBtn = null;
+  }
+  activeSwitchMenuNodeId = '';
+  if (restoreFocus && prevBtn && prevBtn.isConnected) {
+    try { prevBtn.focus(); } catch {}
+  }
+}
+
+function openNodeSwitchMenu(anchorBtn, nodeId) {
+  const menu = document.getElementById('nodeSwitchMenu');
+  if (!menu || !status) return;
+  if (activeSwitchMenuBtn === anchorBtn && !menu.classList.contains('hidden')) {
+    closeNodeSwitchMenu({ restoreFocus: true });
+    return;
+  }
+  closeNodeSwitchMenu();
+  const eps = status.endpoints || [];
+  const nodeById = Object.create(null);
+  (status.nodes || []).forEach(nr => { nodeById[nr.node.id] = nr; });
+  const targetNr = nodeById[nodeId];
+  const switchableEps = eps.filter(e => {
+    if (!e.endpoint.enabled) return false;
+    const effIds = Array.isArray(e.effective_node_ids) ? e.effective_node_ids : (e.endpoint.node_ids || []);
+    return effIds.includes(nodeId) && (e.active_node_id !== nodeId || e.all_down);
+  });
+  if (!switchableEps.length) return;
+
+  menu.innerHTML = `
+    <div class="node-switch-menu-head">切换端口出口至「${esc(targetNr ? targetNr.node.name : nodeId)}」</div>
+    ${switchableEps.map(e => {
+      const curNr = e.active_node_id ? nodeById[e.active_node_id] : null;
+      const curName = curNr ? `当前 ${curNr.node.name}` : '未选节点';
+      return `
+        <button type="button" class="node-switch-menu-item" role="menuitem" data-menu-switch-ep="${esc(e.endpoint.id)}" data-menu-switch-node="${esc(nodeId)}">
+          <div class="node-switch-menu-main">
+            <span class="node-switch-menu-title">${esc(e.endpoint.name)}</span>
+            <span class="node-switch-menu-sub">${esc(curName)}</span>
+          </div>
+          <span class="node-switch-menu-port mono">:${e.endpoint.port}</span>
+        </button>`;
+    }).join('')}`;
+
+  menu.style.maxHeight = '';
+  menu.classList.remove('hidden');
+  activeSwitchMenuBtn = anchorBtn;
+  activeSwitchMenuNodeId = nodeId;
+  anchorBtn.setAttribute('aria-expanded', 'true');
+
+  // Position near anchor button with full viewport clamping (including short viewports).
+  const rect = anchorBtn.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const mw = menu.offsetWidth || 230;
+  const naturalH = menu.scrollHeight || menu.offsetHeight || 120;
+  const spaceBelow = vh - rect.bottom - 16;
+  const spaceAbove = rect.top - 16;
+  let left = rect.right - mw;
+  if (left < 10) left = Math.max(10, rect.left);
+  if (left + mw > vw - 10) left = Math.max(10, vw - mw - 10);
+
+  let top = rect.bottom + 6;
+  let maxH = Math.min(320, Math.max(120, vh - 20));
+  if (naturalH <= spaceBelow) {
+    top = rect.bottom + 6;
+    menu.style.transformOrigin = 'top right';
+  } else if (naturalH <= spaceAbove) {
+    top = rect.top - naturalH - 6;
+    menu.style.transformOrigin = 'bottom right';
+  } else if (spaceAbove > spaceBelow) {
+    maxH = Math.max(100, Math.min(320, spaceAbove));
+    top = Math.max(10, rect.top - Math.min(naturalH, maxH) - 6);
+    menu.style.transformOrigin = 'bottom right';
+  } else {
+    maxH = Math.max(100, Math.min(320, spaceBelow));
+    top = Math.min(Math.max(10, rect.bottom + 6), Math.max(10, vh - Math.min(naturalH, maxH) - 10));
+    menu.style.transformOrigin = 'top right';
+  }
+  menu.style.maxHeight = `${Math.round(maxH)}px`;
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+
+  requestAnimationFrame(() => {
+    const firstItem = menu.querySelector('.node-switch-menu-item');
+    if (firstItem && !menu.classList.contains('hidden')) {
+      firstItem.focus();
+    }
+  });
+}
+
+document.getElementById('nodeSwitchMenu')?.addEventListener('click', async e => {
+  const item = e.target.closest('button[data-menu-switch-ep]');
+  if (!item) return;
+  e.stopPropagation();
+  const epId = item.dataset.menuSwitchEp;
+  const nodeId = item.dataset.menuSwitchNode;
+  closeNodeSwitchMenu();
+  await switchEndpointNodeFromNodesPage(epId, nodeId, null);
+});
+
+document.getElementById('nodeSwitchMenu')?.addEventListener('keydown', e => {
+  const menu = e.currentTarget;
+  if (!menu || menu.classList.contains('hidden')) return;
+  const items = Array.from(menu.querySelectorAll('.node-switch-menu-item'));
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    items[(idx + 1) % items.length].focus();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    items[(idx <= 0 ? items.length : idx) - 1].focus();
+  } else if (e.key === 'Home') {
+    e.preventDefault();
+    items[0].focus();
+  } else if (e.key === 'End') {
+    e.preventDefault();
+    items[items.length - 1].focus();
+  } else if (e.key === 'Tab') {
+    closeNodeSwitchMenu({ restoreFocus: true });
+  }
+});
+
+document.addEventListener('click', e => {
+  const menu = document.getElementById('nodeSwitchMenu');
+  if (!menu || menu.classList.contains('hidden')) return;
+  if (menu.contains(e.target) || (activeSwitchMenuBtn && activeSwitchMenuBtn.contains(e.target))) return;
+  closeNodeSwitchMenu();
+});
+window.addEventListener('resize', () => closeNodeSwitchMenu());
+window.addEventListener('scroll', e => {
+  const menu = document.getElementById('nodeSwitchMenu');
+  if (!menu || menu.classList.contains('hidden')) return;
+  if (e.target && e.target !== document && e.target !== window && menu.contains(e.target)) return;
+  closeNodeSwitchMenu();
+}, { passive: true, capture: true });
+
 async function switchEndpointNodeFromNodesPage(epId, nodeId, triggerEl) {
   if (!epId || !nodeId) return;
   if (triggerEl) triggerEl.disabled = true;
   try {
     await api('POST', `/api/endpoints/${encodeURIComponent(epId)}/select`, { node_id: nodeId });
     await refresh();
+    const row = document.querySelector(`#nodesList .node-item-row[data-node-id="${CSS.escape(nodeId)}"]`);
+    if (row && !prefersReducedMotion()) {
+      row.classList.remove('just-switched');
+      void row.offsetWidth;
+      row.classList.add('just-switched');
+      setTimeout(() => row.classList.remove('just-switched'), 720);
+    }
     const epItem = (status && status.endpoints || []).find(x => x.endpoint.id === epId);
     const nr = (status && status.nodes || []).find(x => x.node.id === nodeId);
     const epLabel = epItem ? `「${epItem.endpoint.name}」(:${epItem.endpoint.port})` : epId;
@@ -7545,7 +8015,6 @@ async function switchEndpointNodeFromNodesPage(epId, nodeId, triggerEl) {
     toast(err.message || '切换节点失败');
     if (triggerEl) {
       triggerEl.disabled = false;
-      if (triggerEl.tagName === 'SELECT') triggerEl.value = '';
     }
   }
 }
@@ -7554,15 +8023,17 @@ async function switchEndpointNodeFromNodesPage(epId, nodeId, triggerEl) {
 document.getElementById('nodesList').addEventListener('click', async e => {
   if (Date.now() < suppressNextClickUntil) return;
 
-  const switchSel = e.target.closest('select[data-node-switch-select]');
-  if (switchSel) {
+  const switchMenuBtn = e.target.closest('button[data-node-switch-menu]');
+  if (switchMenuBtn) {
     e.stopPropagation();
+    openNodeSwitchMenu(switchMenuBtn, switchMenuBtn.dataset.nodeSwitchMenu);
     return;
   }
 
   const switchBtn = e.target.closest('button[data-node-switch-ep]');
   if (switchBtn) {
     e.stopPropagation();
+    closeNodeSwitchMenu();
     await switchEndpointNodeFromNodesPage(switchBtn.dataset.nodeSwitchEp, switchBtn.dataset.nodeSwitchNode, switchBtn);
     return;
   }
@@ -7724,33 +8195,47 @@ document.getElementById('nodesList').addEventListener('click', async e => {
   }
 });
 
-document.getElementById('nodesList').addEventListener('change', async e => {
-  const switchSel = e.target.closest('select[data-node-switch-select]');
-  if (!switchSel) return;
-  e.stopPropagation();
-  const epId = switchSel.value;
-  if (!epId) return;
-  await switchEndpointNodeFromNodesPage(epId, switchSel.dataset.nodeSwitchSelect, switchSel);
-});
-
 // 分流设置交互（所有开关与模式按钮均按单字段 PATCH，不提交未保存的规则草稿）
 document.getElementById('routeModeSeg').addEventListener('click', async e => {
   const btn = e.target.closest('.seg-btn[data-mode]');
   if (!btn) return;
   const mode = btn.dataset.mode;
+  const curFinal = (status && status.routing && status.routing.final_action) || 'proxy';
+  const curBl = (status && status.routing && status.routing.blacklist_action) || 'proxy';
   document.querySelectorAll('#routeModeSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
-  document.getElementById('routeModeSub').textContent = t('routing.sub.' + mode);
+  document.getElementById('routeModeSub').textContent = routingModeSubText(mode, curFinal, curBl);
   document.getElementById('blacklistActionWrap').classList.toggle('hidden', mode !== 'blacklist');
-  syncRouteSelectors(mode);
+  syncRouteSelectors(mode, curFinal);
   await patchRouting({ mode }, `已切换至「${t('routing.' + mode)}」模式`);
+});
+
+document.getElementById('finalActionSeg')?.addEventListener('click', async e => {
+  const btn = e.target.closest('.seg-btn[data-final]');
+  if (!btn) return;
+  const finalAction = btn.dataset.final;
+  const curMode = (status && status.routing && status.routing.mode) || 'bypass_cn';
+  const curBl = (status && status.routing && status.routing.blacklist_action) || 'proxy';
+  document.querySelectorAll('#finalActionSeg .seg-btn[data-final]').forEach(b => {
+    const on = b === btn;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  const finalSub = document.getElementById('finalActionSub');
+  if (finalSub) finalSub.textContent = finalActionSubText(finalAction);
+  document.getElementById('routeModeSub').textContent = routingModeSubText(curMode, finalAction, curBl);
+  syncRouteSelectors(curMode, finalAction);
+  await patchRouting({ final_action: finalAction }, finalAction === 'direct' ? '未命中流量兜底已切换为「本地直连」' : '未命中流量兜底已切换为「走代理节点」');
 });
 
 document.getElementById('blacklistActionSeg').addEventListener('click', async e => {
   const btn = e.target.closest('.seg-btn[data-bl]');
   if (!btn) return;
   const action = btn.dataset.bl;
+  const curMode = (status && status.routing && status.routing.mode) || 'blacklist';
+  const curFinal = (status && status.routing && status.routing.final_action) || 'proxy';
   document.getElementById('blacklistActionSel').value = action;
   document.querySelectorAll('#blacklistActionSeg .seg-btn').forEach(b => b.classList.toggle('active', b === btn));
+  document.getElementById('routeModeSub').textContent = routingModeSubText(curMode, curFinal, action);
   await patchRouting({ blacklist_action: action });
 });
 
@@ -7822,16 +8307,20 @@ async function patchUpdatesFields(fieldIds, payload, successMsg = t('msg.saved')
   const snap = sysDirtySnapshot(fieldIds);
   const expectedRev = useIfMatch ? baseRevForSysFields(fieldIds) : 0;
   beginSysInFlight(fieldIds);
+  let released = false;
+  const release = () => { if (!released) { released = true; endSysInFlight(fieldIds); } };
   try {
     await api('PATCH', '/api/updates', payload, { headers: ifMatchHeaders(expectedRev) });
     clearSysDirty(fieldIds, snap);
+    release();
     toast(successMsg);
     await refresh();
   } catch (err) {
+    release();
     toast(err.message);
     await refresh({ allowRevReset: !!(err && err.conflict) });
   } finally {
-    endSysInFlight(fieldIds);
+    release();
   }
 }
 document.getElementById('coreAutoChk')?.addEventListener('change', e => {
@@ -7851,7 +8340,7 @@ document.getElementById('saveMirrorBtn')?.addEventListener('click', () => {
 });
 
 // Typing in manual-save fields marks them dirty so status pushes never overwrite unsaved drafts.
-['coreIntervalNum', 'rulesIntervalNum', 'hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'aWebhook', 'uMirror', 'dnsDirect', 'dnsStrategy', 'dnsCacheCapNum'].forEach(id => {
+['coreIntervalNum', 'rulesIntervalNum', 'hInterval', 'hTimeout', 'hFailThr', 'hRecThr', 'hProbeUrl', 'aWebhook', 'uMirror', 'dnsStrategy', 'dnsCacheCapNum'].forEach(id => {
   const el = document.getElementById(id);
   if (el) el.addEventListener('input', () => markSysDirty(id));
 });
@@ -7861,30 +8350,38 @@ document.getElementById('dnsStrategy')?.addEventListener('change', () => markSys
 document.getElementById('hAutoRecover')?.addEventListener('change', async e => {
   const fieldIds = ['hAutoRecover'];
   beginSysInFlight(fieldIds);
+  let released = false;
+  const release = () => { if (!released) { released = true; endSysInFlight(fieldIds); } };
   try {
     await api('PATCH', '/api/health-config', { auto_recover: !!e.target.checked });
+    release();
     toast(e.target.checked ? '已开启高优先级节点恢复自动切回' : '已关闭高优先级节点自动切回');
     await refresh();
   } catch (err) {
+    release();
     toast(err.message);
     await refresh();
   } finally {
-    endSysInFlight(fieldIds);
+    release();
   }
 });
 
 // Desktop notification switches save immediately via PATCH so toggling a switch never feels lost.
 async function patchAlertField(fieldId, payload, successMsg = t('msg.saved')) {
   beginSysInFlight([fieldId]);
+  let released = false;
+  const release = () => { if (!released) { released = true; endSysInFlight([fieldId]); } };
   try {
     await api('PATCH', '/api/alerts', payload);
+    release();
     toast(successMsg);
     await refresh();
   } catch (err) {
+    release();
     toast(err.message);
     await refresh();
   } finally {
-    endSysInFlight([fieldId]);
+    release();
   }
 }
 document.getElementById('aDesktopChk')?.addEventListener('change', e => {
@@ -7908,18 +8405,27 @@ async function patchDNSFields(fieldIds, payload, successMsg = t('msg.saved'), { 
   const ids = Array.isArray(fieldIds) ? fieldIds : [];
   const snap = ids.length ? sysDirtySnapshot(ids) : null;
   if (ids.length) beginSysInFlight(ids);
+  let released = false;
+  const release = () => {
+    if (!released) {
+      released = true;
+      if (ids.length) endSysInFlight(ids);
+    }
+  };
   try {
     const saved = await api('PATCH', '/api/dns', payload, { headers: ifMatchHeaders(expectedRev) });
     if (status && saved && typeof saved === 'object') status.dns = saved;
     if (ids.length) clearSysDirty(ids, snap);
+    release();
     toast(successMsg);
     await refresh();
   } catch (err) {
+    release();
     toast(err.message);
     await refresh({ allowRevReset: !!(err && err.conflict) });
     throw err;
   } finally {
-    if (ids.length) endSysInFlight(ids);
+    release();
   }
 }
 
@@ -7927,7 +8433,6 @@ document.getElementById('saveDnsBtn').addEventListener('click', async () => {
   const payload = {};
   const dirty = SYS_FIELDS_DNS_MANUAL.filter(id => sysDirtyIds.has(id));
   const targetIds = dirty.length ? dirty : SYS_FIELDS_DNS_MANUAL;
-  if (targetIds.includes('dnsDirect')) payload.direct_dns = document.getElementById('dnsDirect').value.trim();
   if (targetIds.includes('dnsStrategy')) payload.strategy = document.getElementById('dnsStrategy').value;
   if (targetIds.includes('dnsCacheCapNum')) payload.cache_capacity = Number(document.getElementById('dnsCacheCapNum').value) || 8192;
   try {
@@ -7945,7 +8450,13 @@ document.getElementById('dnsSplitModeSeg')?.addEventListener('click', async e =>
     b.setAttribute('aria-checked', on ? 'true' : 'false');
   });
   const sub = document.getElementById('dnsSplitModeSub');
-  if (sub) sub.textContent = DNS_SPLIT_MODE_DESC[mode] || DNS_SPLIT_MODE_DESC.direct_proxy;
+  if (sub) {
+    const rtFinal = (status && status.routing && status.routing.final_action) || 'proxy';
+    const baseDesc = DNS_SPLIT_MODE_DESC[mode] || DNS_SPLIT_MODE_DESC.direct_proxy;
+    sub.textContent = rtFinal === 'direct'
+      ? `当前兜底为「本地直连」：已知海外与代理名单走远端 DNS，其余未收录域名直接走直连 DNS（切换回代理兜底后按「${DNS_SPLIT_MODE_LABELS[mode] || mode}」生效）`
+      : baseDesc;
+  }
   const labels = { direct_proxy: '极速直交', cn_whitelist: '国内 IP 白名单加速', strict: '严防泄露复查' };
   try {
     await patchDNSFields(['dnsSplitModeSeg'], { split_mode: mode }, `已切换至「${labels[mode] || mode}」分流解析模式`);
@@ -7971,17 +8482,6 @@ document.getElementById('dnsLegacySpeedupBtn')?.addEventListener('click', async 
   });
 });
 
-document.getElementById('dnsDirectPresets')?.addEventListener('click', async e => {
-  const chip = e.target.closest('[data-direct-dns]');
-  if (!chip) return;
-  const addr = chip.dataset.directDns;
-  const inp = document.getElementById('dnsDirect');
-  if (inp) inp.value = addr;
-  try {
-    await patchDNSFields(['dnsDirect'], { direct_dns: addr }, `直连 DNS 已切换至 ${guessDNSProviderName(addr)}`);
-  } catch {}
-});
-
 document.getElementById('dnsProvidersList').addEventListener('click', async e => {
   const selBtn = e.target.closest('[data-dns-select]');
   if (selBtn) {
@@ -8000,9 +8500,10 @@ document.getElementById('dnsProvidersList').addEventListener('click', async e =>
       toast('至少保留一个远端 DNS 候选地址');
       return;
     }
-    const nextActive = cur.remote_dns === addr ? list[0] : cur.remote_dns;
+    const payload = { remote_dns_list: list };
+    if (cur.remote_dns === addr) payload.remote_dns = list[0];
     try {
-      await patchDNSFields([], { remote_dns: nextActive, remote_dns_list: list }, `已移除候选 DNS：${guessDNSProviderName(addr)}`);
+      await patchDNSFields([], payload, `已移除候选 DNS：${guessDNSProviderName(addr)}`, { expectedRev: currentConfigRev() });
     } catch {}
   }
 });
@@ -8019,7 +8520,7 @@ async function addDNSCandidate() {
     list.push(raw);
   }
   try {
-    await patchDNSFields([], { remote_dns_list: list }, `已添加候选远端 DNS：${guessDNSProviderName(raw)}`);
+    await patchDNSFields([], { remote_dns_list: list }, `已添加候选远端 DNS：${guessDNSProviderName(raw)}`, { expectedRev: currentConfigRev() });
     if (input.value.trim() === raw) input.value = '';
   } catch {}
 }
@@ -8033,41 +8534,156 @@ document.getElementById('dnsAddInput').addEventListener('keydown', e => {
   }
 });
 
-document.getElementById('dnsPresetUdpBtn')?.addEventListener('click', async () => {
-  const addrs = getDNSPresetCatalog().remote_udp.map(p => p.address);
-  try {
-    await patchDNSFields([], {
-      remote_dns: addrs[0],
-      remote_dns_list: addrs
-    }, '已切换为 5 家极速代理直通 UDP 预设（含 OpenDNS）');
-  } catch {}
+document.getElementById('dnsPresetSelect')?.addEventListener('change', async e => {
+  const sel = e.currentTarget;
+  const val = sel.value;
+  sel.value = '';
+  if (!val) return;
+  const cat = getDNSPresetCatalog();
+  if (val === 'udp') {
+    const addrs = cat.remote_udp.map(p => p.address);
+    try {
+      await patchDNSFields([], {
+        remote_dns: addrs[0],
+        remote_dns_list: addrs
+      }, '已切换为 5 家极速代理直通 UDP 预设（含 OpenDNS）', { expectedRev: currentConfigRev() });
+    } catch {}
+  } else if (val === 'doh') {
+    const addrs = cat.remote_doh.map(p => p.address);
+    try {
+      await patchDNSFields([], {
+        remote_dns: addrs[0],
+        remote_dns_list: addrs
+      }, '已切换为 5 家纯 IP 加密 DoH 预设（含 OpenDNS）', { expectedRev: currentConfigRev() });
+    } catch {}
+  }
 });
 
-document.getElementById('dnsPresetDohBtn')?.addEventListener('click', async () => {
-  const addrs = getDNSPresetCatalog().remote_doh.map(p => p.address);
-  try {
-    await patchDNSFields([], {
-      remote_dns: addrs[0],
-      remote_dns_list: addrs
-    }, '已切换为 5 家纯 IP 加密 DoH 预设（含 OpenDNS）');
-  } catch {}
-});
-
-document.getElementById('dnsAddOpenDnsBtn')?.addEventListener('click', async () => {
-  const cur = (status && status.dns) || {};
-  const list = Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length
-    ? [...cur.remote_dns_list]
-    : [cur.remote_dns || '1.1.1.1'];
-  const allDoH = list.every(a => /^https:\/\//i.test(String(a || '').trim()));
-  const openDnsAddr = allDoH ? 'https://146.112.41.2/dns-query' : '208.67.222.222';
-  if (list.includes(openDnsAddr)) {
-    toast(`候选池已包含 OpenDNS（${openDnsAddr}）`);
+// 直连 DNS 候选池交互（主用切换、移除、添加、预设、本机直连测速与优选最快）
+document.getElementById('dnsDirectList')?.addEventListener('click', async e => {
+  const selBtn = e.target.closest('[data-direct-dns-select]');
+  if (selBtn) {
+    const addr = selBtn.dataset.directDnsSelect;
+    try {
+      await patchDNSFields([], { direct_dns: addr }, `已切换主用直连 DNS 至 ${guessDNSProviderName(addr)}`, { expectedRev: currentConfigRev() });
+    } catch {}
     return;
   }
-  list.push(openDnsAddr);
+  const rmBtn = e.target.closest('[data-direct-dns-remove]');
+  if (rmBtn) {
+    const addr = rmBtn.dataset.directDnsRemove;
+    const cur = (status && status.dns) || {};
+    const list = (cur.direct_dns_list || [cur.direct_dns || 'local']).filter(x => x && x !== addr);
+    if (!list.length) {
+      toast('至少保留一个直连 DNS 候选地址');
+      return;
+    }
+    const payload = { direct_dns_list: list };
+    if (cur.direct_dns === addr) payload.direct_dns = list[0];
+    try {
+      await patchDNSFields([], payload, `已移除候选直连 DNS：${guessDNSProviderName(addr)}`, { expectedRev: currentConfigRev() });
+    } catch {}
+  }
+});
+
+async function addDirectDNSCandidate() {
+  const input = document.getElementById('dnsDirectAddInput');
+  if (!input) return;
+  const raw = input.value.trim();
+  if (!raw) return;
+  const cur = (status && status.dns) || {};
+  const list = Array.isArray(cur.direct_dns_list) && cur.direct_dns_list.length
+    ? [...cur.direct_dns_list]
+    : [cur.direct_dns || 'local'];
+  if (!list.includes(raw)) {
+    list.push(raw);
+  }
   try {
-    await patchDNSFields([], { remote_dns_list: list }, `已添加 OpenDNS（${openDnsAddr}）至候选池`);
+    await patchDNSFields([], { direct_dns_list: list }, `已添加候选直连 DNS：${guessDNSProviderName(raw)}`, { expectedRev: currentConfigRev() });
+    if (input.value.trim() === raw) input.value = '';
   } catch {}
+}
+
+document.getElementById('dnsDirectAddBtn')?.addEventListener('click', addDirectDNSCandidate);
+document.getElementById('dnsDirectAddInput')?.addEventListener('keydown', e => {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    addDirectDNSCandidate();
+  }
+});
+
+document.getElementById('dnsDirectPresetSelect')?.addEventListener('change', async e => {
+  const sel = e.currentTarget;
+  const val = sel.value;
+  sel.value = '';
+  if (!val) return;
+  const cat = getDNSPresetCatalog();
+  if (val === 'doh') {
+    const addrs = cat.direct_doh.map(p => p.address);
+    try {
+      await patchDNSFields([], {
+        direct_dns: addrs[0],
+        direct_dns_list: addrs
+      }, '已切换直连 DNS 为防劫持 DoH 预设（阿里 / 腾讯 / 系统默认）', { expectedRev: currentConfigRev() });
+    } catch {}
+  } else if (val === 'udp') {
+    const addrs = cat.direct_udp.map(p => p.address);
+    try {
+      await patchDNSFields([], {
+        direct_dns: addrs[0],
+        direct_dns_list: addrs
+      }, '已切换直连 DNS 为极速 UDP 预设（阿里 / 腾讯 / 系统默认）', { expectedRev: currentConfigRev() });
+    } catch {}
+  }
+});
+
+document.getElementById('probeDirectDnsBtn')?.addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  const lbl = btn.querySelector('span') || btn;
+  btn.disabled = true;
+  const orig = lbl.textContent;
+  lbl.textContent = '测速中…';
+  try {
+    const res = await api('POST', '/api/dns/direct/probe', {});
+    const healthy = (res.servers || []).filter(s => s.status === 'healthy' && s.latency_ms > 0).sort((a, b) => a.latency_ms - b.latency_ms);
+    if (healthy.length) {
+      toast(`直连 DNS 测速完成：最快 ${healthy[0].provider}（${healthy[0].latency_ms} ms），${healthy.length}/${(res.servers || []).length} 家可用`);
+    } else {
+      toast('所有候选直连 DNS 探测均失败，请检查本机网络');
+    }
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    btn.disabled = false;
+    lbl.textContent = orig;
+  }
+});
+
+document.getElementById('fastestDirectDnsBtn')?.addEventListener('click', async e => {
+  const btn = e.currentTarget;
+  const lbl = btn.querySelector('span') || btn;
+  btn.disabled = true;
+  const orig = lbl.textContent;
+  lbl.textContent = '优选中…';
+  try {
+    const res = await api('POST', '/api/dns/direct/select-fastest', {}, { headers: ifMatchHeaders(currentConfigRev()) });
+    const vendor = guessDNSProviderName(res.active);
+    const msg = res.changed
+      ? `已自动切换至最快直连 DNS：${vendor}（${res.latency_ms} ms）`
+      : (res.kept_current
+          ? `当前直连 DNS（${vendor}，${res.latency_ms} ms）与最快候选差距小于 10 ms，已保持当前不重载`
+          : `当前已是解析最快的直连 DNS：${vendor}（${res.latency_ms} ms）`);
+    toast(msg);
+    await refresh();
+  } catch (err) {
+    toast(err.message);
+    if (err && err.conflict) await refresh({ allowRevReset: true });
+  } finally {
+    btn.disabled = false;
+    lbl.textContent = orig;
+  }
 });
 
 // DNS 缓存管理：免重启清空 + 实时手动查询
@@ -8304,10 +8920,11 @@ document.getElementById('dnsHostsBulkBtn')?.addEventListener('click', () => {
 });
 
 document.getElementById('probeDnsBtn').addEventListener('click', async e => {
-  const btn = e.target;
+  const btn = e.currentTarget;
+  const lbl = btn.querySelector('span') || btn;
   btn.disabled = true;
-  const orig = btn.textContent;
-  btn.textContent = '测速中…';
+  const orig = lbl.textContent;
+  lbl.textContent = '测速中…';
   try {
     const res = await api('POST', '/api/dns/probe', {});
     const healthy = (res.servers || []).filter(s => s.status === 'healthy' && s.latency_ms > 0).sort((a, b) => a.latency_ms - b.latency_ms);
@@ -8321,30 +8938,32 @@ document.getElementById('probeDnsBtn').addEventListener('click', async e => {
     toast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = orig;
+    lbl.textContent = orig;
   }
 });
 
 document.getElementById('fastestDnsBtn').addEventListener('click', async e => {
-  const btn = e.target;
+  const btn = e.currentTarget;
+  const lbl = btn.querySelector('span') || btn;
   btn.disabled = true;
-  const orig = btn.textContent;
-  btn.textContent = '优选中…';
+  const orig = lbl.textContent;
+  lbl.textContent = '优选中…';
   try {
-    const res = await api('POST', '/api/dns/select-fastest', {});
+    const res = await api('POST', '/api/dns/select-fastest', {}, { headers: ifMatchHeaders(currentConfigRev()) });
     const vendor = guessDNSProviderName(res.active);
     const msg = res.changed
-      ? `已自动切换至最快加密 DNS：${vendor}（${res.latency_ms} ms）`
+      ? `已自动切换至最快远端 DNS：${vendor}（${res.latency_ms} ms）`
       : (res.kept_current
           ? `当前 DNS（${vendor}，${res.latency_ms} ms）与最快候选差距小于 10 ms，已保持当前不重载`
-          : `当前已是解析最快的加密 DNS：${vendor}（${res.latency_ms} ms）`);
+          : `当前已是解析最快的远端 DNS：${vendor}（${res.latency_ms} ms）`);
     toast(msg);
     await refresh();
   } catch (err) {
     toast(err.message);
+    if (err && err.conflict) await refresh({ allowRevReset: true });
   } finally {
     btn.disabled = false;
-    btn.textContent = orig;
+    lbl.textContent = orig;
   }
 });
 

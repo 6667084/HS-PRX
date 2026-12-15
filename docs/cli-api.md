@@ -54,8 +54,11 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx routing udp443 <on\|off>` | 开关 UDP 443（QUIC / HTTP/3）拦截，回落至更稳定的 TCP/TLS 传输 |
 | `hs-prx routing add <whitelist\|blacklist\|block> <规则>` | 添加分流规则 |
 | `hs-prx routing rm <whitelist\|blacklist\|block> <规则>` | 删除分流规则 |
-| `hs-prx dns get\|set [--remote ...] [--fallbacks 列表] [--direct ...] [--strategy prefer_ipv4\|ipv4_only\|prefer_ipv6] [--hijack true\|false] [--resolve-ip true\|false] [--optimistic true\|false] [--auto-failover true\|false] [--cache-capacity 8192]` | 读写多厂商加密 DNS、解析策略、代理端口 DNS 劫持、IP 规则前是否先加密解析、乐观缓存（缓存上限 512–65536）与自动故障切换配置 |
-| `hs-prx dns probe` / `hs-prx dns fastest` | 经当前代理出口并发测速全部候选加密 DNS，或一键优选切换至最快厂商 |
+| `hs-prx dns get\|set [--remote ...] [--fallbacks 列表] [--direct ...] [--strategy prefer_ipv4\|ipv4_only\|prefer_ipv6\|ipv6_only\|""] [--split-mode direct_proxy\|cn_whitelist\|strict] [--hijack true\|false] [--resolve-ip true\|false] [--optimistic true\|false] [--auto-failover true\|false] [--cache-capacity 8192]` | 读写多厂商远端 DNS（默认经代理直通 UDP 含 OpenDNS，支持纯 IP DoH）、国内外分流解析模式、IP 解析策略、DNS 劫持、前置远端解析开关（新装默认关闭提速）、乐观缓存（512–65536）与运行时故障切换配置 |
+| `hs-prx dns probe` / `hs-prx dns fastest` | 经当前代理出口预热多采样测速全部候选远端 DNS，或一键优选切换至最快厂商 |
+| `hs-prx dns cache [flush]` | 查看 DNS 缓存状态、配置容量、预设目录与最近手动解析记录；追加 `flush` 免重启清空内核内存 DNS 缓存 |
+| `hs-prx dns query <域名> [--type A\|AAAA\|HTTPS\|CNAME\|TXT]` | 通过当前运行内核的 Clash API 实时测试域名解析并返回应答、TTL 与耗时 |
+| `hs-prx dns hosts ls\|set\|rm` | 管理手动解析（自定义 Hosts）：`ls` 查看列表、`set <域名> <IP1,IP2> [--comment 备注] [--enabled true\|false]` 新增或更新、`rm <域名>` 删除 |
 | `hs-prx update status [--json]` | 查看应用、内核与规则集版本、来源及自动更新配置 |
 | `hs-prx update app [--check]` | 检查或一键在线升级 HS-PRX 应用本体。tarball / 脚本安装：SHA-256 校验后原地替换并自动重启；**deb / rpm 安装请用 `sudo hs-prx update app`**：下载对应 deb/rpm、按 `SHA256SUMS.txt` 校验并由 dpkg/rpm 安装；容器内禁用（更换镜像） |
 | `hs-prx update core [--auto on\|off] [--interval 24]` | 立即更新内核（`hs-prx-core`）或配置独立自动更新 |
@@ -106,12 +109,12 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `GET /api/web/domains` / `PUT /api/web/domains` | 读取或整体替换经 HTTPS 反向代理访问的对外域名（`{"public_hosts":["prx.example.com"]}`） |
 | `POST /api/web/token/rotate` | 轮换 API 令牌并仅返回一次新令牌；只允许本机（命令行等非外部 Web 客户端）调用，浏览器会话会被拒绝 |
 | `PUT /api/web` | 实时开关外部浏览器 Web 管理界面（`{"enabled":true\|false}`；关闭时自动吊销外部浏览器登录会话，不影响原生桌面端与命令行） |
-| `GET /api/status` | 聚合运行快照（内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、窗口配置、更新状态与告警事件）。其中 `stats.live_routes` 是正在传输的「端口 → 出口节点 / 直连」路径；`stats.recent_routes` 是最近一次有流量时使用的路径（`endpoint_id`、`node_id`、`is_direct`、`last_active_at`），流量停止和重启后仍保留（存于数据目录的 `stats.json`），`hs-prx stats reset` 时清空 |
-| `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效）。请求体必须是非空的 JSON 对象，`null`、`[]`、`{}` 等返回 400 且不改动配置 |
+| `GET /api/status` | 聚合运行快照（含单调递增 `config_revision`、内核、本机网络连通状态 `host_network`、端口、节点真实延迟与 TCP Ping、分流、DNS 与 `dns_cache` 缓存状态/预设目录/最近查询记录、窗口配置、更新状态与告警事件）。其中 `stats.live_routes` 是正在传输的「端口 → 出口节点 / 直连」路径；`stats.recent_routes` 是最近一次有流量时使用的路径（`endpoint_id`、`node_id`、`is_direct`、`last_active_at`），流量停止和重启后仍保留（存于数据目录的 `stats.json`），`hs-prx stats reset` 时清空 |
+| `GET /api/config` / `PUT /api/config` | 读取或整体更新配置（返回自动脱敏，校验通过后原子落盘并热生效）。请求体必须包含至少 2 个核心配置分段，空对象或单字段 JSON 返回 400 且不改动配置 |
 | `GET /api/config/export?scope=all\|nodes&format=json\|uris` | 导出配置备份：`all` 只支持 `json`，会清除 Web 密码哈希、令牌与对外域名；`nodes` 支持 `json` 或 `uris`（`anytls://` 链接列表） |
-| `POST /api/config/import` | 导入备份（`{"scope":"all\|nodes","mode":"merge\|replace","raw":"<文本>"}` 或用 `data` 传 JSON 对象），返回导入摘要与脱敏后的配置 |
+| `POST /api/config/import` | 导入备份（`{"scope":"all\|nodes","mode":"merge\|replace","raw":"<文本>"}` 或用 `data` 传 JSON 对象；`scope=all` 仅支持 `replace`），返回导入摘要与脱敏后的配置 |
 | `PUT /api/language` | 切换界面语言（`{"language":"zh\|en"}`） |
-| `GET /api/desktop` / `PUT /api/desktop` | 读写窗口与状态栏设置（`popover_mode`、`hide_dock_icon`、`hide_menu_bar_icon`、`hide_status_bar`、`popover_show_switch`、`popover_show_routing`、`popover_usage_days`（`7\|14\|30`）、`popover_order`、`popover_hidden`）；部分更新自动保留未传出的状态卡定制字段 |
+| `GET /api/desktop` / `PUT`·`PATCH /api/desktop` | 读写窗口与状态栏设置（支持指针局部更新与 `X-Config-Revision` / `If-Match` 乐观并发校验，过旧版本返回 `409 Conflict`） |
 | `POST /api/desktop/power-network` | 供本地桌面客户端上报系统休眠/唤醒与网络路径切换事件（`sleep\|wake\|network_online\|network_offline`，外部 Web 拒绝访问） |
 | `GET /api/geo/countries` | 获取完整 ISO 3166-1 alpha-2 国家/地区代码目录（含国旗、中英文名与常用地区标识） |
 | `GET /api/groups` / `POST /api/groups` / `PUT /api/groups/{id}` / `DELETE /api/groups/{id}` | 节点分组增删改查（含 `strategy`：`order\|fastest` 与 `is_default`）；内置默认分组 `grp-default` 受保护不可删除，删除其他分组时组内节点与绑定端口自动迁入默认分组 |
@@ -130,20 +133,23 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `POST /api/endpoints/batch-delete` | 批量删除代理端口（`{"endpoint_ids":["..."]}`） |
 | `POST /api/endpoints/batch-bind-group` | 批量把端口绑定到分组（`{"endpoint_ids":["..."],"group_id":"..."}`）；`group_id` 不能为空 |
 | `POST /api/endpoints/{id}/select` | 手动热切端口当前活跃节点（`{"node_id":"..."}`） |
-| `GET /api/routing` / `PUT /api/routing` | 读写分流模式、IPv6 处理策略（`ipv6_mode`）、广告/UDP 443 拦截开关（`block_ads`、`block_udp_443`）与规则列表 |
-| `GET /api/dns` / `PUT /api/dns` | 读写多厂商加密 DNS、缓存容量、乐观缓存与自动故障切换配置 |
+| `GET /api/routing` / `PUT`·`PATCH /api/routing` | 读写分流模式、IPv6 处理策略（`ipv6_mode`）、广告/UDP 443 拦截开关（`block_ads`、`block_udp_443`）与规则列表（支持指针局部合并与 `If-Match` `409` 防覆盖） |
+| `GET /api/dns` / `PUT`·`PATCH /api/dns` | 读写远端 DNS 候选池、国内外分流模式（`split_mode`：`direct_proxy\|cn_whitelist\|strict`）、手动解析（`hosts`）、缓存容量、乐观缓存与运行时自动故障切换配置（支持指针局部合并与 `If-Match` `409` 防覆盖） |
+| `GET /api/dns/cache` / `POST /api/dns/cache/flush` | 查看 DNS 缓存元数据（容量、乐观缓存、最近清空时间与次数、预设目录、最近手动解析记录及上游内核枚举限制说明）或免重启清空内核内存 DNS 缓存 |
+| `POST /api/dns/query` | 通过运行内核实时解析指定域名（`{"domain":"example.com","type":"A"}`）并记入最近手动查询历史 |
+| `POST /api/dns/hosts/parse` | 解析并校验标准 `/etc/hosts` 文本（`{"text":"10.0.0.8 api.example # 备注"}`），返回结构化条目供批量导入 |
 | `POST /api/dns/probe` / `POST /api/dns/select-fastest` | 经当前代理出口预热多采样测速全部候选远端 DNS 稳态延迟与抖动（`jitter_ms`），或自动切换至有效延迟最低的可用厂商（当前健康 DNS 与最快候选差距 < 10 ms 时返回 `kept_current: true` 保持不重载） |
-| `GET /api/health-config` / `PUT /api/health-config` | 读写健康检测与故障转移阈值参数 |
-| `GET /api/alerts` / `PUT /api/alerts` / `POST /api/alerts/test` | 读写告警配置（含 `notify_events` 分类开关：`all_down`、`failover`、`recovered`、`fastest_switch`、`dns_switch`、`updates`、`system`；`PUT` 支持指针部分更新，外部 Web 会话仅可修改 `webhook_url` 而不可改宿主机通知与分类开关）或触发测试通知/弹窗 |
+| `GET /api/health-config` / `PUT`·`PATCH /api/health-config` | 读写健康检测与故障转移阈值参数（支持指针局部合并与 `If-Match` `409`） |
+| `GET /api/alerts` / `PUT`·`PATCH /api/alerts` / `POST /api/alerts/test` | 读写告警配置（含 `notify_events` 分类开关；支持指针局部合并与 `If-Match` `409`，外部 Web 会话仅可修改 `webhook_url` 而不可改宿主机通知与分类开关）或触发测试通知/弹窗 |
 | `GET /api/alerts/permission` / `POST /api/alerts/request-permission` | 查询原生系统通知权限状态，或弹出 macOS 授权请求 / 直达系统通知设置 |
-| `GET /api/updates` / `PUT /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期（返回 `{"config":…,"state":…}`）。`state` 中的 `app_update_mode`（`self` 就地升级 / `package` deb·rpm 请在终端执行 `sudo hs-prx update app` / `container` 更换镜像）与 `app_update_hint`（非 `self` 时给出的升级提示文案） |
+| `GET /api/updates` / `PUT`·`PATCH /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期（支持指针局部合并与 `If-Match` `409`，返回 `{"config":…,"state":…}`）。`state` 中的 `app_update_mode`（`self` 就地升级 / `package` deb·rpm 请在终端执行 `sudo hs-prx update app` / `container` 更换镜像）与 `app_update_hint`（非 `self` 时给出的升级提示文案） |
 | `GET` 或 `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用。不能就地升级时 `POST /api/updates/app` 返回错误：<br>• deb / rpm 安装返回 HTTP 409，`error` 字段即 `app_update_hint` 那句提示，含命令 `sudo hs-prx update app`；<br>• 容器及其他不支持应用内升级的部署环境返回 HTTP 400，提示访问 `/update-guide` 查看升级步骤（容器请更换镜像）。 |
 | `POST /api/updates/core` / `POST /api/updates/rules` | 立即检查并更新内核或规则集 |
 | `GET /api/daemon/status` | 查询系统级与用户级开机自启综合状态 |
 | `POST /api/daemon/install` / `POST /api/daemon/uninstall` | 安装或卸载开机自启（系统级操作自动弹出原生管理员授权窗口） |
 | `POST /api/core/start` / `POST /api/core/stop` / `POST /api/core/restart` | 控制代理核心启动、停止与重启 |
 | `GET /api/logs` | 读取代理核心最近运行日志 |
-| `GET /api/events` | 查询事件历史（事件类型含 `failover`、`recovered`、`fastest_switch`、`dns_switch`、`all_down`、`core_updated`、`rules_updated`、`app_update`、`system`、`test`）；携带 `Accept: text/event-stream` 或 `?stream=1` 时建立 SSE 实时状态推送流（`alert` 事件附带事件产生时刻的脱敏 `alert_config` 与 `muted` 标记） |
+| `GET /api/events` | 查询事件历史（事件类型含 `failover`、`recovered`、`fastest_switch`、`dns_switch`、`all_down`、`core_updated`、`rules_updated`、`app_update`、`system`、`test`）；携带 `Accept: text/event-stream` 或 `?stream=1` 时建立增量 SSE 推送流：全量配置/节点变化发 `status`、实时速率更新仅发轻量 `traffic`、保活发 `heartbeat`、`alert` 附带产生时刻的脱敏 `alert_config` 与 `muted` 标记 |
 | `GET /update-guide` | 升级指引网页（按部署环境给出 Docker、无头服务器或桌面版的升级方法）；未登录时跳转到登录页 |
 
 ---

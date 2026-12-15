@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-12**（v1.14.1：状态卡 356pt 紧凑布局与节点页组内直切出口节点）。
+> **最后更新：2026-12-15**（本地已完成 P0+P1 代理加速、国内外分流 DNS、DNS 缓存管理、自定义 Hosts、OpenDNS、配置一致性防覆盖与故障转移精准化重构，待用户确认后发版推送）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -83,11 +83,11 @@
 6. **GitHub Actions 版本**：Actions 提示 Node.js 20 将弃用，需升级 `actions/checkout@v4`、`setup-go@v5` 等。
 7. **端到端脚本入库**：1.11.0 的端到端测试脚本是临时写的，没有进仓库；做法已整理到 [development.md](development.md) 第五节，可以考虑固化到 `scripts/e2e/`。1.12.0 的 Linux 桌面 Xvfb 测试（单实例唤起、无托盘、强提醒退出）同样可以入库。
 8. **附着模式的桌面端**：macOS 附着到已运行服务时未申请通知权限；对外监听（`0.0.0.0`）时桌面窗口地址的处理；Linux 附着模式的系统通知。均为审查提出、未修改。
-9. **命令行重复写入**：`apiDo` 收到 2xx 但 JSON 解析失败时会被当作「连不上」再离线改一次本地配置（原有问题）。等待监听的端口改了端口号且新端口被占用时，提示文案仍写「地址不在任何网卡上」。
+9. **等待监听端口报错文案**：等待监听的端口改了端口号且新端口被占用时，提示文案仍写「地址不在任何网卡上」。（原条目中的「命令行 `apiDo` 收到 2xx 但 JSON 解析失败误走离线改盘」已于 2026-12-15 修复：包装为 `apiProtocolError` 禁止静默回落离线写，且离线写全过程持有实例排他锁。）
 10. **发布重跑**：构建产物不是逐字节可复现的（tar 包里有构建时间），所以上传中断后重跑，会因已有附件摘要不同而在上传前失败。这是有意的，防止 `SHA256SUMS.txt` 和附件不一致；处理办法是删掉草稿再重跑。复用原运行的构建产物可以彻底解决。
-11. **附着桌面的小竞态**（审查提出，部分已在 1.14.0 修复）：
-    - macOS 托盘切换分流时，GET 与 PUT 之间服务恰好重启，可能用旧配置覆盖新配置；
-    - （已在 1.14.0 修复：SSE 告警通过 `SubscribeDispatched()` 随事件固化产生时刻的脱敏配置快照，不再在发送时刻重读。）
+11. **附着桌面的小竞态**（已全部修复）：
+    - （已于 2026-12-15 修复：macOS / Linux 附着桌面托盘操作改为单字段 `PATCH /api/routing` 等接口，不再执行 GET + 整包 PUT；）
+    - （已于 2026-12-14 修复：SSE 告警通过 `SubscribeDispatched()` 随事件固化产生时刻的脱敏配置快照，不再在发送时刻重读。）
 12. 补测第三节「未验证」各项。
 
 ## 六、关键设计决定
@@ -118,6 +118,32 @@
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
+
+### 2026-12-15 · 代理提速、国内外分流 DNS、缓存管理、自定义 Hosts、OpenDNS、配置防覆盖与故障转移精准化（Antigravity CLI）
+
+- **改动内容（P0 + P1 全量落地，暂未推送 / 发版，待用户确认发版范围）**：
+  1. **极速解析与三档国内外分流 DNS + OpenDNS**：
+     - 新装默认关闭 `dns.resolve_for_ip_rules`（`direct_proxy` 模式），已知国内/私有域名走 `dns-direct`，海外与未收录域名直接随代理连接交由远端 AnyTLS 节点就近解析（0 额外本地 RTT）；远端 DNS 默认改为经加密 AnyTLS 隧道直通 UDP/53 5 家预设（含 OpenDNS `208.67.222.222`），同时提供 5 家纯 IP DoH 预设（含 OpenDNS `https://146.112.41.2/dns-query`）及阿里/腾讯国内直连 DoH 快捷选项。老用户升级保留原有配置，界面提供非破坏性「一键提速关闭」提示条。
+     - 新增 `dns.split_mode`：`direct_proxy`（默认）、`cn_whitelist`（基于 sing-box 1.14 `evaluate` + `match_response` + `geoip-cn` / `china_ip_list` + `race` + `speculative` 并行竞速加速）、`strict`（远端先查 + 命中大陆 IP 再走直连复查防泄露）。
+     - 内部探针入站 `hs-probe-in` 升级为 `mixed`，UDP 远端 DNS 经真实 SOCKS5 UDP ASSOCIATE 探测；后台 DNS 故障切换仅在运行时临时生效且不改写磁盘主选，调用 `applyRuntimeRemoteDNSIfRunning` 绝不重启已停止的内核。
+  2. **DNS 缓存管理一期与手动解析（自定义 Hosts）**：
+     - 新增 `GET /api/dns/cache`、`POST /api/dns/cache/flush`（调用 Clash API 免重启清缓存）、`POST /api/dns/query`（实时解析测试与最近查询历史，如实披露上游 sing-box Clash API 不支持全量缓存枚举；无绑定代理端口时拒绝外部查询防泄露）、`POST /api/dns/hosts/parse` 及对应 CLI（`hs-prx dns cache [flush]`、`dns query`、`dns hosts ls|set|rm`）与设置页交互卡片。
+     - 新增 `dns.hosts`：支持单域名多 IPv4/IPv6 与标准 `/etc/hosts` 批量导入，编译为最高优先级 `dns-hosts`（`path: []`）+ `sniff` 前 `route-options` `override_address`（直连与代理双生效且保留 Host/SNI，被 IPv6/IPv4 策略过滤空时显式 fail-closed 拒绝而不静默回退普通 DNS）。
+  3. **6 层配置防覆盖与并发一致性**：
+     - 统一 `DecodeConfigBytes()` 与 `ValidateFullConfigJSON()`（拒绝空/单字段/`null` 分段及畸形 `{"config":{}}` 备份，保留未传 `api.listen`、跨组显式 `ep.node_ids` 及外部 Web 的宿主机 `notify_events`）；
+     - 6 大配置子资源新增 `PATCH` 指针局部合并与原子 `ConfigWithRevision()` / `UpdateConfigSmartCheckedRev()`、`If-Match` `409 Conflict` 并发保护（启动时间戳基准版本防止重启碰撞，非法 `If-Match` 明确返回 `400`）；
+     - 离线写盘经 `daemon.WithInstanceLock` 全程持有实例排他锁，`serve --daemon --no-web` 改在获锁后落盘生效；前端全面改为单字段 `PATCH` + 基准版本 `If-Match` + 分草稿区脏状态保护 + 单调 revision 拦截迟到 GET/SSE，补全 `dnsStrategy` 的 `ipv6_only` 选项并保护显式自定义节点队列。
+  4. **代理链路提速与节点故障转移精准化**：
+     - 定向协议嗅探（Scoped Sniff，仅对端口 53 与字面量 IP 启用 `100ms` 嗅探）、AnyTLS 绑定节点空闲会话保活与 Top-2 预热（`min_idle_session: 1`，上限 8）、选择器 `interrupt_exist_connections: false`、编译指纹跳过无实质变化重载 + 单次 `sing-box check` 预编译热重载（`PrepareConfig` + `ReloadPrepared`，预编译复用 `PreviewActiveMap` 尊重队列优先级变化）、缺失规则首次补齐立即重载、监听守卫在指纹跳过时同步登记等待端口；
+     - 节点探测新增首败 250ms 备用源复验、严格 HTTP 状态校验、按内核代际校验的被动真实流量下载保活（`+2` 次失败宽限，解耦锁获取彻底消除 ABBA 死锁）、手动探测完全隔离不污染生产状态、实时读取最新健康阈值、分级后台巡检、默认 `FailThreshold=3`/`RecoverThreshold=3` + 后台 90s 自动恢复冷却 + 最快节点 2 连胜 & 45s 冷却、慢探测防误唤醒；
+     - 增量 SSE（`traffic` / `heartbeat` 拆分）与前端按需标签页懒渲染。
+- **验证与独立评审**：
+  - `node --check internal/ui/static/app.js`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`（257 项）、`go test -tags desktop -race ./...`（258 项）、`make build`、`make build-desktop`、`CGO_ENABLED=0 go build ./...` 全部通过；`go.mod` 仍零第三方依赖；
+  - 隔离真实 `sing-box 1.14.6` 端到端测试（`TestIsolatedRealSingboxDNSSplitHostsCacheAndReload`，`t.TempDir()` + 随机端口 + `tcpGate`）实测通过：三种分流模式 `sing-box check`、自定义 Hosts 直连与经 AnyTLS 代理（验证 `tcpGate` 字节增量且 0 远端 DNS 查询）、真实 SOCKS5 UDP ASSOCIATE 远端 DNS 探测、免重启清缓存（PID 不变）、`cn_whitelist` 命中 `geoip-cn` 与非大陆回落远端、`strict` 零泄露复查；
+  - Codex Astra 6.3（`--sandbox read-only`，high）独立代码评审发现 5 项严重（ABBA 死锁、全量配置 `null`/空信封误覆盖、DNS 后台切换误启停核、客户端 `If-Match` 闭环、`--no-web` 待机接管）、16 项中等与 4 项低风险及 2 项安全/测试缺口；除 L1（采样间隙短连接统计固有边界）外全部逐条核实并修复、补齐回归测试后全量竞态复测通过。
+- **没做 / 待确认**：
+  - 尚未递增版本号、推送 `main` 或发布新 Release（按红线第 5 条，待用户确认是否推送并发版如 `v1.15.0`）；
+  - 新版设置页（国内外分流 DNS、DNS 缓存管理、自定义 Hosts）尚未在真实浏览器视觉截图走查（前端逻辑与语法已校验，测试全绿）。
 
 ### 2026-12-12 · v1.14.1 状态卡 356pt 紧凑布局与节点页组内直切出口节点（Antigravity CLI）
 

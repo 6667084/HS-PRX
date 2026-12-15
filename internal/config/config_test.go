@@ -411,3 +411,96 @@ func TestDecodeConfigBytesLoadIfExistsCloneAndExplicitNodeIDs(t *testing.T) {
 		t.Fatalf("external Web import overwrote host NotifyEvents.Failover: %+v", imported.Alerts.NotifyEvents)
 	}
 }
+
+func TestRoutingFinalActionAndDirectDNSList(t *testing.T) {
+	// 1. Defaults & presets
+	cfg := DefaultConfig()
+	if cfg.Routing.FinalAction != FinalActionProxy {
+		t.Fatalf("expected default final_action=%q, got %q", FinalActionProxy, cfg.Routing.FinalAction)
+	}
+	if len(cfg.DNS.DirectDNSList) < 3 || cfg.DNS.DirectDNSList[0] != "local" {
+		t.Fatalf("unexpected default direct_dns_list: %v", cfg.DNS.DirectDNSList)
+	}
+	presets := DefaultDNSPresets()
+	if len(presets.DirectDoH) < 2 || len(presets.DirectUDP) < 2 {
+		t.Fatalf("expected DirectDoH and DirectUDP presets, got %+v", presets)
+	}
+
+	// 2. Legacy config decode without final_action / direct_dns_list stays backward compatible.
+	raw := `{
+  "version": 1,
+  "dns": {"remote_dns": "1.1.1.1", "direct_dns": "https://223.5.5.5/dns-query"},
+  "routing": {"mode": "bypass_cn"}
+}`
+	legacy, err := DecodeConfigBytes([]byte(raw))
+	if err != nil {
+		t.Fatalf("DecodeConfigBytes failed: %v", err)
+	}
+	legacy.Normalize()
+	if err := legacy.Validate(); err != nil {
+		t.Fatalf("legacy config Validate failed: %v", err)
+	}
+	if legacy.Routing.FinalAction != FinalActionProxy {
+		t.Fatalf("legacy config should default final_action=proxy, got %q", legacy.Routing.FinalAction)
+	}
+	// H2 security boundary: upgrading legacy config without direct_dns_list must NOT silently inject
+	// public third-party DNS resolvers into the user's trust boundary.
+	if len(legacy.DNS.DirectDNSList) != 1 || legacy.DNS.DirectDNSList[0] != "https://223.5.5.5/dns-query" {
+		t.Fatalf("legacy direct_dns_list should preserve only legacy direct_dns without injecting public resolvers, got %v", legacy.DNS.DirectDNSList)
+	}
+
+	// 3. FinalAction validation (positive & negative).
+	cfg.Routing.FinalAction = FinalActionDirect
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("final_action=direct should validate, got: %v", err)
+	}
+	badFinal := cfg.Clone()
+	badFinal.Routing.FinalAction = "bogus"
+	if err := badFinal.Validate(); err == nil {
+		t.Fatal("expected error for invalid routing.final_action")
+	}
+
+	// 4. DirectDNSList normalization, deduplication, max-16 limit, validation, and Clone isolation.
+	cfg.DNS.DirectDNS = "119.29.29.29"
+	cfg.DNS.DirectDNSList = []string{"223.5.5.5", " 119.29.29.29 ", "223.5.5.5", "local"}
+	cfg.Normalize()
+	if len(cfg.DNS.DirectDNSList) != 3 || cfg.DNS.DirectDNSList[0] != "119.29.29.29" || cfg.DNS.DirectDNSList[1] != "223.5.5.5" || cfg.DNS.DirectDNSList[2] != "local" {
+		t.Fatalf("unexpected normalized direct_dns_list: %v", cfg.DNS.DirectDNSList)
+	}
+	cp := cfg.Clone()
+	cp.DNS.DirectDNSList[0] = "114.114.114.114"
+	if cfg.DNS.DirectDNSList[0] != "119.29.29.29" {
+		t.Fatal("Clone() did not deep-copy DNS.DirectDNSList")
+	}
+
+	tooMany := cfg.Clone()
+	tooMany.DNS.DirectDNSList = make([]string, 17)
+	for i := range tooMany.DNS.DirectDNSList {
+		tooMany.DNS.DirectDNSList[i] = "223.5.5." + string(rune('1'+(i%9)))
+	}
+	if err := tooMany.Validate(); err == nil {
+		t.Fatal("expected error when direct_dns_list exceeds 16 items")
+	}
+
+	badEntry := cfg.Clone()
+	badEntry.DNS.DirectDNSList = []string{"local", "ftp://bad.example"}
+	if err := badEntry.Validate(); err == nil {
+		t.Fatal("expected error for invalid scheme in direct_dns_list")
+	}
+
+	// M8: validateDNSAddress must align strictly with sing-box compiler host/port rules.
+	for _, invalidDNS := range []string{
+		"udp://:53",
+		"udp://192.0.2.1:99999",
+		"udp://192.0.2.1:0",
+		"udp://192.0.2.1:abc",
+		"https://user:pass@1.1.1.1/dns-query",
+		"https://1.1.1.1 /dns-query",
+	} {
+		c := cfg.Clone()
+		c.DNS.DirectDNSList = []string{"local", invalidDNS}
+		if err := c.Validate(); err == nil {
+			t.Fatalf("expected Validate() to reject malformed DNS address %q", invalidDNS)
+		}
+	}
+}

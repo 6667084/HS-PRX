@@ -487,13 +487,14 @@ func TestCompileDefaultSkipsResolveAndSplitsDNSAndHosts(t *testing.T) {
 		}
 	}
 
-	// Verify no action:resolve, no unconditional sniff, and custom host route-options BEFORE sniff.
+	// Verify no catch-all action:resolve (only scoped direct-rule resolve for direct DNS backup),
+	// no unconditional sniff, and custom host route-options BEFORE sniff.
 	routeRules := doc["route"].(map[string]any)["rules"].([]any)
 	idxHostOpt, idxFirstSniff := -1, -1
 	for i, item := range routeRules {
 		r := item.(map[string]any)
-		if r["action"] == "resolve" {
-			t.Fatalf("default config with resolve_for_ip_rules=false must not emit action:resolve")
+		if r["action"] == "resolve" && r["rule_set"] == nil && r["domain"] == nil && r["domain_suffix"] == nil && r["domain_keyword"] == nil && r["domain_regex"] == nil {
+			t.Fatalf("default config with resolve_for_ip_rules=false must not emit unconditional catch-all action:resolve: %v", r)
 		}
 		if r["action"] == "route-options" && r["override_address"] == "192.0.2.10" {
 			idxHostOpt = i
@@ -570,7 +571,8 @@ func TestCompileDefaultSkipsResolveAndSplitsDNSAndHosts(t *testing.T) {
 		t.Fatalf("whitelist mode must not emit resolve solely for unused blacklist CIDRs")
 	}
 
-	// 4. CompileFingerprint ignores display-only changes and DNS candidate pool edits when active DNS unchanged.
+	// 4. CompileFingerprint ignores display-only changes and remote candidate pool edits when active DNS unchanged,
+	//    while toggling AutoFailover with multiple direct DNS candidates MUST change fingerprint (controls dns-direct-backup).
 	fp1, err := CompileFingerprint(cfg, rulesDir)
 	if err != nil {
 		t.Fatal(err)
@@ -578,7 +580,6 @@ func TestCompileDefaultSkipsResolveAndSplitsDNSAndHosts(t *testing.T) {
 	cfgDisplayOnly := cfg.Clone()
 	cfgDisplayOnly.Nodes[0].Name = "Renamed Node"
 	cfgDisplayOnly.Endpoints[0].Name = "Renamed Port"
-	cfgDisplayOnly.DNS.AutoFailover = !cfgDisplayOnly.DNS.AutoFailover
 	cfgDisplayOnly.DNS.RemoteDNSList = append(cfgDisplayOnly.DNS.RemoteDNSList, "https://146.112.41.2/dns-query")
 	fp2, err := CompileFingerprint(cfgDisplayOnly, rulesDir)
 	if err != nil {
@@ -586,6 +587,15 @@ func TestCompileDefaultSkipsResolveAndSplitsDNSAndHosts(t *testing.T) {
 	}
 	if fp1 != fp2 {
 		t.Fatalf("CompileFingerprint changed on non-data-plane edits: %s != %s", fp1, fp2)
+	}
+	cfgToggleAutoFailover := cfg.Clone()
+	cfgToggleAutoFailover.DNS.AutoFailover = !cfgToggleAutoFailover.DNS.AutoFailover
+	fpAutoFailover, err := CompileFingerprint(cfgToggleAutoFailover, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fpAutoFailover {
+		t.Fatalf("CompileFingerprint must change when AutoFailover toggles in-core direct DNS backup")
 	}
 	cfgDataChange := cfg.Clone()
 	cfgDataChange.DNS.RemoteDNS = "8.8.8.8"
@@ -595,5 +605,324 @@ func TestCompileDefaultSkipsResolveAndSplitsDNSAndHosts(t *testing.T) {
 	}
 	if fp1 == fp3 {
 		t.Fatalf("CompileFingerprint did not change when RemoteDNS changed")
+	}
+}
+
+func TestCompileDirectDNSBackupAndFinalActionDirect(t *testing.T) {
+	rulesDir := t.TempDir()
+	for _, f := range BundledRuleFilenames {
+		if err := os.WriteFile(filepath.Join(rulesDir, f), []byte("SRS-dummy-binary-payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{ID: "n1", Name: "N1", Server: "n1.example.com", Port: 443, Password: "p1", Enabled: true},
+	}
+	cfg.Endpoints = []config.Endpoint{
+		{ID: "ep-default", Name: "Bound", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: 23333, NodeIDs: []string{"n1"}, Enabled: true},
+		{ID: "ep-unbound", Name: "Unbound", Protocol: config.ProtocolMixed, Listen: "127.0.0.1", Port: 23334, NodeIDs: nil, Enabled: true},
+	}
+	cfg.DNS.DirectDNS = "223.5.5.5"
+	cfg.DNS.DirectDNSList = []string{"223.5.5.5", "local", "119.29.29.29"}
+	cfg.Routing.Mode = config.RouteBypassCN
+	cfg.Routing.FinalAction = config.FinalActionDirect
+	cfg.Routing.Blacklist = []string{"domain:proxy-me.example"}
+	cfg.Routing.BlacklistAction = config.BlacklistActionProxy
+	cfg.Normalize()
+
+	raw, _, err := Compile(CompileOptions{
+		Config:      cfg,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile direct-backup + final=direct failed: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify dns-direct-backup server is compiled and dns.final is dns-direct (or evaluates to backup).
+	dnsObj := doc["dns"].(map[string]any)
+	foundBackup := false
+	for _, item := range dnsObj["servers"].([]any) {
+		s := item.(map[string]any)
+		if s["tag"] == TagDNSDirectBackup && s["type"] == "local" {
+			foundBackup = true
+		}
+	}
+	if !foundBackup {
+		t.Fatalf("expected %s server of type local, got %v", TagDNSDirectBackup, dnsObj["servers"])
+	}
+	if dnsObj["final"] != TagDNSDirectBackup {
+		t.Fatalf("expected dns.final=%s (with catch-all evaluate on %s) under final_action=direct + backup, got %v", TagDNSDirectBackup, TagDNSDirect, dnsObj["final"])
+	}
+	// Verify single-direct-DNS (no backup) falls back to dns.final=dns-direct.
+	cfgNoBackup := cfg.Clone()
+	cfgNoBackup.DNS.DirectDNSList = []string{"223.5.5.5"}
+	rawNoBackup, _, err := Compile(CompileOptions{
+		Config:      cfgNoBackup,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile single-direct + final=direct failed: %v", err)
+	}
+	var docNoBackup map[string]any
+	if err := json.Unmarshal(rawNoBackup, &docNoBackup); err != nil {
+		t.Fatal(err)
+	}
+	if docNoBackup["dns"].(map[string]any)["final"] != TagDNSDirect {
+		t.Fatalf("expected dns.final=%s without backup, got %v", TagDNSDirect, docNoBackup["dns"].(map[string]any)["final"])
+	}
+
+	// 2. Verify geosite-private omits NXDOMAIN from match_response when backup=local, while geosite-cn includes NXDOMAIN.
+	dnsRules := dnsObj["rules"].([]any)
+	foundPvtEvalNoNX, foundCNEvalWithNX, foundOverseasRemote := false, false, false
+	for i, item := range dnsRules {
+		r := item.(map[string]any)
+		rs, _ := r["rule_set"].([]any)
+		if r["action"] == "evaluate" && r["server"] == TagDNSDirect && len(rs) >= 1 && i+2 < len(dnsRules) {
+			next1 := dnsRules[i+1].(map[string]any)
+			next2 := dnsRules[i+2].(map[string]any)
+			hasPvt, hasCN := false, false
+			for _, s := range rs {
+				if s == RuleGeositePvt {
+					hasPvt = true
+				}
+				if s == RuleGeositeCN {
+					hasCN = true
+				}
+			}
+			if hasPvt && next1["response_rcode"] == "NOERROR" && next2["action"] == "route" && next2["server"] == TagDNSDirectBackup {
+				foundPvtEvalNoNX = true
+			}
+			if hasCN && i+3 < len(dnsRules) {
+				next3 := dnsRules[i+3].(map[string]any)
+				if next1["response_rcode"] == "NOERROR" && next2["response_rcode"] == "NXDOMAIN" && next3["action"] == "route" && next3["server"] == TagDNSDirectBackup {
+					foundCNEvalWithNX = true
+				}
+			}
+		}
+		if r["server"] == TagDNSRemote && len(rs) > 0 {
+			for _, s := range rs {
+				if s == RuleGeositeNotCN || s == RuleGeositeGgl {
+					foundOverseasRemote = true
+				}
+			}
+		}
+	}
+	if !foundPvtEvalNoNX {
+		t.Fatalf("expected geosite-private evaluate rule to omit NXDOMAIN when primary!=local and backup==local")
+	}
+	if !foundCNEvalWithNX {
+		t.Fatalf("expected geosite-cn evaluate rule to accept NOERROR+NXDOMAIN before falling back to backup")
+	}
+	if !foundOverseasRemote {
+		t.Fatalf("expected known overseas rule-sets to keep using %s under final_action=direct", TagDNSRemote)
+	}
+
+	// 3. Security invariant: bound endpoint catch-all -> direct, unbound endpoint STILL -> reject, global final STILL -> reject!
+	routeObj := doc["route"].(map[string]any)
+	routeRules := routeObj["rules"].([]any)
+	foundUnboundReject, foundBoundDirect, foundGlobalReject := false, false, false
+	idxUnbound, idxBoundCatchAll := -1, -1
+	for i, item := range routeRules {
+		r := item.(map[string]any)
+		inbs, _ := r["inbound"].([]any)
+		if r["action"] == "reject" && len(inbs) == 1 && inbs[0] == EndpointInboundTag("ep-unbound") {
+			foundUnboundReject = true
+			idxUnbound = i
+		}
+		if r["outbound"] == TagDirect && len(inbs) == 1 && inbs[0] == EndpointInboundTag("ep-default") && r["rule_set"] == nil && r["domain_suffix"] == nil && r["ip_is_private"] == nil {
+			foundBoundDirect = true
+			idxBoundCatchAll = i
+		}
+		if i == len(routeRules)-1 && r["action"] == "reject" && r["inbound"] == nil {
+			foundGlobalReject = true
+		}
+	}
+	if !foundUnboundReject || !foundBoundDirect || !foundGlobalReject {
+		t.Fatalf("fail-closed invariant mismatch: unboundReject=%v boundDirect=%v globalReject=%v", foundUnboundReject, foundBoundDirect, foundGlobalReject)
+	}
+	if idxUnbound >= idxBoundCatchAll {
+		t.Fatalf("unbound reject (%d) must precede bound direct catch-all (%d)", idxUnbound, idxBoundCatchAll)
+	}
+
+	// 4. Blacklist(proxy) + final_action=direct: blacklist domains go to pool-ep-default & dns-remote, catch-all goes to direct.
+	cfgBL := cfg.Clone()
+	cfgBL.Routing.Mode = config.RouteBlacklist
+	rawBL, _, err := Compile(CompileOptions{
+		Config:      cfgBL,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile blacklist+direct failed: %v", err)
+	}
+	if !strings.Contains(string(rawBL), `"proxy-me.example"`) || !strings.Contains(string(rawBL), `"pool-ep-default"`) {
+		t.Fatalf("blacklist+direct should route proxy-me.example via pool-ep-default")
+	}
+
+	// 5. CompileFingerprint responds to FinalAction and primary/backup direct DNS, ignores 3rd direct candidate.
+	fpBase, err := CompileFingerprint(cfg, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg3rd := cfg.Clone()
+	cfg3rd.DNS.DirectDNSList = append(cfg3rd.DNS.DirectDNSList, "114.114.114.114")
+	fp3rd, err := CompileFingerprint(cfg3rd, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpBase != fp3rd {
+		t.Fatalf("adding 3rd direct DNS candidate (not primary or 1st backup) should not change compile fingerprint")
+	}
+	cfgBackupChanged := cfg.Clone()
+	cfgBackupChanged.DNS.DirectDNSList = []string{"223.5.5.5", "119.29.29.29", "local"}
+	fpBackupChanged, err := CompileFingerprint(cfgBackupChanged, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpBase == fpBackupChanged {
+		t.Fatalf("changing 1st backup direct DNS must change compile fingerprint")
+	}
+	cfgFinalProxy := cfg.Clone()
+	cfgFinalProxy.Routing.FinalAction = config.FinalActionProxy
+	fpFinalProxy, err := CompileFingerprint(cfgFinalProxy, rulesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fpBase == fpFinalProxy {
+		t.Fatalf("changing routing.final_action must change compile fingerprint")
+	}
+
+	// 6. H1 fail-safe: bypass_cn + final_action=direct MUST safely fall back to proxy when overseas rule-sets are missing.
+	emptyRulesDir := t.TempDir()
+	rawMissing, metaMissing, err := Compile(CompileOptions{
+		Config:      cfg,
+		RulesDir:    emptyRulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile with missing rules failed: %v", err)
+	}
+	if !metaMissing.FinalDirectFallback {
+		t.Fatalf("expected FinalDirectFallback=true when geosite-google/geosite-geolocation-!cn are missing under bypass_cn+final_action=direct")
+	}
+	var docMissing map[string]any
+	if err := json.Unmarshal(rawMissing, &docMissing); err != nil {
+		t.Fatal(err)
+	}
+	if gotFinal := docMissing["dns"].(map[string]any)["final"]; gotFinal != TagDNSRemote {
+		t.Fatalf("expected dns.final=%s when bypass_cn+final_action=direct degrades safely, got %v", TagDNSRemote, gotFinal)
+	}
+	missingRouteRules := docMissing["route"].(map[string]any)["rules"].([]any)
+	foundFallbackProxyCatchAll := false
+	for _, item := range missingRouteRules {
+		r := item.(map[string]any)
+		inbs, _ := r["inbound"].([]any)
+		if r["outbound"] == "pool-ep-default" && len(inbs) == 1 && inbs[0] == EndpointInboundTag("ep-default") && r["rule_set"] == nil && r["domain_suffix"] == nil {
+			foundFallbackProxyCatchAll = true
+		}
+	}
+	if !foundFallbackProxyCatchAll {
+		t.Fatalf("expected bound endpoint catch-all to degrade safely to pool-ep-default when overseas rule-sets are missing")
+	}
+
+	// 7. H2: AutoFailover=false must suppress dns-direct-backup completely; primary=local + public backup must NOT leak geosite-private to public DNS.
+	cfgNoFailover := cfg.Clone()
+	cfgNoFailover.DNS.AutoFailover = false
+	rawNoFailover, _, err := Compile(CompileOptions{
+		Config:      cfgNoFailover,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile auto_failover=false failed: %v", err)
+	}
+	if strings.Contains(string(rawNoFailover), TagDNSDirectBackup) {
+		t.Fatalf("auto_failover=false must NOT emit %s server or fallback rules", TagDNSDirectBackup)
+	}
+	cfgLocalPrimary := cfg.Clone()
+	cfgLocalPrimary.DNS.DirectDNS = "local"
+	cfgLocalPrimary.DNS.DirectDNSList = []string{"local", "https://223.5.5.5/dns-query"}
+	rawLocalPrimary, _, err := Compile(CompileOptions{
+		Config:      cfgLocalPrimary,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile local primary + public backup failed: %v", err)
+	}
+	var docLocalPrimary map[string]any
+	if err := json.Unmarshal(rawLocalPrimary, &docLocalPrimary); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range docLocalPrimary["dns"].(map[string]any)["rules"].([]any) {
+		r := item.(map[string]any)
+		rs, _ := r["rule_set"].([]any)
+		if len(rs) == 1 && rs[0] == RuleGeositePvt {
+			if r["action"] == "evaluate" || r["server"] == TagDNSDirectBackup {
+				t.Fatalf("geosite-private must NOT fall back to public backup DNS when primary=local, got rule: %v", r)
+			}
+		}
+	}
+
+	// 8. M2: strict split mode with direct DNS backup must NOT carry outer rule_set:["geoip-cn"] onto okRule/nxRule.
+	cfgStrict := cfg.Clone()
+	cfgStrict.Routing.FinalAction = config.FinalActionProxy
+	cfgStrict.DNS.SplitMode = config.DNSSplitStrict
+	rawStrict, _, err := Compile(CompileOptions{
+		Config:      cfgStrict,
+		RulesDir:    rulesDir,
+		ClashAddr:   "127.0.0.1:19090",
+		ClashSecret: "sec",
+	})
+	if err != nil {
+		t.Fatalf("Compile strict + direct backup failed: %v", err)
+	}
+	var docStrict map[string]any
+	if err := json.Unmarshal(rawStrict, &docStrict); err != nil {
+		t.Fatal(err)
+	}
+	foundStrictOK := false
+	for _, item := range docStrict["dns"].(map[string]any)["rules"].([]any) {
+		r := item.(map[string]any)
+		if r["match_response"] == "eval-dir-strict" && r["action"] == "respond" {
+			foundStrictOK = true
+			if r["rule_set"] != nil {
+				t.Fatalf("M2 regression: eval-dir-strict respond rule must NOT retain outer rule_set matcher: %v", r)
+			}
+		}
+	}
+	if !foundStrictOK {
+		t.Fatalf("expected eval-dir-strict respond rule in strict mode with direct backup")
+	}
+
+	// 9. M3: with direct backup enabled, route rules emit action=resolve before direct catch-all so ordinary direct traffic uses dns.rules backup failover.
+	foundResolveBeforeCatchAll := false
+	for i := 0; i < len(routeRules)-1; i++ {
+		r1 := routeRules[i].(map[string]any)
+		r2 := routeRules[i+1].(map[string]any)
+		inbs1, _ := r1["inbound"].([]any)
+		inbs2, _ := r2["inbound"].([]any)
+		if r1["action"] == "resolve" && r1["rule_set"] == nil && len(inbs1) == 1 && inbs1[0] == EndpointInboundTag("ep-default") &&
+			r2["action"] == "route" && r2["outbound"] == TagDirect && len(inbs2) == 1 && inbs2[0] == EndpointInboundTag("ep-default") {
+			foundResolveBeforeCatchAll = true
+		}
+	}
+	if !foundResolveBeforeCatchAll {
+		t.Fatalf("M3: expected action=resolve immediately before final_action=direct catch-all when direct DNS backup is active")
 	}
 }

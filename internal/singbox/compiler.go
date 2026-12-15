@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	TagDirect        = "direct"
-	TagProbeIn       = "hs-probe-in"
-	TagDNSDirect     = "dns-direct"
-	TagDNSRemote     = "dns-remote"
-	TagDNSHosts      = "dns-hosts"
-	TagDNSBootstrap  = "dns-bootstrap"
+	TagDirect          = "direct"
+	TagProbeIn         = "hs-probe-in"
+	TagDNSDirect       = "dns-direct"
+	TagDNSDirectBackup = "dns-direct-backup"
+	TagDNSRemote       = "dns-remote"
+	TagDNSHosts        = "dns-hosts"
+	TagDNSBootstrap    = "dns-bootstrap"
 	RuleGeositePvt   = "geosite-private"
 	RuleGeositeGgl   = "geosite-google"
 	RuleGeositeCN    = "geosite-cn"
@@ -49,12 +50,14 @@ type CompileOptions struct {
 }
 
 type CompiledMeta struct {
-	EndpointSelectors map[string]string   // endpointID -> selector outbound tag
-	EndpointNodes     map[string][]string // endpointID -> ordered enabled node IDs
-	NodeTags          map[string]string   // nodeID -> outbound tag
-	LoadedRuleSets    []string
-	RemoteDNSEnabled  bool
-	RemoteDNSActive   bool // true when active route/DNS rules actually query dns-remote
+	EndpointSelectors   map[string]string   // endpointID -> selector outbound tag
+	EndpointNodes       map[string][]string // endpointID -> ordered enabled node IDs
+	NodeTags            map[string]string   // nodeID -> outbound tag
+	LoadedRuleSets      []string
+	MissingRuleSets     []string
+	FinalDirectFallback bool // true when bypass_cn + final_action=direct degraded safely to proxy because overseas rule-sets are missing
+	RemoteDNSEnabled    bool
+	RemoteDNSActive     bool // true when active route/DNS rules actually query dns-remote
 }
 
 func NodeTag(nodeID string) string {
@@ -292,6 +295,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 	hasRuleSet := map[string]bool{}
 	for _, tag := range neededRuleTags {
 		if opts.RulesDir == "" {
+			meta.MissingRuleSets = append(meta.MissingRuleSets, tag)
 			continue
 		}
 		p := filepath.Join(opts.RulesDir, tag+".srs")
@@ -304,6 +308,8 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			})
 			hasRuleSet[tag] = true
 			meta.LoadedRuleSets = append(meta.LoadedRuleSets, tag)
+		} else {
+			meta.MissingRuleSets = append(meta.MissingRuleSets, tag)
 		}
 	}
 
@@ -339,22 +345,54 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 
 	// Build split DNS configuration:
 	// - dns-hosts: optional user-defined static domain -> IP mappings (never merges system /etc/hosts).
-	// - dns-direct: used for outbound bootstrap, LAN/private, whitelist, and CN domains (and geoip-cn fast-path in cn_whitelist).
+	// - dns-direct (+ optional dns-direct-backup when auto_failover is enabled): used for outbound bootstrap,
+	//   LAN/private, whitelist, CN domains, and unmatched direct traffic when final_action=direct, with automatic per-query fallback.
 	// - dns-remote: fast UDP or encrypted DoH/DoH3/DoT detoured strictly through the active proxy pool.
+	wantFinalDirect := cfg.Routing.FinalAction == config.FinalActionDirect
+	finalDirect := wantFinalDirect
+	if wantFinalDirect && cfg.Routing.Mode == config.RouteBypassCN && (!hasRuleSet[RuleGeositeNotCN] || !hasRuleSet[RuleGeositeGgl]) {
+		// Fail-safe: bypass_cn with final_action=direct relies on geosite-google and geosite-geolocation-!cn
+		// to route overseas traffic through proxy. When either rule-set is missing, fall back safely to proxy
+		// catch-all instead of leaking overseas traffic & DNS directly out of the host.
+		finalDirect = false
+		meta.FinalDirectFallback = true
+	}
+	backupDirectAddr := ""
+	primaryDirectTrim := strings.TrimSpace(cfg.DNS.DirectDNS)
+	if cfg.DNS.AutoFailover {
+		for _, cand := range cfg.DNS.DirectDNSList {
+			cTrim := strings.TrimSpace(cand)
+			if cTrim != "" && cTrim != primaryDirectTrim {
+				backupDirectAddr = cTrim
+				break
+			}
+		}
+	}
+
 	dnsServers := []map[string]any{}
 	directBootstrap := ""
-	if dnsAddrNeedsBootstrap(cfg.DNS.DirectDNS) {
+	if dnsAddrNeedsBootstrap(primaryDirectTrim) || dnsAddrNeedsBootstrap(backupDirectAddr) {
 		dnsServers = append(dnsServers, map[string]any{
 			"type": "local",
 			"tag":  TagDNSBootstrap,
 		})
 		directBootstrap = TagDNSBootstrap
 	}
-	directServer, err := buildDNSServer(TagDNSDirect, cfg.DNS.DirectDNS, "", directBootstrap)
+	directServer, err := buildDNSServer(TagDNSDirect, primaryDirectTrim, "", directBootstrap)
 	if err != nil {
 		return nil, nil, fmt.Errorf("compile direct_dns: %w", err)
 	}
 	dnsServers = append(dnsServers, directServer)
+
+	hasDirectBackup := false
+	if backupDirectAddr != "" {
+		backupServer, err := buildDNSServer(TagDNSDirectBackup, backupDirectAddr, "", directBootstrap)
+		if err != nil {
+			return nil, nil, fmt.Errorf("compile direct_dns backup: %w", err)
+		}
+		dnsServers = append(dnsServers, backupServer)
+		hasDirectBackup = true
+	}
 
 	if len(customHosts.Predefined) > 0 {
 		dnsServers = append(dnsServers, map[string]any{
@@ -368,6 +406,72 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 	dnsRules := []map[string]any{}
 	dnsFinal := TagDNSDirect
 
+	// Helper: route matching DNS queries to TagDNSDirect, automatically failing over per-query to
+	// TagDNSDirectBackup via sing-box 1.14 evaluate+match_response when a backup direct DNS exists.
+	cloneMatcher := func(m map[string]any) map[string]any {
+		cp := make(map[string]any, len(m)+4)
+		for k, v := range m {
+			cp[k] = v
+		}
+		return cp
+	}
+	appendDirectDNS := func(matcher map[string]any, tagKey string, acceptNXDomain bool) {
+		if !hasDirectBackup {
+			r := cloneMatcher(matcher)
+			r["server"] = TagDNSDirect
+			dnsRules = append(dnsRules, r)
+			return
+		}
+		evTag := "eval-dir-" + tagKey
+		evRule := cloneMatcher(matcher)
+		evRule["action"] = "evaluate"
+		evRule["server"] = TagDNSDirect
+		evRule["tag"] = evTag
+		evRule["timeout"] = "1.5s"
+
+		// Match ONLY the evaluated response (evTag) + optional inbound scope — never carry over
+		// outer response matchers (such as rule_set: ["geoip-cn"] from strict mode) onto okRule/nxRule,
+		// because evTag is only populated when evRule actually matched!
+		okRule := map[string]any{
+			"match_response": evTag,
+			"response_rcode": "NOERROR",
+			"action":         "respond",
+		}
+		if inb, ok := matcher["inbound"]; ok {
+			okRule["inbound"] = inb
+		}
+
+		dnsRules = append(dnsRules, evRule, okRule)
+		if acceptNXDomain {
+			nxRule := map[string]any{
+				"match_response": evTag,
+				"response_rcode": "NXDOMAIN",
+				"action":         "respond",
+			}
+			if inb, ok := matcher["inbound"]; ok {
+				nxRule["inbound"] = inb
+			}
+			dnsRules = append(dnsRules, nxRule)
+		}
+
+		fbRule := cloneMatcher(matcher)
+		fbRule["action"] = "route"
+		fbRule["server"] = TagDNSDirectBackup
+		dnsRules = append(dnsRules, fbRule)
+	}
+	appendDirectParsedRules := func(p config.ParsedRules, prefix string) {
+		add := func(field string, values []string, key string) {
+			if len(values) == 0 {
+				return
+			}
+			appendDirectDNS(map[string]any{field: values}, prefix+"-"+key, true)
+		}
+		add("domain", p.Domains, "dom")
+		add("domain_suffix", p.DomainSuffixes, "suf")
+		add("domain_keyword", p.DomainKeywords, "kw")
+		add("domain_regex", p.DomainRegexes, "re")
+	}
+
 	if primaryPoolTag != "" {
 		remoteAddr := strings.TrimSpace(cfg.DNS.RemoteDNS)
 		// Pass empty domainResolver for detoured remote DNS so domain-based DoH/DoT resolves over
@@ -377,7 +481,11 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			return nil, nil, fmt.Errorf("compile remote_dns: %w", err)
 		}
 		dnsServers = append(dnsServers, remoteServer)
-		dnsFinal = TagDNSRemote
+		if finalDirect {
+			dnsFinal = TagDNSDirect
+		} else {
+			dnsFinal = TagDNSRemote
+		}
 		meta.RemoteDNSEnabled = true
 
 		// Per-endpoint remote DNS servers when multiple bound endpoints exist, so an outage on
@@ -442,7 +550,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		// 4. Explicit custom whitelist resolves via dns-direct (placed before optional ad-block so user
 		//    whitelist can override ad-block false positives).
 		if !whitelistParsed.Empty() {
-			dnsRules = append(dnsRules, buildDNSDomainRules(whitelistParsed, TagDNSDirect)...)
+			appendDirectParsedRules(whitelistParsed, "wl")
 		}
 		// 5. Optional ad-block rule-set rejects at DNS layer.
 		if cfg.Routing.BlockAds && hasRuleSet[RuleGeositeAds] && len(boundInboundTags) > 0 {
@@ -454,12 +562,20 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				"no_drop":  true,
 			})
 		}
-		// 6. Private domains resolve via dns-direct.
+		// 6. Private domains resolve via dns-direct. Never leak private/intranet domain names to a
+		//    public backup DNS resolver when primary fails; only allow fallback if backup is also
+		//    local or on a private/LAN IP (and when primary is non-local with backup=local, let NXDOMAIN
+		//    fall through to local so intranet hostnames still resolve).
 		if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
-			dnsRules = append(dnsRules, map[string]any{
-				"rule_set": []string{RuleGeositePvt},
-				"server":   TagDNSDirect,
-			})
+			if hasDirectBackup && isPrivateOrLocalDNSAddr(backupDirectAddr) {
+				acceptNX := primaryDirectTrim == "local" || backupDirectAddr != "local"
+				appendDirectDNS(map[string]any{"rule_set": []string{RuleGeositePvt}}, "pvt", acceptNX)
+			} else {
+				dnsRules = append(dnsRules, map[string]any{
+					"rule_set": []string{RuleGeositePvt},
+					"server":   TagDNSDirect,
+				})
+			}
 		}
 		// 7. In bypass_cn, Google domains resolve via per-endpoint remote DNS BEFORE geosite-cn
 		//    (since geosite-cn contains Google CN domains), then CN domains via dns-direct,
@@ -473,12 +589,14 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 						"server":   epRemoteTag[ep.ID],
 					})
 				}
+				// Ensure internal /dns/query for Google domains also uses remote DNS (critical when final_action=direct).
+				dnsRules = append(dnsRules, map[string]any{
+					"rule_set": []string{RuleGeositeGgl},
+					"server":   TagDNSRemote,
+				})
 			}
 			if len(cnDirectRuleSets) > 0 {
-				dnsRules = append(dnsRules, map[string]any{
-					"rule_set": cnDirectRuleSets,
-					"server":   TagDNSDirect,
-				})
+				appendDirectDNS(map[string]any{"rule_set": cnDirectRuleSets}, "cn", true)
 			}
 			if hasRuleSet[RuleGeositeNotCN] {
 				for _, ep := range boundEndpoints {
@@ -494,7 +612,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 					"server":   TagDNSRemote,
 				})
 			}
-		} else if cfg.DNS.SplitMode == config.DNSSplitCNWhitelist && hasRuleSet[RuleGeositeNotCN] {
+		} else if !finalDirect && cfg.DNS.SplitMode == config.DNSSplitCNWhitelist && hasRuleSet[RuleGeositeNotCN] {
 			for _, ep := range boundEndpoints {
 				dnsRules = append(dnsRules, map[string]any{
 					"inbound":  []string{EndpointInboundTag(ep.ID)},
@@ -508,9 +626,19 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			})
 		}
 
-		// 8. Domestic/overseas split resolution for remaining unlisted domains using sing-box 1.14
-		//    evaluate + match_response + geoip-cn (china_ip_list), compatible with query_type AAAA.
+		// 8. Domestic/overseas split resolution for remaining unlisted domains:
+		//    - When final_action=direct, unmatched traffic routes directly out of the host, so
+		//      unmatched domains resolve via direct DNS (with automatic backup fallback if configured).
+		//    - When final_action=proxy, honor direct_proxy / cn_whitelist / strict split modes.
 		switch {
+		case finalDirect:
+			if hasDirectBackup {
+				appendDirectDNS(map[string]any{}, "final", true)
+				dnsFinal = TagDNSDirectBackup
+			} else {
+				dnsFinal = TagDNSDirect
+			}
+
 		case cfg.DNS.SplitMode == config.DNSSplitCNWhitelist && hasRuleSet[RuleGeoIPCN]:
 			// Secondary endpoints use their own proxy pool remote DNS with parallel speculative race.
 			for idx, ep := range boundEndpoints {
@@ -593,13 +721,13 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 						"server":  epRemoteTag[ep.ID],
 						"tag":     rTag,
 					},
-					map[string]any{
-						"inbound":        epIn,
-						"match_response": rTag,
-						"rule_set":       []string{RuleGeoIPCN},
-						"action":         "route",
-						"server":         TagDNSDirect,
-					},
+				)
+				appendDirectDNS(map[string]any{
+					"inbound":        epIn,
+					"match_response": rTag,
+					"rule_set":       []string{RuleGeoIPCN},
+				}, "strict-"+ep.ID, true)
+				dnsRules = append(dnsRules,
 					map[string]any{
 						"inbound":        epIn,
 						"match_response": rTag,
@@ -613,12 +741,12 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 					"server": TagDNSRemote,
 					"tag":    "eval-remote",
 				},
-				map[string]any{
-					"match_response": "eval-remote",
-					"rule_set":       []string{RuleGeoIPCN},
-					"action":         "route",
-					"server":         TagDNSDirect,
-				},
+			)
+			appendDirectDNS(map[string]any{
+				"match_response": "eval-remote",
+				"rule_set":       []string{RuleGeoIPCN},
+			}, "strict", true)
+			dnsRules = append(dnsRules,
 				map[string]any{
 					"match_response": "eval-remote",
 					"action":         "respond",
@@ -637,11 +765,17 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				})
 			}
 		}
-	} else if len(customHosts.Domains) > 0 {
-		dnsRules = append(dnsRules, map[string]any{
-			"domain": customHosts.Domains,
-			"server": TagDNSHosts,
-		})
+	} else {
+		if len(customHosts.Domains) > 0 {
+			dnsRules = append(dnsRules, map[string]any{
+				"domain": customHosts.Domains,
+				"server": TagDNSHosts,
+			})
+		}
+		if hasDirectBackup {
+			appendDirectDNS(map[string]any{}, "final", true)
+			dnsFinal = TagDNSDirectBackup
+		}
 	}
 
 	dnsObj := map[string]any{
@@ -807,9 +941,10 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 	activeCustomIPRules := len(blockParsed.IPCIDRs) > 0 || len(whitelistParsed.IPCIDRs) > 0 ||
 		(cfg.Routing.Mode != config.RouteWhitelist && len(blacklistParsed.IPCIDRs) > 0)
 	needsIPRules := activeCustomIPRules ||
-		cfg.Routing.BypassPrivate ||
-		(cfg.Routing.Mode == config.RouteBypassCN && hasRuleSet[RuleGeoIPCN])
-	splitNeedsResolve := (cfg.DNS.SplitMode == config.DNSSplitStrict || cfg.DNS.SplitMode == config.DNSSplitCNWhitelist) &&
+		(!finalDirect && cfg.Routing.BypassPrivate) ||
+		(!finalDirect && cfg.Routing.Mode == config.RouteBypassCN && hasRuleSet[RuleGeoIPCN])
+	splitNeedsResolve := !finalDirect &&
+		(cfg.DNS.SplitMode == config.DNSSplitStrict || cfg.DNS.SplitMode == config.DNSSplitCNWhitelist) &&
 		cfg.Routing.Mode == config.RouteBypassCN &&
 		hasRuleSet[RuleGeoIPCN]
 	shouldResolve := (cfg.DNS.ResolveForIPRules && needsIPRules) || splitNeedsResolve
@@ -819,6 +954,47 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 
 	// 6. Domain-phase rules (matched BEFORE any DNS resolution -> zero unnecessary DNS lookups).
 	if len(boundEndpoints) > 0 {
+		directResolveStrategy := func() string {
+			if rejectIPv6 {
+				return "ipv4_only"
+			}
+			return cfg.DNS.Strategy
+		}
+		// When per-query direct DNS backup is active, resolve matched direct-bound domains through
+		// dns.rules (which implements primary -> backup failover) BEFORE routing to TagDirect,
+		// because outbound.domain_resolver in sing-box 1.14 only accepts a single static server tag.
+		// Proxy-bound domains are never touched, preserving zero extra local RTT on proxy traffic.
+		appendDirectRoute := func(matcher map[string]any) {
+			if hasDirectBackup {
+				res := cloneMatcher(matcher)
+				res["action"] = "resolve"
+				if st := directResolveStrategy(); st != "" {
+					res["strategy"] = st
+				}
+				routeRules = append(routeRules, res)
+			}
+			rt := cloneMatcher(matcher)
+			rt["action"] = "route"
+			rt["outbound"] = TagDirect
+			routeRules = append(routeRules, rt)
+		}
+		appendDirectDomainRules := func(p config.ParsedRules, inbounds []string) {
+			rules := buildDomainMatcherRules(p, inbounds, "route", TagDirect)
+			if !hasDirectBackup {
+				routeRules = append(routeRules, rules...)
+				return
+			}
+			st := directResolveStrategy()
+			for _, r := range rules {
+				res := cloneMatcher(r)
+				delete(res, "outbound")
+				res["action"] = "resolve"
+				if st != "" {
+					res["strategy"] = st
+				}
+				routeRules = append(routeRules, res, r)
+			}
+		}
 		appendOptionalAdBlock := func() {
 			if cfg.Routing.BlockAds && hasRuleSet[RuleGeositeAds] {
 				routeRules = append(routeRules, map[string]any{
@@ -842,15 +1018,13 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				}
 			}
 			// Custom whitelist domain rules -> direct (before optional ad-block so users can override false positives).
-			routeRules = append(routeRules, buildDomainMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
+			appendDirectDomainRules(whitelistParsed, boundInboundTags)
 			appendOptionalAdBlock()
 			// Private domains -> direct.
 			if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
-				routeRules = append(routeRules, map[string]any{
+				appendDirectRoute(map[string]any{
 					"inbound":  boundInboundTags,
 					"rule_set": []string{RuleGeositePvt},
-					"action":   "route",
-					"outbound": TagDirect,
 				})
 			}
 			// Google domains -> per-endpoint proxy pool BEFORE CN direct rules (geosite-cn contains Google CN domains).
@@ -866,11 +1040,9 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			}
 			// Mainland China domains (cn + .cn + apple@cn) -> direct.
 			if len(cnDirectRuleSets) > 0 {
-				routeRules = append(routeRules, map[string]any{
+				appendDirectRoute(map[string]any{
 					"inbound":  boundInboundTags,
 					"rule_set": cnDirectRuleSets,
-					"action":   "route",
-					"outbound": TagDirect,
 				})
 			}
 			// Known non-CN domains -> per-endpoint proxy pool immediately when no custom IP block/whitelist/blacklist
@@ -889,14 +1061,12 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 
 		case config.RouteWhitelist:
 			// Only explicit whitelist + private domains go direct.
-			routeRules = append(routeRules, buildDomainMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
+			appendDirectDomainRules(whitelistParsed, boundInboundTags)
 			appendOptionalAdBlock()
 			if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
-				routeRules = append(routeRules, map[string]any{
+				appendDirectRoute(map[string]any{
 					"inbound":  boundInboundTags,
 					"rule_set": []string{RuleGeositePvt},
-					"action":   "route",
-					"outbound": TagDirect,
 				})
 			}
 
@@ -910,14 +1080,12 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				}
 			}
 			// Direct exceptions + optional ad-block + private domains.
-			routeRules = append(routeRules, buildDomainMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
+			appendDirectDomainRules(whitelistParsed, boundInboundTags)
 			appendOptionalAdBlock()
 			if cfg.Routing.BypassPrivate && hasRuleSet[RuleGeositePvt] {
-				routeRules = append(routeRules, map[string]any{
+				appendDirectRoute(map[string]any{
 					"inbound":  boundInboundTags,
 					"rule_set": []string{RuleGeositePvt},
-					"action":   "route",
-					"outbound": TagDirect,
 				})
 			}
 		}
@@ -1009,13 +1177,29 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			}
 		}
 
-		// 8. Default catch-all for every bound user endpoint: proxy via its ordered failover selector (unmatched -> proxy!).
-		for _, ep := range boundEndpoints {
-			routeRules = append(routeRules, map[string]any{
-				"inbound":  []string{EndpointInboundTag(ep.ID)},
-				"action":   "route",
-				"outbound": meta.EndpointSelectors[ep.ID],
-			})
+		// 8. Default catch-all for every bound user endpoint: either proxy via its ordered failover
+		//    selector (default final_action=proxy) or direct local connection (final_action=direct).
+		//    Note: unbound endpoints already rejected at step 2, and global catch-all below remains fail-closed reject.
+		if finalDirect {
+			if hasDirectBackup && !shouldResolve {
+				appendDirectRoute(map[string]any{
+					"inbound": boundInboundTags,
+				})
+			} else {
+				routeRules = append(routeRules, map[string]any{
+					"inbound":  boundInboundTags,
+					"action":   "route",
+					"outbound": TagDirect,
+				})
+			}
+		} else {
+			for _, ep := range boundEndpoints {
+				routeRules = append(routeRules, map[string]any{
+					"inbound":  []string{EndpointInboundTag(ep.ID)},
+					"action":   "route",
+					"outbound": meta.EndpointSelectors[ep.ID],
+				})
+			}
 		}
 	}
 
@@ -1257,7 +1441,7 @@ func NeededRuleSets(cfg config.Config) []string {
 			RuleGeoIPCN,
 		)
 	}
-	if cfg.DNS.SplitMode == config.DNSSplitStrict || cfg.DNS.SplitMode == config.DNSSplitCNWhitelist {
+	if cfg.Routing.FinalAction != config.FinalActionDirect && (cfg.DNS.SplitMode == config.DNSSplitStrict || cfg.DNS.SplitMode == config.DNSSplitCNWhitelist) {
 		addNeededRule(RuleGeoIPCN)
 		if cfg.DNS.SplitMode == config.DNSSplitCNWhitelist {
 			addNeededRule(RuleGeositeNotCN)
@@ -1344,6 +1528,22 @@ func compileCustomHosts(cfg config.Config, rejectIPv6 bool) compiledCustomHosts 
 
 func isPrivateOrLocalAddr(a netip.Addr) bool {
 	return a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast()
+}
+
+func isPrivateOrLocalDNSAddr(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "local" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return isPrivateOrLocalAddr(addr.Unmap())
+	}
+	if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+		if addr, err := netip.ParseAddr(u.Hostname()); err == nil {
+			return isPrivateOrLocalAddr(addr.Unmap())
+		}
+	}
+	return false
 }
 
 func dnsAddrNeedsBootstrap(rawAddr string) bool {

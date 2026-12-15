@@ -32,6 +32,9 @@ const (
 	RouteWhitelist = "whitelist"
 	RouteBlacklist = "blacklist"
 
+	FinalActionProxy  = "proxy"
+	FinalActionDirect = "direct"
+
 	BlacklistActionProxy = "proxy"
 	BlacklistActionBlock = "block"
 
@@ -60,11 +63,21 @@ var DefaultRemoteDNSList = []string{
 // DefaultEncryptedRemoteDNSList provides multiple independent encrypted DoH DNS vendors using
 // literal-IP TLS SAN endpoints (zero bootstrap lookup overhead) for users who explicitly want DoH.
 var DefaultEncryptedRemoteDNSList = []string{
-	"https://1.1.1.1/dns-query",       // Cloudflare
-	"https://8.8.8.8/dns-query",       // Google
-	"https://9.9.9.9/dns-query",       // Quad9
-	"https://94.140.14.14/dns-query",  // AdGuard
-	"https://146.112.41.2/dns-query",  // OpenDNS (verified IP SAN)
+	"https://1.1.1.1/dns-query",      // Cloudflare
+	"https://8.8.8.8/dns-query",      // Google
+	"https://9.9.9.9/dns-query",      // Quad9
+	"https://94.140.14.14/dns-query", // AdGuard
+	"https://146.112.41.2/dns-query", // OpenDNS (verified IP SAN)
+}
+
+// DefaultDirectDNSList provides redundant domestic & local direct DNS candidates so primary
+// resolution can fail over cleanly to secondary providers and be benchmarked directly from host.
+var DefaultDirectDNSList = []string{
+	"local",                        // 系统默认 DNS（兼容局域网 / 内网域名）
+	"https://223.5.5.5/dns-query",  // 阿里 DNS DoH（防劫持）
+	"https://1.12.12.12/dns-query", // 腾讯 DNSPod DoH（防劫持）
+	"223.5.5.5",                    // 阿里 DNS UDP（极速直连）
+	"119.29.29.29",                 // 腾讯 DNSPod UDP（极速直连）
 }
 
 type Config struct {
@@ -198,7 +211,8 @@ type AuthConfig struct {
 }
 
 type RoutingConfig struct {
-	Mode            string   `json:"mode"` // bypass_cn | whitelist | blacklist
+	Mode            string   `json:"mode"`                   // bypass_cn | whitelist | blacklist
+	FinalAction     string   `json:"final_action,omitempty"` // proxy (default) | direct
 	BypassPrivate   bool     `json:"bypass_private"`
 	IPv6Mode        string   `json:"ipv6_mode"` // reject | allow
 	BlockAds        bool     `json:"block_ads"`
@@ -210,17 +224,18 @@ type RoutingConfig struct {
 }
 
 type DNSConfig struct {
-	RemoteDNS         string      `json:"remote_dns"`           // Active/preferred remote DNS (UDP/DoH/DoH3/DoT) routed via proxy pool
-	RemoteDNSList     []string    `json:"remote_dns_list"`      // Multi-vendor backup remote DNS pool for failover & fastest selection
-	DirectDNS         string      `json:"direct_dns"`           // "local" or udp://IP / https://... used for CN/LAN/bootstrap
-	Strategy          string      `json:"strategy"`             // "" | prefer_ipv4 | ipv4_only | prefer_ipv6 | ipv6_only
-	SplitMode         string      `json:"split_mode,omitempty"` // direct_proxy (default) | strict | cn_whitelist
-	HijackDNS         bool        `json:"hijack_dns"`           // Intercept raw DNS traffic sent through proxy ports
-	ResolveForIPRules bool        `json:"resolve_for_ip_rules"` // Resolve domain via split DNS before geoip-cn / ip_cidr / ip_is_private
-	CacheCapacity     int         `json:"cache_capacity"`       // DNS in-memory cache capacity (default 8192)
-	OptimisticCache   bool        `json:"optimistic_cache"`     // RFC 8767 optimistic cache: instant 0ms hit with background refresh
-	AutoFailover      bool        `json:"auto_failover"`        // Automatically fail over to healthy backup DNS vendor on outage
-	Hosts             []HostEntry `json:"hosts,omitempty"`      // Manual static domain -> IP mappings applied across direct & proxy traffic
+	RemoteDNS         string      `json:"remote_dns"`                // Active/preferred remote DNS (UDP/DoH/DoH3/DoT) routed via proxy pool
+	RemoteDNSList     []string    `json:"remote_dns_list"`           // Multi-vendor backup remote DNS pool for failover & fastest selection
+	DirectDNS         string      `json:"direct_dns"`                // Primary direct DNS ("local", IP, udp://, https://...) for CN/LAN/bootstrap
+	DirectDNSList     []string    `json:"direct_dns_list,omitempty"` // Ordered redundant direct DNS pool for automatic failover & speed testing
+	Strategy          string      `json:"strategy"`                  // "" | prefer_ipv4 | ipv4_only | prefer_ipv6 | ipv6_only
+	SplitMode         string      `json:"split_mode,omitempty"`      // direct_proxy (default) | strict | cn_whitelist
+	HijackDNS         bool        `json:"hijack_dns"`                // Intercept raw DNS traffic sent through proxy ports
+	ResolveForIPRules bool        `json:"resolve_for_ip_rules"`      // Resolve domain via split DNS before geoip-cn / ip_cidr / ip_is_private
+	CacheCapacity     int         `json:"cache_capacity"`            // DNS in-memory cache capacity (default 8192)
+	OptimisticCache   bool        `json:"optimistic_cache"`          // RFC 8767 optimistic cache: instant 0ms hit with background refresh
+	AutoFailover      bool        `json:"auto_failover"`             // Automatically fail over to healthy backup DNS vendor on outage
+	Hosts             []HostEntry `json:"hosts,omitempty"`           // Manual static domain -> IP mappings applied across direct & proxy traffic
 }
 
 type HealthConfig struct {
@@ -375,6 +390,7 @@ func DefaultConfig() Config {
 		},
 		Routing: RoutingConfig{
 			Mode:            RouteBypassCN,
+			FinalAction:     FinalActionProxy,
 			BypassPrivate:   true,
 			IPv6Mode:        IPv6ModeReject,
 			BlockAds:        false,
@@ -388,6 +404,7 @@ func DefaultConfig() Config {
 			RemoteDNS:         DefaultRemoteDNS,
 			RemoteDNSList:     append([]string(nil), DefaultRemoteDNSList...),
 			DirectDNS:         DefaultDirectDNS,
+			DirectDNSList:     append([]string(nil), DefaultDirectDNSList...),
 			Strategy:          "prefer_ipv4",
 			SplitMode:         DNSSplitDirectProxy,
 			HijackDNS:         true,
@@ -583,6 +600,10 @@ func (c *Config) Normalize() {
 	if c.Routing.Mode == "" {
 		c.Routing.Mode = RouteBypassCN
 	}
+	c.Routing.FinalAction = strings.ToLower(strings.TrimSpace(c.Routing.FinalAction))
+	if c.Routing.FinalAction == "" {
+		c.Routing.FinalAction = FinalActionProxy
+	}
 	c.Routing.IPv6Mode = strings.ToLower(strings.TrimSpace(c.Routing.IPv6Mode))
 	if c.Routing.IPv6Mode == "" {
 		// Upgrade compatibility: preserve IPv6 for configs explicitly configured to prefer/require IPv6.
@@ -618,6 +639,15 @@ func (c *Config) Normalize() {
 	if c.DNS.DirectDNS == "" {
 		c.DNS.DirectDNS = DefaultDirectDNS
 	}
+	if len(c.DNS.DirectDNSList) == 0 {
+		// Preserve strict DNS trust boundary on legacy upgrades & explicit clear:
+		// do NOT silently inject public DNS resolvers when DirectDNSList is absent/empty;
+		// new installations get DefaultDirectDNSList via DefaultConfig().
+		c.DNS.DirectDNSList = []string{c.DNS.DirectDNS}
+	} else {
+		c.DNS.DirectDNSList = append([]string{c.DNS.DirectDNS}, c.DNS.DirectDNSList...)
+	}
+	c.DNS.DirectDNSList = dedupeStrings(c.DNS.DirectDNSList)
 	c.DNS.Strategy = strings.TrimSpace(c.DNS.Strategy)
 	c.DNS.SplitMode = strings.ToLower(strings.TrimSpace(c.DNS.SplitMode))
 	if c.DNS.SplitMode == "" {
@@ -828,6 +858,11 @@ func (c Config) Validate() error {
 	default:
 		return fmt.Errorf("不支持的分流模式 %q", c.Routing.Mode)
 	}
+	switch c.Routing.FinalAction {
+	case "", FinalActionProxy, FinalActionDirect:
+	default:
+		return fmt.Errorf("不支持的未命中兜底策略 %q（仅支持 proxy 或 direct）", c.Routing.FinalAction)
+	}
 	switch c.Routing.IPv6Mode {
 	case IPv6ModeReject, IPv6ModeAllow:
 	default:
@@ -864,6 +899,14 @@ func (c Config) Validate() error {
 	}
 	if err := validateDNSAddress(c.DNS.DirectDNS, true); err != nil {
 		return fmt.Errorf("直连 DNS 无效：%w", err)
+	}
+	if len(c.DNS.DirectDNSList) > 16 {
+		return fmt.Errorf("候选直连 DNS 最多支持 16 个")
+	}
+	for _, d := range c.DNS.DirectDNSList {
+		if err := validateDNSAddress(d, true); err != nil {
+			return fmt.Errorf("备选直连 DNS %q 无效：%w", d, err)
+		}
 	}
 	switch c.DNS.Strategy {
 	case "", "prefer_ipv4", "ipv4_only", "prefer_ipv6", "ipv6_only":
@@ -924,6 +967,9 @@ func validateDNSAddress(raw string, allowLocal bool) error {
 	if s == "" {
 		return errors.New("不能为空")
 	}
+	if strings.ContainsAny(s, " \t\r\n") {
+		return fmt.Errorf("地址不能包含空白字符 %q", raw)
+	}
 	if allowLocal && s == "local" {
 		return nil
 	}
@@ -931,8 +977,17 @@ func validateDNSAddress(raw string, allowLocal bool) error {
 		return nil
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("地址格式无效 %q", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("DNS 地址不支持凭据段 %q", raw)
+	}
+	if pStr := u.Port(); pStr != "" {
+		p, pErr := strconv.Atoi(pStr)
+		if pErr != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("DNS 端口无效（需在 1-65535 之间）%q", raw)
+		}
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "https", "h3", "tls", "udp", "tcp":
@@ -1021,6 +1076,7 @@ func (c Config) Clone() Config {
 	out.Routing.Block = cloneStrings(c.Routing.Block)
 
 	out.DNS.RemoteDNSList = cloneStrings(c.DNS.RemoteDNSList)
+	out.DNS.DirectDNSList = cloneStrings(c.DNS.DirectDNSList)
 	if c.DNS.Hosts != nil {
 		out.DNS.Hosts = make([]HostEntry, len(c.DNS.Hosts))
 		for i, h := range c.DNS.Hosts {
@@ -1382,6 +1438,7 @@ func DecodeConfigBytes(data []byte) (Config, error) {
 	cfg.Endpoints = nil
 	cfg.Routing.IPv6Mode = ""
 	cfg.DNS.RemoteDNSList = nil
+	cfg.DNS.DirectDNSList = nil
 	cfg.DNS.Hosts = nil
 	cfg.Desktop.PopoverOrder = nil
 	if err := json.Unmarshal(data, &cfg); err != nil {

@@ -48,6 +48,8 @@ type DNSPresetCatalog struct {
 	RemoteUDP []DNSPreset `json:"remote_udp"`
 	RemoteDoH []DNSPreset `json:"remote_doh"`
 	Direct    []DNSPreset `json:"direct"`
+	DirectDoH []DNSPreset `json:"direct_doh,omitempty"`
+	DirectUDP []DNSPreset `json:"direct_udp,omitempty"`
 }
 
 // DefaultDNSPresets returns the curated DNS server presets.
@@ -77,6 +79,16 @@ func DefaultDNSPresets() DNSPresetCatalog {
 			{Address: "https://1.12.12.12/dns-query", Provider: "腾讯 DNSPod", Label: "腾讯 DNSPod DoH（防劫持 · 推荐）", Mode: "direct"},
 			{Address: "223.5.5.5", Provider: "阿里 DNS", Label: "阿里 UDP（极速直连）", Mode: "direct"},
 			{Address: "119.29.29.29", Provider: "腾讯 DNSPod", Label: "腾讯 DNSPod UDP（极速直连）", Mode: "direct"},
+		},
+		DirectDoH: []DNSPreset{
+			{Address: "https://223.5.5.5/dns-query", Provider: "阿里 DNS", Label: "阿里 DoH（主用）", Mode: "doh"},
+			{Address: "https://1.12.12.12/dns-query", Provider: "腾讯 DNSPod", Label: "腾讯 DNSPod DoH（备用）", Mode: "doh"},
+			{Address: "local", Provider: "系统默认 DNS", Label: "系统默认 DNS（局域网兜底）", Mode: "direct"},
+		},
+		DirectUDP: []DNSPreset{
+			{Address: "223.5.5.5", Provider: "阿里 DNS", Label: "阿里 UDP（主用）", Mode: "udp"},
+			{Address: "119.29.29.29", Provider: "腾讯 DNSPod", Label: "腾讯 DNSPod UDP（备用）", Mode: "udp"},
+			{Address: "local", Provider: "系统默认 DNS", Label: "系统默认 DNS（局域网兜底）", Mode: "direct"},
 		},
 	}
 }

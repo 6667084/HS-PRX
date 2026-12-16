@@ -386,6 +386,7 @@ func TestPatchEndpointsRevisionConflictDNSHostsAndIncrementalSSE(t *testing.T) {
 	reqConflict.RemoteAddr = "127.0.0.1:0"
 	reqConflict.Header.Set("Content-Type", "application/json")
 	reqConflict.Header.Set("If-Match", `"`+rev1+`"`)
+	reqConflict.Header.Set(desktopHeaderName, server.DesktopKey())
 	recConflict := httptest.NewRecorder()
 	server.http.Handler.ServeHTTP(recConflict, reqConflict)
 	if recConflict.Code != http.StatusConflict {
@@ -546,6 +547,7 @@ func TestDirectDNSAndFinalActionAPIEndpoints(t *testing.T) {
 	staleReq.RemoteAddr = "127.0.0.1:0"
 	staleReq.Header.Set("Content-Type", "application/json")
 	staleReq.Header.Set("If-Match", `"999999"`)
+	staleReq.Header.Set(desktopHeaderName, server.DesktopKey())
 	staleRec := httptest.NewRecorder()
 	server.http.Handler.ServeHTTP(staleRec, staleReq)
 	if staleRec.Code != http.StatusConflict {

@@ -8,12 +8,15 @@ import (
 )
 
 const (
-	DeployEnvMacOSDesktop  = "macos_desktop"
-	DeployEnvLinuxDesktop  = "linux_desktop"
-	DeployEnvDocker        = "docker"
-	DeployEnvLinuxHeadless = "linux_headless"
-	DeployEnvMacOSHeadless = "macos_headless"
-	DeployEnvOther         = "other"
+	DeployEnvMacOSDesktop    = "macos_desktop"
+	DeployEnvLinuxDesktop    = "linux_desktop"
+	DeployEnvWindowsDesktop  = "windows_desktop"
+	DeployEnvWindowsService  = "windows_service"
+	DeployEnvWindowsHeadless = "windows_headless"
+	DeployEnvDocker          = "docker"
+	DeployEnvLinuxHeadless   = "linux_headless"
+	DeployEnvMacOSHeadless   = "macos_headless"
+	DeployEnvOther           = "other"
 )
 
 // DeployInfo summarizes the detected installation / runtime environment so UI, CLI,
@@ -21,6 +24,7 @@ const (
 type DeployInfo struct {
 	Env           string `json:"env"`
 	Label         string `json:"label"`
+	RuntimeMode   string `json:"runtime_mode"` // desktop | headless | service
 	InContainer   bool   `json:"in_container"`
 	IsDesktopApp  bool   `json:"is_desktop_app"`
 	InAppUpgrade  bool   `json:"in_app_upgrade"`
@@ -62,6 +66,14 @@ func detectDeployInfoWith(goos, buildMode, exePath string, inContainer bool, env
 			return buildDeployInfo(DeployEnvLinuxDesktop)
 		}
 		return buildDeployInfo(DeployEnvLinuxHeadless)
+	case "windows":
+		if mode == "service" {
+			return buildDeployInfo(DeployEnvWindowsService)
+		}
+		if mode == "desktop" || strings.HasSuffix(lowExe, "hs-prx-desktop.exe") {
+			return buildDeployInfo(DeployEnvWindowsDesktop)
+		}
+		return buildDeployInfo(DeployEnvWindowsHeadless)
 	default:
 		return buildDeployInfo(DeployEnvOther)
 	}
@@ -75,6 +87,12 @@ func normalizeDeployEnvOverride(raw string) string {
 		return DeployEnvMacOSDesktop
 	case "linux_desktop":
 		return DeployEnvLinuxDesktop
+	case "windows_desktop", "win_desktop":
+		return DeployEnvWindowsDesktop
+	case "windows_service", "win_service":
+		return DeployEnvWindowsService
+	case "windows_headless", "win_headless":
+		return DeployEnvWindowsHeadless
 	case "linux_headless", "headless":
 		return DeployEnvLinuxHeadless
 	case "macos_headless", "darwin_headless":
@@ -92,6 +110,7 @@ func buildDeployInfo(env string) DeployInfo {
 		return DeployInfo{
 			Env:           DeployEnvMacOSDesktop,
 			Label:         "macOS 桌面版",
+			RuntimeMode:   "desktop",
 			InContainer:   false,
 			IsDesktopApp:  true,
 			InAppUpgrade:  true,
@@ -101,15 +120,47 @@ func buildDeployInfo(env string) DeployInfo {
 		return DeployInfo{
 			Env:           DeployEnvLinuxDesktop,
 			Label:         "Linux 桌面版",
+			RuntimeMode:   "desktop",
 			InContainer:   false,
 			IsDesktopApp:  true,
 			InAppUpgrade:  true,
 			WebUpdateHint: false,
 		}
+	case DeployEnvWindowsDesktop:
+		return DeployInfo{
+			Env:           DeployEnvWindowsDesktop,
+			Label:         "Windows 桌面版",
+			RuntimeMode:   "desktop",
+			InContainer:   false,
+			IsDesktopApp:  true,
+			InAppUpgrade:  true,
+			WebUpdateHint: false,
+		}
+	case DeployEnvWindowsService:
+		return DeployInfo{
+			Env:           DeployEnvWindowsService,
+			Label:         "Windows 系统服务",
+			RuntimeMode:   "service",
+			InContainer:   false,
+			IsDesktopApp:  false,
+			InAppUpgrade:  false,
+			WebUpdateHint: true,
+		}
+	case DeployEnvWindowsHeadless:
+		return DeployInfo{
+			Env:           DeployEnvWindowsHeadless,
+			Label:         "Windows 命令行版",
+			RuntimeMode:   "headless",
+			InContainer:   false,
+			IsDesktopApp:  false,
+			InAppUpgrade:  true,
+			WebUpdateHint: true,
+		}
 	case DeployEnvDocker:
 		return DeployInfo{
 			Env:           DeployEnvDocker,
 			Label:         "Docker / 容器部署",
+			RuntimeMode:   "headless",
 			InContainer:   true,
 			IsDesktopApp:  false,
 			InAppUpgrade:  false,
@@ -119,6 +170,7 @@ func buildDeployInfo(env string) DeployInfo {
 		return DeployInfo{
 			Env:           DeployEnvLinuxHeadless,
 			Label:         "Linux 无头服务器版",
+			RuntimeMode:   "headless",
 			InContainer:   false,
 			IsDesktopApp:  false,
 			InAppUpgrade:  true,
@@ -128,6 +180,7 @@ func buildDeployInfo(env string) DeployInfo {
 		return DeployInfo{
 			Env:           DeployEnvMacOSHeadless,
 			Label:         "macOS 命令行服务版",
+			RuntimeMode:   "headless",
 			InContainer:   false,
 			IsDesktopApp:  false,
 			InAppUpgrade:  true,
@@ -137,6 +190,7 @@ func buildDeployInfo(env string) DeployInfo {
 		return DeployInfo{
 			Env:           DeployEnvOther,
 			Label:         "通用部署版",
+			RuntimeMode:   "headless",
 			InContainer:   false,
 			IsDesktopApp:  false,
 			InAppUpgrade:  false,

@@ -19,6 +19,7 @@ import (
 const (
 	TagDirect          = "direct"
 	TagProbeIn         = "hs-probe-in"
+	TagTunIn           = "hs-tun-in"
 	TagDNSDirect       = "dns-direct"
 	TagDNSDirectBackup = "dns-direct-backup"
 	TagDNSRemote       = "dns-remote"
@@ -58,6 +59,8 @@ type CompiledMeta struct {
 	FinalDirectFallback bool // true when bypass_cn + final_action=direct degraded safely to proxy because overseas rule-sets are missing
 	RemoteDNSEnabled    bool
 	RemoteDNSActive     bool // true when active route/DNS rules actually query dns-remote
+	TUNActive           bool
+	TUNEndpointID       string
 }
 
 func NodeTag(nodeID string) string {
@@ -313,9 +316,61 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		}
 	}
 
-	boundInboundTags := make([]string, 0, len(boundEndpoints))
+	boundInboundTags := make([]string, 0, len(boundEndpoints)+1)
 	for _, ep := range boundEndpoints {
 		boundInboundTags = append(boundInboundTags, EndpointInboundTag(ep.ID))
+	}
+
+	// Optional virtual TUN inbound (e.g. Windows Wintun). Routes through the bound endpoint's
+	// failover selector pool so node switches and routing/DNS rules apply seamlessly to TUN traffic.
+	tunActive := false
+	tunEndpointID := ""
+	if cfg.TUN.Enabled {
+		if len(boundEndpoints) == 0 {
+			return nil, nil, fmt.Errorf("无法开启 Wintun TUN 模式：当前没有已启用且绑定可用节点的代理端口（为防止整机断网已阻止启动）")
+		}
+		targetEpID := strings.TrimSpace(cfg.TUN.EndpointID)
+		if targetEpID != "" {
+			found := false
+			for _, ep := range boundEndpoints {
+				if ep.ID == targetEpID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return nil, nil, fmt.Errorf("无法开启 Wintun TUN 模式：指定的端口 %q 未启用或未绑定可用节点", targetEpID)
+			}
+			tunEndpointID = targetEpID
+		} else {
+			tunEndpointID = boundEndpoints[0].ID
+		}
+
+		tunAddrs := []string{cfg.TUN.Address}
+		if cfg.TUN.EnableIPv6 && !rejectIPv6 && strings.TrimSpace(cfg.TUN.AddressIPv6) != "" {
+			tunAddrs = append(tunAddrs, cfg.TUN.AddressIPv6)
+		}
+		inbounds = append(inbounds, map[string]any{
+			"type":           "tun",
+			"tag":            TagTunIn,
+			"interface_name": cfg.TUN.InterfaceName,
+			"address":        tunAddrs,
+			"mtu":            cfg.TUN.MTU,
+			"auto_route":     cfg.TUN.AutoRouteEnabled(),
+			"strict_route":   cfg.TUN.StrictRouteEnabled(),
+			"stack":          cfg.TUN.Stack,
+		})
+		boundInboundTags = append(boundInboundTags, TagTunIn)
+		tunActive = true
+		meta.TUNActive = true
+		meta.TUNEndpointID = tunEndpointID
+	}
+
+	epInbounds := func(epID string) []string {
+		if tunActive && epID == tunEndpointID {
+			return []string{EndpointInboundTag(epID), TagTunIn}
+		}
+		return []string{EndpointInboundTag(epID)}
 	}
 
 	// Collect CN direct domain rule-sets present on disk (cn + .cn + apple@cn).
@@ -543,7 +598,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		//    even if they also appear in whitelist/CN rules or are queried via internal /dns/query).
 		if cfg.Routing.Mode != config.RouteWhitelist && cfg.Routing.BlacklistAction == config.BlacklistActionProxy && !blacklistParsed.Empty() {
 			for _, ep := range boundEndpoints {
-				dnsRules = append(dnsRules, buildDNSDomainRulesForInbound(blacklistParsed, EndpointInboundTag(ep.ID), epRemoteTag[ep.ID])...)
+				dnsRules = append(dnsRules, buildDNSDomainRulesForInbounds(blacklistParsed, epInbounds(ep.ID), epRemoteTag[ep.ID])...)
 			}
 			dnsRules = append(dnsRules, buildDNSDomainRules(blacklistParsed, TagDNSRemote)...)
 		}
@@ -584,7 +639,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			if hasRuleSet[RuleGeositeGgl] {
 				for _, ep := range boundEndpoints {
 					dnsRules = append(dnsRules, map[string]any{
-						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"inbound":  epInbounds(ep.ID),
 						"rule_set": []string{RuleGeositeGgl},
 						"server":   epRemoteTag[ep.ID],
 					})
@@ -601,7 +656,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			if hasRuleSet[RuleGeositeNotCN] {
 				for _, ep := range boundEndpoints {
 					dnsRules = append(dnsRules, map[string]any{
-						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"inbound":  epInbounds(ep.ID),
 						"rule_set": []string{RuleGeositeNotCN},
 						"server":   epRemoteTag[ep.ID],
 					})
@@ -615,7 +670,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		} else if !finalDirect && cfg.DNS.SplitMode == config.DNSSplitCNWhitelist && hasRuleSet[RuleGeositeNotCN] {
 			for _, ep := range boundEndpoints {
 				dnsRules = append(dnsRules, map[string]any{
-					"inbound":  []string{EndpointInboundTag(ep.ID)},
+					"inbound":  epInbounds(ep.ID),
 					"rule_set": []string{RuleGeositeNotCN},
 					"server":   epRemoteTag[ep.ID],
 				})
@@ -645,7 +700,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				if idx == 0 {
 					continue
 				}
-				epIn := []string{EndpointInboundTag(ep.ID)}
+				epIn := epInbounds(ep.ID)
 				dTag := "eval-direct-" + ep.ID
 				rTag := "eval-remote-" + ep.ID
 				dnsRules = append(dnsRules,
@@ -712,7 +767,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				if idx == 0 {
 					continue
 				}
-				epIn := []string{EndpointInboundTag(ep.ID)}
+				epIn := epInbounds(ep.ID)
 				rTag := "eval-remote-" + ep.ID
 				dnsRules = append(dnsRules,
 					map[string]any{
@@ -760,7 +815,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 					continue
 				}
 				dnsRules = append(dnsRules, map[string]any{
-					"inbound": []string{EndpointInboundTag(ep.ID)},
+					"inbound": epInbounds(ep.ID),
 					"server":  epRemoteTag[ep.ID],
 				})
 			}
@@ -896,6 +951,16 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				"sniffer": []string{"dns"},
 				"timeout": "100ms",
 			})
+		} else if tunActive {
+			// TUN virtual adapter always receives raw UDP/TCP port-53 DNS packets from Windows;
+			// sniff + hijack DNS on TagTunIn even when proxy-port HijackDNS is off.
+			routeRules = append(routeRules, map[string]any{
+				"inbound": []string{TagTunIn},
+				"port":    []int{53},
+				"action":  "sniff",
+				"sniffer": []string{"dns"},
+				"timeout": "100ms",
+			})
 		}
 		routeRules = append(routeRules, map[string]any{
 			"inbound":    boundInboundTags,
@@ -913,13 +978,21 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		}
 	}
 
-	// 4.5. DNS hijack for raw DNS queries arriving on user proxy ports (prevents direct ISP DNS leaks!).
-	if cfg.DNS.HijackDNS && len(boundInboundTags) > 0 {
-		routeRules = append(routeRules, map[string]any{
-			"inbound":  boundInboundTags,
-			"protocol": []string{"dns"},
-			"action":   "hijack-dns",
-		})
+	// 4.5. DNS hijack for raw DNS queries arriving on user proxy ports (and always on TUN).
+	if len(boundInboundTags) > 0 {
+		if cfg.DNS.HijackDNS {
+			routeRules = append(routeRules, map[string]any{
+				"inbound":  boundInboundTags,
+				"protocol": []string{"dns"},
+				"action":   "hijack-dns",
+			})
+		} else if tunActive {
+			routeRules = append(routeRules, map[string]any{
+				"inbound":  []string{TagTunIn},
+				"protocol": []string{"dns"},
+				"action":   "hijack-dns",
+			})
+		}
 	}
 
 	// 5. Custom hard block rules (domains first, then IP rules below after optional resolve) + optional UDP/443 block.
@@ -948,7 +1021,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		cfg.Routing.Mode == config.RouteBypassCN &&
 		hasRuleSet[RuleGeoIPCN]
 	shouldResolve := (cfg.DNS.ResolveForIPRules && needsIPRules) || splitNeedsResolve
-	if meta.RemoteDNSEnabled && (shouldResolve || cfg.DNS.HijackDNS) {
+	if meta.RemoteDNSEnabled && (shouldResolve || cfg.DNS.HijackDNS || tunActive) {
 		meta.RemoteDNSActive = true
 	}
 
@@ -1014,7 +1087,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, boundInboundTags, "reject", "")...)
 			} else {
 				for _, ep := range boundEndpoints {
-					routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, []string{EndpointInboundTag(ep.ID)}, "route", meta.EndpointSelectors[ep.ID])...)
+					routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, epInbounds(ep.ID), "route", meta.EndpointSelectors[ep.ID])...)
 				}
 			}
 			// Custom whitelist domain rules -> direct (before optional ad-block so users can override false positives).
@@ -1031,7 +1104,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			if hasRuleSet[RuleGeositeGgl] {
 				for _, ep := range boundEndpoints {
 					routeRules = append(routeRules, map[string]any{
-						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"inbound":  epInbounds(ep.ID),
 						"rule_set": []string{RuleGeositeGgl},
 						"action":   "route",
 						"outbound": meta.EndpointSelectors[ep.ID],
@@ -1051,7 +1124,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			if hasRuleSet[RuleGeositeNotCN] && !deferNotCN {
 				for _, ep := range boundEndpoints {
 					routeRules = append(routeRules, map[string]any{
-						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"inbound":  epInbounds(ep.ID),
 						"rule_set": []string{RuleGeositeNotCN},
 						"action":   "route",
 						"outbound": meta.EndpointSelectors[ep.ID],
@@ -1076,7 +1149,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, boundInboundTags, "reject", "")...)
 			} else {
 				for _, ep := range boundEndpoints {
-					routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, []string{EndpointInboundTag(ep.ID)}, "route", meta.EndpointSelectors[ep.ID])...)
+					routeRules = append(routeRules, buildDomainMatcherRules(blacklistParsed, epInbounds(ep.ID), "route", meta.EndpointSelectors[ep.ID])...)
 				}
 			}
 			// Direct exceptions + optional ad-block + private domains.
@@ -1114,7 +1187,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				routeRules = append(routeRules, buildIPMatcherRules(blacklistParsed, boundInboundTags, "reject", "")...)
 			} else {
 				for _, ep := range boundEndpoints {
-					routeRules = append(routeRules, buildIPMatcherRules(blacklistParsed, []string{EndpointInboundTag(ep.ID)}, "route", meta.EndpointSelectors[ep.ID])...)
+					routeRules = append(routeRules, buildIPMatcherRules(blacklistParsed, epInbounds(ep.ID), "route", meta.EndpointSelectors[ep.ID])...)
 				}
 			}
 			routeRules = append(routeRules, buildIPMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
@@ -1131,7 +1204,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 			if hasRuleSet[RuleGeositeNotCN] && shouldResolve && activeCustomIPRules {
 				for _, ep := range boundEndpoints {
 					routeRules = append(routeRules, map[string]any{
-						"inbound":  []string{EndpointInboundTag(ep.ID)},
+						"inbound":  epInbounds(ep.ID),
 						"rule_set": []string{RuleGeositeNotCN},
 						"action":   "route",
 						"outbound": meta.EndpointSelectors[ep.ID],
@@ -1163,7 +1236,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 				routeRules = append(routeRules, buildIPMatcherRules(blacklistParsed, boundInboundTags, "reject", "")...)
 			} else {
 				for _, ep := range boundEndpoints {
-					routeRules = append(routeRules, buildIPMatcherRules(blacklistParsed, []string{EndpointInboundTag(ep.ID)}, "route", meta.EndpointSelectors[ep.ID])...)
+					routeRules = append(routeRules, buildIPMatcherRules(blacklistParsed, epInbounds(ep.ID), "route", meta.EndpointSelectors[ep.ID])...)
 				}
 			}
 			routeRules = append(routeRules, buildIPMatcherRules(whitelistParsed, boundInboundTags, "route", TagDirect)...)
@@ -1195,7 +1268,7 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		} else {
 			for _, ep := range boundEndpoints {
 				routeRules = append(routeRules, map[string]any{
-					"inbound":  []string{EndpointInboundTag(ep.ID)},
+					"inbound":  epInbounds(ep.ID),
 					"action":   "route",
 					"outbound": meta.EndpointSelectors[ep.ID],
 				})
@@ -1211,6 +1284,9 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 	routeObj := map[string]any{
 		"rules":                   routeRules,
 		"default_domain_resolver": TagDNSDirect,
+	}
+	if tunActive {
+		routeObj["auto_detect_interface"] = true
 	}
 	if len(ruleSets) > 0 {
 		routeObj["rule_set"] = ruleSets
@@ -1324,10 +1400,10 @@ func buildDNSRejectRules(p config.ParsedRules) []map[string]any {
 }
 
 func buildDNSDomainRules(p config.ParsedRules, serverTag string) []map[string]any {
-	return buildDNSDomainRulesForInbound(p, "", serverTag)
+	return buildDNSDomainRulesForInbounds(p, nil, serverTag)
 }
 
-func buildDNSDomainRulesForInbound(p config.ParsedRules, inboundTag, serverTag string) []map[string]any {
+func buildDNSDomainRulesForInbounds(p config.ParsedRules, inboundTags []string, serverTag string) []map[string]any {
 	var rules []map[string]any
 	add := func(field string, values []string) {
 		if len(values) == 0 {
@@ -1337,8 +1413,8 @@ func buildDNSDomainRulesForInbound(p config.ParsedRules, inboundTag, serverTag s
 			field:    values,
 			"server": serverTag,
 		}
-		if inboundTag != "" {
-			r["inbound"] = []string{inboundTag}
+		if len(inboundTags) > 0 {
+			r["inbound"] = inboundTags
 		}
 		rules = append(rules, r)
 	}

@@ -10,7 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+
+	"github.com/6667084/HS-PRX/internal/fileutil"
 )
 
 const (
@@ -21,12 +22,28 @@ const (
 )
 
 const (
-	// CoreBinaryName is the file / process name of the bundled and managed proxy core (an
+	// CoreBinaryName is the base file / process name of the bundled and managed proxy core (an
 	// unmodified upstream sing-box release installed under a neutral name).
 	CoreBinaryName = "hs-prx-core"
 	// LegacyCoreBinaryName is the pre-1.11 file name, which is also the upstream release name.
 	LegacyCoreBinaryName = "sing-box"
 )
+
+// CoreBinaryFilename returns the platform-specific executable file name ("hs-prx-core.exe" on Windows).
+func CoreBinaryFilename() string {
+	if runtime.GOOS == "windows" {
+		return CoreBinaryName + ".exe"
+	}
+	return CoreBinaryName
+}
+
+// LegacyCoreBinaryFilename returns the platform-specific upstream executable name.
+func LegacyCoreBinaryFilename() string {
+	if runtime.GOOS == "windows" {
+		return LegacyCoreBinaryName + ".exe"
+	}
+	return LegacyCoreBinaryName
+}
 
 // BundledRuleFilenames lists the default .srs rule-sets pre-packaged in installers.
 var BundledRuleFilenames = []string{
@@ -47,10 +64,8 @@ type BinaryInfo struct {
 }
 
 type versionCacheKey struct {
-	path    string
-	size    int64
-	modNano int64
-	ino     uint64 // a replaced file (rename over) gets a new inode even if size/mtime match
+	path string
+	id   fileutil.FileID
 }
 
 var (
@@ -62,17 +77,13 @@ var (
 )
 
 func cachedBinaryVersion(ctx context.Context, binPath string) (string, error) {
-	info, err := os.Stat(binPath)
+	id, err := fileutil.FileIdentity(binPath)
 	if err != nil {
 		return "", err
 	}
 	key := versionCacheKey{
-		path:    binPath,
-		size:    info.Size(),
-		modNano: info.ModTime().UnixNano(),
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		key.ino = uint64(st.Ino)
+		path: binPath,
+		id:   id,
 	}
 	versionCacheMu.RLock()
 	if ver, ok := versionCache[key]; ok {
@@ -124,6 +135,9 @@ func isExecutableFile(path string) bool {
 	if err != nil || info.IsDir() || info.Size() == 0 {
 		return false
 	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Ext(path), ".exe")
+	}
 	return info.Mode().Perm()&0o111 != 0
 }
 
@@ -136,13 +150,15 @@ type bundledDir struct {
 	renameOK bool
 }
 
-func bundledDirs() []bundledDir {
-	if overrideDir := strings.TrimSpace(os.Getenv("HS_PRX_BUNDLED_DIR")); overrideDir != "" {
-		return []bundledDir{{dir: overrideDir, renameOK: true}}
+func bundledDirsStrict(strictSystem bool) []bundledDir {
+	if !strictSystem {
+		if overrideDir := strings.TrimSpace(os.Getenv("HS_PRX_BUNDLED_DIR")); overrideDir != "" {
+			return []bundledDir{{dir: overrideDir, renameOK: true}}
+		}
 	}
 	var dirs []bundledDir
 	for _, dir := range executableDirs() {
-		// macOS: HS-PRX.app/Contents/MacOS/<core> ; Linux tarball: <dir>/<core> ; FHS: ../lib/hs-prx/<core>
+		// macOS: HS-PRX.app/Contents/MacOS/<core> ; Windows/Linux: <dir>/<core> ; FHS: ../lib/hs-prx/<core>
 		dirs = append(dirs,
 			bundledDir{dir: dir},
 			bundledDir{dir: filepath.Clean(filepath.Join(dir, "..", "Resources", "bin"))},
@@ -164,12 +180,21 @@ func bundledDirs() []bundledDir {
 	return out
 }
 
-// FindBundledBinary locates the proxy core (hs-prx-core) pre-packaged alongside the HS-PRX installer.
+func bundledDirs() []bundledDir {
+	return bundledDirsStrict(false)
+}
+
+// FindBundledBinary locates the proxy core (hs-prx-core[.exe]) pre-packaged alongside the HS-PRX installer.
 // If HS_PRX_BUNDLED_DIR is set, only that directory is searched (useful for isolated tests/custom layouts).
 // Legacy "sing-box" file names are never returned; see adoptLegacyCores.
 func FindBundledBinary() string {
-	for _, d := range bundledDirs() {
-		if p := filepath.Join(d.dir, CoreBinaryName); isExecutableFile(p) {
+	return findBundledBinaryStrict(false)
+}
+
+func findBundledBinaryStrict(strictSystem bool) string {
+	name := CoreBinaryFilename()
+	for _, d := range bundledDirsStrict(strictSystem) {
+		if p := filepath.Join(d.dir, name); isExecutableFile(p) {
 			return p
 		}
 	}
@@ -178,8 +203,9 @@ func FindBundledBinary() string {
 
 // findLegacyBundledBinary returns the first bundled core still using the pre-1.11 file name.
 func findLegacyBundledBinary() (string, bool) {
+	name := LegacyCoreBinaryFilename()
 	for _, d := range bundledDirs() {
-		if p := filepath.Join(d.dir, LegacyCoreBinaryName); isExecutableFile(p) {
+		if p := filepath.Join(d.dir, name); isExecutableFile(p) {
 			return p, d.renameOK
 		}
 	}

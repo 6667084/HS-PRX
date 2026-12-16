@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/6667084/HS-PRX/internal/fileutil"
 )
 
 const (
@@ -409,29 +411,7 @@ func (c *Cache) saveLocked() {
 		return
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".geoip-tmp-*")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return
-	}
-	_ = tmp.Chmod(0o600)
-	if err := tmp.Close(); err != nil {
-		return
-	}
-	if err := os.Rename(tmpName, c.path); err != nil {
-		return
-	}
-	ok = true
+	_ = fileutil.WriteFileAtomic(c.path, data, 0o600)
 }
 
 // Get returns a cached Info for nodeID if its serverKey matches.

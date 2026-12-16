@@ -61,6 +61,12 @@ func recommendedAssetHint(env, goos, goarch, ver string) string {
 		return fmt.Sprintf("HS-PRX-%s-macos-amd64.dmg", v)
 	case app.DeployEnvLinuxDesktop:
 		return fmt.Sprintf("hs-prx-desktop_%s_%s.deb / .rpm", v, goarch)
+	case app.DeployEnvWindowsDesktop:
+		return fmt.Sprintf("HS-PRX-%s-windows-%s-setup.exe / hs-prx-%s-windows-%s.zip", v, goarch, v, goarch)
+	case app.DeployEnvWindowsService:
+		return fmt.Sprintf("HS-PRX-%s-windows-%s-machine-setup.exe", v, goarch)
+	case app.DeployEnvWindowsHeadless:
+		return fmt.Sprintf("hs-prx-%s-windows-%s-headless.zip", v, goarch)
 	case app.DeployEnvDocker:
 		return fmt.Sprintf("最新容器镜像或 hs-prx-%s-linux-%s.tar.gz", v, goarch)
 	case app.DeployEnvLinuxHeadless:
@@ -90,6 +96,10 @@ func buildWebDisabledPlainText(deploy app.DeployInfo, curVer, latest string, has
 		msg = "Web 管理界面未启用（当前环境：macOS 桌面版，macOS 默认关闭外部浏览器访问；请直接使用 HS-PRX.app 桌面端，或在桌面端「设置 → Web 管理界面」打开开关，亦可执行：hs-prx web on）"
 	case app.DeployEnvLinuxDesktop:
 		msg = "Web 管理界面未启用（当前环境：Linux 桌面版；请直接使用 HS-PRX 桌面端，或在桌面端「设置 → Web 管理界面」打开开关，亦可执行：hs-prx web on）"
+	case app.DeployEnvWindowsDesktop:
+		msg = "Web 管理界面未启用（当前环境：Windows 桌面版，默认关闭外部浏览器访问并启用强制本地认证；请直接使用 HS-PRX 桌面端，或先设置凭据再开启外部 Web：hs-prx web enable）"
+	case app.DeployEnvWindowsService, app.DeployEnvWindowsHeadless:
+		msg = "Web 管理界面未启用（当前环境：Windows 服务/命令行版，默认关闭外部浏览器访问；如需开启请在终端执行：hs-prx web enable）"
 	case app.DeployEnvDocker:
 		msg = "Web 管理界面未启用（当前环境：Docker / 容器部署；请在宿主机执行：docker exec -it <容器名> hs-prx web enable 或 docker exec -it <容器名> hs-prx web on，并确认已通过 -p 映射端口）"
 	case app.DeployEnvLinuxHeadless:
@@ -103,7 +113,7 @@ func buildWebDisabledPlainText(deploy app.DeployInfo, curVer, latest string, has
 		switch deploy.Env {
 		case app.DeployEnvDocker:
 			msg += fmt.Sprintf("\n发现新版本 v%s（当前 v%s）：容器部署请拉取最新镜像并重建容器升级。", latest, curVer)
-		case app.DeployEnvMacOSDesktop, app.DeployEnvLinuxDesktop:
+		case app.DeployEnvMacOSDesktop, app.DeployEnvLinuxDesktop, app.DeployEnvWindowsDesktop:
 			msg += fmt.Sprintf("\n发现新版本 v%s（当前 v%s）：请在 HS-PRX 桌面端「设置 → HS-PRX 应用程序」一键升级，或执行：hs-prx update app。", latest, curVer)
 		default:
 			msg += fmt.Sprintf("\n发现新版本 v%s（当前 v%s）：可在终端执行 hs-prx update app 完成升级。", latest, curVer)
@@ -708,7 +718,7 @@ func (s *Server) writeWebUIDisabledResponse(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleUpdateGuide(w http.ResponseWriter, r *http.Request) {
 	apiCfg := s.engine.Config().API
-	if apiCfg.HasAuth() && !s.isRequestAuthenticated(r, apiCfg) {
+	if s.authenticationRequired(apiCfg) && !s.isRequestAuthenticated(r, apiCfg) {
 		http.Redirect(w, r, "/?tab=system&focus=app-update", http.StatusFound)
 		return
 	}

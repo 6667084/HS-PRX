@@ -15,9 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/6667084/HS-PRX/internal/fileutil"
 	"github.com/6667084/HS-PRX/internal/geoip"
 )
 
@@ -48,6 +48,15 @@ const (
 
 	DefaultRemoteDNS = "1.1.1.1"
 	DefaultDirectDNS = "local"
+
+	TUNStackMixed  = "mixed"
+	TUNStackSystem = "system"
+	TUNStackGVisor = "gvisor"
+
+	DefaultTUNInterfaceName = "hs-prx-tun"
+	DefaultTUNAddress       = "172.19.0.1/30"
+	DefaultTUNAddressIPv6   = "fdfe:dcba:9876::1/126"
+	DefaultTUNMTU           = 9000
 )
 
 // DefaultRemoteDNSList provides multiple independent fast UDP/53 DNS vendors detoured strictly
@@ -81,19 +90,45 @@ var DefaultDirectDNSList = []string{
 }
 
 type Config struct {
-	Version   int           `json:"version"`
-	Language  string        `json:"language"`
-	API       APIConfig     `json:"api"`
-	Desktop   DesktopConfig `json:"desktop"`
-	Groups    []NodeGroup   `json:"groups"`
-	Nodes     []Node        `json:"nodes"`
-	Endpoints []Endpoint    `json:"endpoints"`
-	Routing   RoutingConfig `json:"routing"`
-	DNS       DNSConfig     `json:"dns"`
-	Health    HealthConfig  `json:"health"`
-	Alerts    AlertConfig   `json:"alerts"`
-	Updates   UpdateConfig  `json:"updates"`
+	Version     int               `json:"version"`
+	Language    string            `json:"language"`
+	API         APIConfig         `json:"api"`
+	Desktop     DesktopConfig     `json:"desktop"`
+	SystemProxy SystemProxyConfig `json:"system_proxy,omitempty"`
+	TUN         TUNConfig         `json:"tun,omitempty"`
+	Groups      []NodeGroup       `json:"groups"`
+	Nodes       []Node            `json:"nodes"`
+	Endpoints   []Endpoint        `json:"endpoints"`
+	Routing     RoutingConfig     `json:"routing"`
+	DNS         DNSConfig         `json:"dns"`
+	Health      HealthConfig      `json:"health"`
+	Alerts      AlertConfig       `json:"alerts"`
+	Updates     UpdateConfig      `json:"updates"`
 }
+
+// SystemProxyConfig configures OS-level HTTP/HTTPS system proxy takeover (Windows WinINet).
+type SystemProxyConfig struct {
+	Enabled    bool     `json:"enabled"`
+	EndpointID string   `json:"endpoint_id,omitempty"` // empty -> first enabled HTTP/Mixed endpoint
+	Bypass     []string `json:"bypass,omitempty"`      // extra bypass patterns appended to safe loopback/LAN defaults
+}
+
+// TUNConfig configures sing-box virtual TUN interface takeover (Wintun on Windows).
+type TUNConfig struct {
+	Enabled       bool   `json:"enabled"`
+	EndpointID    string `json:"endpoint_id,omitempty"`    // empty -> first enabled bound endpoint's outbound pool
+	InterfaceName string `json:"interface_name,omitempty"` // default "hs-prx-tun"
+	Address       string `json:"address,omitempty"`        // default "172.19.0.1/30"
+	AddressIPv6   string `json:"address_ipv6,omitempty"`   // default "fdfe:dcba:9876::1/126" when enable_ipv6 is true
+	EnableIPv6    bool   `json:"enable_ipv6,omitempty"`    // default false
+	MTU           int    `json:"mtu,omitempty"`            // default 9000
+	Stack         string `json:"stack,omitempty"`          // mixed (default) | system | gvisor
+	AutoRoute     *bool  `json:"auto_route,omitempty"`     // default true
+	StrictRoute   *bool  `json:"strict_route,omitempty"`   // default true
+}
+
+func (t TUNConfig) AutoRouteEnabled() bool   { return boolOrTrue(t.AutoRoute) }
+func (t TUNConfig) StrictRouteEnabled() bool { return boolOrTrue(t.StrictRoute) }
 
 type NodeGroup struct {
 	ID       string `json:"id"`
@@ -156,7 +191,7 @@ func (a APIConfig) IsWebUIEnabled() bool {
 			}
 		}
 	}
-	return runtime.GOOS != "darwin"
+	return runtime.GOOS != "darwin" && runtime.GOOS != "windows"
 }
 
 // SetWebUIEnabled explicitly enables or disables the external Web Management UI.
@@ -341,8 +376,15 @@ type Paths struct {
 }
 
 func (p Paths) Ensure() error {
+	sys := IsSystemPaths(p)
 	for _, dir := range []string{p.ConfigDir, p.DataDir, p.BinDir, p.RulesDir, p.RuntimeDir} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		var err error
+		if sys {
+			err = fileutil.EnsureSystemPrivateDir(dir)
+		} else {
+			err = fileutil.MkdirAllPrivate(dir, 0o700)
+		}
+		if err != nil {
 			return fmt.Errorf("create dir %s: %w", dir, err)
 		}
 	}
@@ -366,6 +408,21 @@ func DefaultConfig() Config {
 			PopoverUsageDays:   14,
 			PopoverOrder:       append([]string(nil), DefaultPopoverOrder...),
 			PopoverHidden:      []string{},
+		},
+		SystemProxy: SystemProxyConfig{
+			Enabled: false,
+			Bypass:  []string{},
+		},
+		TUN: TUNConfig{
+			Enabled:       false,
+			InterfaceName: DefaultTUNInterfaceName,
+			Address:       DefaultTUNAddress,
+			AddressIPv6:   DefaultTUNAddressIPv6,
+			EnableIPv6:    false,
+			MTU:           DefaultTUNMTU,
+			Stack:         TUNStackMixed,
+			AutoRoute:     boolPtr(true),
+			StrictRoute:   boolPtr(true),
 		},
 		Groups: []NodeGroup{
 			{
@@ -529,6 +586,34 @@ func (c *Config) Normalize() {
 	}
 	c.Desktop.PopoverOrder = normalizePopoverOrder(c.Desktop.PopoverOrder)
 	c.Desktop.PopoverHidden = normalizePopoverHidden(c.Desktop.PopoverHidden)
+	c.SystemProxy.EndpointID = strings.TrimSpace(c.SystemProxy.EndpointID)
+	c.SystemProxy.Bypass = dedupeStrings(c.SystemProxy.Bypass)
+	c.TUN.EndpointID = strings.TrimSpace(c.TUN.EndpointID)
+	c.TUN.InterfaceName = strings.TrimSpace(c.TUN.InterfaceName)
+	if c.TUN.InterfaceName == "" {
+		c.TUN.InterfaceName = DefaultTUNInterfaceName
+	}
+	c.TUN.Address = strings.TrimSpace(c.TUN.Address)
+	if c.TUN.Address == "" {
+		c.TUN.Address = DefaultTUNAddress
+	}
+	c.TUN.AddressIPv6 = strings.TrimSpace(c.TUN.AddressIPv6)
+	if c.TUN.AddressIPv6 == "" {
+		c.TUN.AddressIPv6 = DefaultTUNAddressIPv6
+	}
+	if c.TUN.MTU == 0 {
+		c.TUN.MTU = DefaultTUNMTU
+	}
+	c.TUN.Stack = strings.ToLower(strings.TrimSpace(c.TUN.Stack))
+	if c.TUN.Stack == "" {
+		c.TUN.Stack = TUNStackMixed
+	}
+	if c.TUN.AutoRoute == nil {
+		c.TUN.AutoRoute = boolPtr(true)
+	}
+	if c.TUN.StrictRoute == nil {
+		c.TUN.StrictRoute = boolPtr(true)
+	}
 	if c.Groups == nil {
 		c.Groups = []NodeGroup{}
 	}
@@ -959,6 +1044,36 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if c.SystemProxy.EndpointID != "" {
+		if _, ok := epSet[c.SystemProxy.EndpointID]; !ok {
+			return fmt.Errorf("系统代理引用了不存在的端口 %q", c.SystemProxy.EndpointID)
+		}
+	}
+	if c.TUN.EndpointID != "" {
+		if _, ok := epSet[c.TUN.EndpointID]; !ok {
+			return fmt.Errorf("TUN 模式引用了不存在的端口 %q", c.TUN.EndpointID)
+		}
+	}
+	if strings.ContainsAny(c.TUN.InterfaceName, " \t\r\n/\\:*?\"<>|") || len(c.TUN.InterfaceName) > 32 {
+		return fmt.Errorf("TUN 虚拟网卡名称 %q 无效（仅支持 1-32 位不含空白与路径特殊字符的名称）", c.TUN.InterfaceName)
+	}
+	if pfx, err := netip.ParsePrefix(c.TUN.Address); err != nil || !pfx.Addr().Is4() {
+		return fmt.Errorf("TUN IPv4 地址段 %q 无效（示例：%s）", c.TUN.Address, DefaultTUNAddress)
+	}
+	if c.TUN.EnableIPv6 {
+		if pfx, err := netip.ParsePrefix(c.TUN.AddressIPv6); err != nil || !pfx.Addr().Is6() {
+			return fmt.Errorf("TUN IPv6 地址段 %q 无效（示例：%s）", c.TUN.AddressIPv6, DefaultTUNAddressIPv6)
+		}
+	}
+	if c.TUN.MTU < 576 || c.TUN.MTU > 65535 {
+		return fmt.Errorf("TUN MTU 必须在 576 到 65535 之间")
+	}
+	switch c.TUN.Stack {
+	case TUNStackMixed, TUNStackSystem, TUNStackGVisor:
+	default:
+		return fmt.Errorf("不支持的 TUN 协议栈 %q（仅支持 mixed、system 或 gvisor）", c.TUN.Stack)
+	}
+
 	return nil
 }
 
@@ -1051,6 +1166,9 @@ func (c Config) Clone() Config {
 	out.Desktop.PopoverShowRouting = cloneBoolPtr(c.Desktop.PopoverShowRouting)
 	out.Desktop.PopoverOrder = cloneStrings(c.Desktop.PopoverOrder)
 	out.Desktop.PopoverHidden = cloneStrings(c.Desktop.PopoverHidden)
+	out.SystemProxy.Bypass = cloneStrings(c.SystemProxy.Bypass)
+	out.TUN.AutoRoute = cloneBoolPtr(c.TUN.AutoRoute)
+	out.TUN.StrictRoute = cloneBoolPtr(c.TUN.StrictRoute)
 
 	if c.Groups != nil {
 		out.Groups = make([]NodeGroup, len(c.Groups))
@@ -1418,14 +1536,10 @@ func (s *Store) withFileLock(exclusive bool, fn func() error) error {
 		return err
 	}
 	defer f.Close()
-	how := syscall.LOCK_SH
-	if exclusive {
-		how = syscall.LOCK_EX
-	}
-	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+	if err := fileutil.LockFile(f, exclusive, false); err != nil {
 		return err
 	}
-	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = fileutil.UnlockFile(f) }()
 	return fn()
 }
 
@@ -1582,44 +1696,7 @@ func writeAtomic(path string, v any) error {
 		return fmt.Errorf("marshal json: %w", err)
 	}
 	data = append(data, '\n')
-
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".hs-prx-tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
+	return fileutil.WriteFileAtomic(path, data, 0o600)
 }
 
 func dedupeStrings(in []string) []string {

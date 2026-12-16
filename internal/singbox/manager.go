@@ -2,7 +2,6 @@ package singbox
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,10 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/fileutil"
 )
 
 type Status struct {
@@ -30,36 +29,39 @@ type Status struct {
 	LastError        string    `json:"last_error,omitempty"`
 	LoadedRuleSets   []string  `json:"loaded_rule_sets,omitempty"`
 	RemoteDNSEnabled bool      `json:"remote_dns_enabled"`
+	TUNActive        bool      `json:"tun_active"`
+	TUNEndpointID    string    `json:"tun_endpoint_id,omitempty"`
 	Generation       uint64    `json:"generation"`
 }
 
 type Manager struct {
 	opMu sync.Mutex // Serializes Start / Stop / Reload completely.
 
-	mu           sync.RWMutex
-	paths        config.Paths
-	cmd          *exec.Cmd
-	waitDone     chan struct{}
-	running      bool
-	ready        bool
-	generation   uint64
-	pid          int
-	binaryPath   string
-	binarySource string
-	version      string
-	startedAt    time.Time
-	lastError    string
-	clashAddr    string
-	clashSecret  string
-	probeAddr    string
-	probeSecret  string
-	clashClient  *ClashClient
-	meta         *CompiledMeta
-	logs         []string
-	maxLogs      int
-	stopping     bool
-	logSink      io.Writer
-	onExit       func(error)
+	mu                sync.RWMutex
+	paths             config.Paths
+	strictSystemTrust bool
+	proc              *coreProcess
+	waitDone          chan struct{}
+	running           bool
+	ready             bool
+	generation        uint64
+	pid               int
+	binaryPath        string
+	binarySource      string
+	version           string
+	startedAt         time.Time
+	lastError         string
+	clashAddr         string
+	clashSecret       string
+	probeAddr         string
+	probeSecret       string
+	clashClient       *ClashClient
+	meta              *CompiledMeta
+	logs              []string
+	maxLogs           int
+	stopping          bool
+	logSink           io.Writer
+	onExit            func(error)
 }
 
 func NewManager(paths config.Paths) *Manager {
@@ -67,6 +69,14 @@ func NewManager(paths config.Paths) *Manager {
 		paths:   paths,
 		maxLogs: 300,
 	}
+}
+
+// SetStrictSystemTrust enforces system-service binary trust rules: disables PATH lookup and
+// HS_PRX_BUNDLED_DIR overrides, and rejects custom core_binary_path located in user-writable dirs.
+func (m *Manager) SetStrictSystemTrust(strict bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.strictSystemTrust = strict
 }
 
 func (m *Manager) SetLogSink(w io.Writer) {
@@ -109,6 +119,7 @@ func coreCommand(ctx context.Context, binPath string, args ...string) *exec.Cmd 
 		cmd = exec.Command(binPath, args...)
 	}
 	cmd.Args[0] = CoreBinaryName
+	configureShortCommand(cmd)
 	return cmd
 }
 
@@ -130,7 +141,17 @@ func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (Binar
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	m.mu.RLock()
+	strictSystem := m.strictSystemTrust
+	m.mu.RUnlock()
+
 	if s := strings.TrimSpace(override); s != "" {
+		if strictSystem {
+			writable, werr := fileutil.IsDirWritableByNonAdmins(filepath.Dir(s))
+			if werr != nil || writable {
+				return BinaryInfo{}, fmt.Errorf("系统服务模式拒绝使用普通用户可写目录中的自定义内核：%s", s)
+			}
+		}
 		if info, err := os.Stat(s); err == nil && !info.IsDir() {
 			ver, _ := cachedBinaryVersion(ctx, s)
 			return BinaryInfo{Path: s, Source: SourceCustom, Version: ver}, nil
@@ -140,19 +161,17 @@ func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (Binar
 
 	m.adoptLegacyCores(ctx)
 
-	managedPath := ""
-	if m.paths.BinDir != "" {
-		cand := filepath.Join(m.paths.BinDir, CoreBinaryName)
-		if isExecutableFile(cand) {
-			managedPath = cand
-		}
-	}
-	bundledPath := FindBundledBinary()
+	sel := LoadCoreSelection(m.paths.RuntimeDir)
+	managedPath := m.findManagedBinary(sel)
+	bundledPath := findBundledBinaryStrict(strictSystem)
 
 	switch {
 	case managedPath != "" && bundledPath != "":
 		managedVer, managedErr := cachedBinaryVersion(ctx, managedPath)
 		bundledVer, bundledErr := cachedBinaryVersion(ctx, bundledPath)
+		if managedErr == nil && sel.IsVersionQuarantined(managedVer) {
+			return BinaryInfo{Path: bundledPath, Source: SourceBundled, Version: bundledVer}, nil
+		}
 		if managedErr != nil && bundledErr == nil {
 			return BinaryInfo{Path: bundledPath, Source: SourceBundled, Version: bundledVer}, nil
 		}
@@ -173,14 +192,42 @@ func (m *Manager) ResolveBinaryInfo(ctx context.Context, override string) (Binar
 		return BinaryInfo{Path: bundledPath, Source: SourceBundled, Version: ver}, nil
 	}
 
+	if strictSystem {
+		return BinaryInfo{}, errors.New("系统服务模式未找到受信任的代理内核（已禁用 PATH 搜索），请修复安装目录中的 hs-prx-core")
+	}
+
 	// Lowest priority: a core from PATH (development builds, environments without a bundled core).
-	for _, name := range []string{CoreBinaryName, LegacyCoreBinaryName} {
+	for _, name := range []string{CoreBinaryFilename(), LegacyCoreBinaryFilename()} {
 		if p, err := exec.LookPath(name); err == nil {
 			ver, _ := cachedBinaryVersion(ctx, p)
 			return BinaryInfo{Path: p, Source: SourceSystem, Version: ver}, nil
 		}
 	}
 	return BinaryInfo{}, errors.New("未找到代理内核（hs-prx-core），请在设置页点击「立即更新」或执行 hs-prx update core")
+}
+
+// findManagedBinary locates the active managed core binary, checking versioned directories
+// referenced by core-selection.json (active -> verified -> rollback) before falling back
+// to the flat BinDir/hs-prx-core[.exe] layout for backward compatibility.
+func (m *Manager) findManagedBinary(sel CoreSelection) string {
+	if m.paths.BinDir == "" {
+		return ""
+	}
+	for _, ver := range []string{sel.ActiveVersion, sel.VerifiedVersion, sel.RollbackVersion} {
+		ver = strings.TrimPrefix(strings.TrimSpace(ver), "v")
+		if ver == "" || sel.IsVersionQuarantined(ver) {
+			continue
+		}
+		cand := ManagedVersionedBinaryPath(m.paths.BinDir, ver)
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	flat := filepath.Join(m.paths.BinDir, CoreBinaryFilename())
+	if isExecutableFile(flat) {
+		return flat
+	}
+	return ""
 }
 
 func QueryBinaryVersion(ctx context.Context, binPath string) (string, error) {
@@ -388,18 +435,8 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 	}
 
 	// Command line: hs-prx-core run -c <DataDir>/runtime/core.json
-	cmd := coreCommand(nil, binPath, "run", "-c", cfgPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	stdout, err := cmd.StdoutPipe()
+	proc, stdout, stderr, err := startCoreProcess(binPath, "run", "-c", cfgPath)
 	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-
-	if err := cmd.Start(); err != nil {
 		m.setError(err)
 		return fmt.Errorf("start sing-box: %w", err)
 	}
@@ -410,12 +447,12 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 	m.mu.Lock()
 	m.generation++
 	gen := m.generation
-	m.cmd = cmd
+	m.proc = proc
 	m.waitDone = waitDone
 	m.running = true
 	m.ready = false
 	m.stopping = false
-	m.pid = cmd.Process.Pid
+	m.pid = proc.PID()
 	m.binaryPath = binPath
 	m.binarySource = binInfo.Source
 	m.version = ver
@@ -429,18 +466,30 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 	m.meta = meta
 	m.mu.Unlock()
 
-	_ = writeFileAtomic(m.pidFilePath(), []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o600)
+	_ = writeFileAtomic(m.pidFilePath(), []byte(strconv.Itoa(proc.PID())+"\n"), 0o600)
 
-	var pipeWG sync.WaitGroup
-	pipeWG.Add(2)
-	go func() { defer pipeWG.Done(); m.pipeLogs(stdout, gen) }()
-	go func() { defer pipeWG.Done(); m.pipeLogs(stderr, gen) }()
+	pipeDone := make(chan struct{})
+	go func() {
+		var pipeWG sync.WaitGroup
+		pipeWG.Add(2)
+		go func() { defer pipeWG.Done(); m.pipeLogs(stdout, gen); _ = stdout.Close() }()
+		go func() { defer pipeWG.Done(); m.pipeLogs(stderr, gen); _ = stderr.Close() }()
+		pipeWG.Wait()
+		close(pipeDone)
+	}()
 
 	exitCh := make(chan error, 1)
 	go func() {
-		pipeWG.Wait()
-		waitErr := cmd.Wait()
-		m.handleExit(cmd, gen, waitErr)
+		waitErr := proc.Wait()
+		// Drain remaining log lines with a bounded timeout so an inherited pipe handle can never stall shutdown.
+		select {
+		case <-pipeDone:
+		case <-time.After(1 * time.Second):
+			_ = stdout.Close()
+			_ = stderr.Close()
+		}
+		proc.Close()
+		m.handleExit(proc, gen, waitErr)
 		close(waitDone)
 		exitCh <- waitErr
 	}()
@@ -460,7 +509,7 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 			return err
 		}
 		m.mu.Lock()
-		if m.cmd == cmd {
+		if m.proc == proc {
 			m.ready = true
 		}
 		m.mu.Unlock()
@@ -474,7 +523,7 @@ func (m *Manager) startLocked(ctx context.Context, cfg config.Config, initialAct
 
 func (m *Manager) stopLocked() error {
 	m.mu.Lock()
-	if m.cmd == nil || m.cmd.Process == nil {
+	if m.proc == nil {
 		m.running = false
 		m.ready = false
 		m.pid = 0
@@ -484,23 +533,17 @@ func (m *Manager) stopLocked() error {
 	}
 	m.stopping = true
 	m.ready = false
-	cmd := m.cmd
-	pid := cmd.Process.Pid
+	proc := m.proc
 	waitDone := m.waitDone
 	m.mu.Unlock()
 
-	// Signal the dedicated child process group first, then PID fallback.
-	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-	}
+	proc.TerminateGraceful()
 
 	if waitDone != nil {
 		select {
 		case <-waitDone:
 		case <-time.After(4 * time.Second):
-			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
+			proc.TerminateForce()
 			select {
 			case <-waitDone:
 			case <-time.After(2 * time.Second):
@@ -509,11 +552,11 @@ func (m *Manager) stopLocked() error {
 	}
 
 	m.mu.Lock()
-	if m.cmd == cmd {
+	if m.proc == proc {
 		m.running = false
 		m.ready = false
 		m.pid = 0
-		m.cmd = nil
+		m.proc = nil
 		m.waitDone = nil
 	}
 	m.mu.Unlock()
@@ -533,38 +576,6 @@ func (m *Manager) reapStalePID() {
 	_ = os.Remove(filepath.Join(rt, legacyCheckConfigName))
 }
 
-func reapPIDFile(pidFile, cfgPath string) {
-	raw, err := os.ReadFile(pidFile)
-	if err != nil {
-		return
-	}
-	defer os.Remove(pidFile)
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid <= 1 || pid == os.Getpid() {
-		return
-	}
-	// Verify the exact process command line before touching it.
-	cmdline, ok := processCmdline(pid)
-	if !ok || !cmdlineRunsConfig(cmdline, cfgPath) {
-		return
-	}
-	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if syscall.Kill(pid, 0) != nil {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if syscall.Kill(pid, 0) == nil {
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			_ = syscall.Kill(pid, syscall.SIGKILL)
-		}
-	}
-}
-
 // cmdlineRunsConfig reports whether a process command line is "<core> run -c <cfgPath>".
 func cmdlineRunsConfig(cmdline, cfgPath string) bool {
 	if cfgPath == "" {
@@ -577,22 +588,6 @@ func cmdlineRunsConfig(cmdline, cfgPath string) bool {
 	}
 	rest := cmdline[idx+len(needle):]
 	return rest == "" || rest[0] == ' '
-}
-
-// processCmdline returns the space-joined argv of pid (Linux: /proc, elsewhere: ps -ww).
-func processCmdline(pid int) (string, bool) {
-	if raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
-		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
-		return strings.Join(args, " "), len(raw) > 0
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	if err != nil {
-		return "", false
-	}
-	cmdline := strings.TrimSpace(string(out))
-	return cmdline, cmdline != ""
 }
 
 func (m *Manager) SelectOutbound(ctx context.Context, endpointID, nodeID string) error {
@@ -689,6 +684,8 @@ func (m *Manager) Status() Status {
 	}
 	if m.meta != nil {
 		st.RemoteDNSEnabled = m.meta.RemoteDNSEnabled
+		st.TUNActive = m.meta.TUNActive
+		st.TUNEndpointID = m.meta.TUNEndpointID
 		if len(m.meta.LoadedRuleSets) > 0 {
 			st.LoadedRuleSets = append([]string(nil), m.meta.LoadedRuleSets...)
 		}
@@ -705,9 +702,9 @@ func (m *Manager) Logs(limit int) []string {
 	return append([]string(nil), m.logs[len(m.logs)-limit:]...)
 }
 
-func (m *Manager) handleExit(cmd *exec.Cmd, gen uint64, waitErr error) {
+func (m *Manager) handleExit(proc *coreProcess, gen uint64, waitErr error) {
 	m.mu.Lock()
-	if m.cmd != cmd || m.generation != gen {
+	if m.proc != proc || m.generation != gen {
 		m.mu.Unlock()
 		return
 	}
@@ -716,7 +713,7 @@ func (m *Manager) handleExit(cmd *exec.Cmd, gen uint64, waitErr error) {
 	m.running = false
 	m.ready = false
 	m.pid = 0
-	m.cmd = nil
+	m.proc = nil
 	if !wasStopping && waitErr != nil {
 		m.lastError = waitErr.Error()
 	}
@@ -778,55 +775,32 @@ func (m *Manager) tailLogLine() string {
 }
 
 // allocTwoLoopbackAddrs holds both ephemeral listeners open simultaneously before closing so
-// clashAddr and probeAddr can never receive the same port.
+// clashAddr and probeAddr can never receive the same port. Retries briefly on transient bind races.
 func allocTwoLoopbackAddrs() (string, string, error) {
-	ln1, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", "", fmt.Errorf("allocate clash port: %w", err)
-	}
-	ln2, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		ln1, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			lastErr = fmt.Errorf("allocate clash port: %w", err)
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		ln2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			_ = ln1.Close()
+			lastErr = fmt.Errorf("allocate probe port: %w", err)
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		a1 := ln1.Addr().String()
+		a2 := ln2.Addr().String()
 		_ = ln1.Close()
-		return "", "", fmt.Errorf("allocate probe port: %w", err)
+		_ = ln2.Close()
+		return a1, a2, nil
 	}
-	a1 := ln1.Addr().String()
-	a2 := ln2.Addr().String()
-	_ = ln1.Close()
-	_ = ln2.Close()
-	return a1, a2, nil
+	return "", "", lastErr
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".sb-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := io.Copy(tmp, bytes.NewReader(data)); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fileutil.WriteFileAtomic(path, data, perm)
 }

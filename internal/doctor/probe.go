@@ -12,7 +12,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -150,11 +149,12 @@ func DescribeNetError(err error) string {
 		return ""
 	}
 	var dnsErr *net.DNSError
+	if reason, ok := describePlatformNetError(err); ok {
+		return reason
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || isTimeout(err):
 		return "超时"
-	case errors.Is(err, syscall.ECONNREFUSED):
-		return "连接被拒绝（端口未在监听）"
 	case errors.Is(err, context.Canceled):
 		return "已取消"
 	case errors.As(err, &dnsErr):

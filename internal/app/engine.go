@@ -19,11 +19,12 @@ import (
 	"github.com/6667084/HS-PRX/internal/notify"
 	"github.com/6667084/HS-PRX/internal/singbox"
 	"github.com/6667084/HS-PRX/internal/stats"
+	"github.com/6667084/HS-PRX/internal/sysproxy"
 	"github.com/6667084/HS-PRX/internal/updater"
 )
 
 var (
-	Version   = "1.15.1"
+	Version   = "1.16.0"
 	BuildMode = "cli"
 )
 
@@ -34,12 +35,31 @@ const (
 )
 
 type RuntimeCapabilities struct {
-	DesktopUI           bool `json:"desktop_ui"`
-	WebDaemonSystem     bool `json:"web_daemon_system"`
-	NativeNotifications bool `json:"native_notifications"`
-	CriticalPopupDialog bool `json:"critical_popup_dialog"`
-	InAppUpgrade        bool `json:"in_app_upgrade"`
-	WebUpdateHint       bool `json:"web_update_hint"`
+	DesktopUI           bool   `json:"desktop_ui"`
+	WebDaemonSystem     bool   `json:"web_daemon_system"`
+	NativeNotifications bool   `json:"native_notifications"`
+	CriticalPopupDialog bool   `json:"critical_popup_dialog"`
+	InAppUpgrade        bool   `json:"in_app_upgrade"`
+	WebUpdateHint       bool   `json:"web_update_hint"`
+	SystemProxyTakeover bool   `json:"system_proxy_takeover"`
+	WintunTUN           bool   `json:"wintun_tun"`
+	WintunPrivileged    bool   `json:"wintun_privileged"`
+	WindowsService      bool   `json:"windows_service"`
+	RuntimeMode         string `json:"runtime_mode,omitempty"`
+	InstallType         string `json:"install_type,omitempty"`
+	Scope               string `json:"scope,omitempty"`
+}
+
+type TUNStatus struct {
+	Supported      bool   `json:"supported"`
+	Active         bool   `json:"active"`
+	Privileged     bool   `json:"privileged"`
+	NeedsElevation bool   `json:"needs_elevation,omitempty"`
+	EndpointID     string `json:"endpoint_id,omitempty"`
+	InterfaceName  string `json:"interface_name,omitempty"`
+	Address        string `json:"address,omitempty"`
+	Stack          string `json:"stack,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
 }
 
 var ErrConfigConflict = errors.New("配置已被其他客户端更新，请刷新后重试")
@@ -72,9 +92,13 @@ type StatusSnapshot struct {
 	WebAuthEnabled         bool                  `json:"web_auth_enabled,omitempty"`
 	WebUsername            string                `json:"web_username,omitempty"`
 	WebUIDisabled          bool                  `json:"web_ui_disabled,omitempty"`
-	Capabilities           RuntimeCapabilities   `json:"capabilities"`
-	Desktop                config.DesktopConfig  `json:"desktop"`
-	Core                   singbox.Status        `json:"core"`
+	Capabilities           RuntimeCapabilities      `json:"capabilities"`
+	Desktop                config.DesktopConfig     `json:"desktop"`
+	SystemProxyConfig      config.SystemProxyConfig `json:"system_proxy_config"`
+	SystemProxyStatus      sysproxy.Status          `json:"system_proxy_status"`
+	TUNConfig              config.TUNConfig         `json:"tun_config"`
+	TUNStatus              TUNStatus                `json:"tun_status"`
+	Core                   singbox.Status           `json:"core"`
 	HostNetwork            health.NetworkState   `json:"host_network"`
 	Routing                config.RoutingConfig  `json:"routing"`
 	DNS                    config.DNSConfig      `json:"dns"`
@@ -131,6 +155,7 @@ type Engine struct {
 	stats            *stats.Collector
 	notifier         *notify.Dispatcher
 	updater          *updater.Manager
+	sysProxy         *sysproxy.Manager
 	logFile          *os.File
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -189,6 +214,9 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 
 	coreMgr := singbox.NewManager(paths)
 	coreMgr.SetLogSink(logSink)
+	if runtime.GOOS == "windows" && (strings.EqualFold(BuildMode, "service") || config.IsSystemPaths(paths)) {
+		coreMgr.SetStrictSystemTrust(true)
+	}
 
 	notifier := notify.NewDispatcher()
 	notifier.SetLogSink(logSink)
@@ -207,10 +235,11 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		cfg:         cfg,
 		configRev:   initRev,
 		core:        coreMgr,
-		monitor:     monitor,
-		prober:      prober,
-		notifier:    notifier,
-		logFile:     logFile,
+		monitor:         monitor,
+		prober:          prober,
+		notifier:        notifier,
+		sysProxy:        sysproxy.NewManager(paths.RuntimeDir),
+		logFile:         logFile,
 		changeSubs:  map[chan struct{}]struct{}{},
 		trafficSubs: map[chan struct{}]struct{}{},
 		restartSubs: map[chan updater.AppResult]struct{}{},
@@ -244,11 +273,13 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		switch kind := upd.InstallKind(); {
 		case kind == updater.InstallContainer || deploy.Env == DeployEnvDocker:
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前为 Docker / 容器部署，请拉取最新镜像并重建容器完成升级", latest)
+		case kind == updater.InstallWinMachineInstaller:
+			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前为 Windows 机器级 / 系统服务安装，请以管理员身份运行新版 machine-setup.exe 或执行 hs-prx --scope system update app", latest)
 		case kind.IsPackage():
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，当前通过系统包安装，请在服务器终端执行：%s", latest, updater.PackageUpdateCommand)
 		case kind == updater.InstallPackageUnverified:
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s。%s", latest, kind.UpdateHint())
-		case deploy.Env == DeployEnvLinuxHeadless || deploy.Env == DeployEnvMacOSHeadless:
+		case deploy.Env == DeployEnvLinuxHeadless || deploy.Env == DeployEnvMacOSHeadless || deploy.Env == DeployEnvWindowsHeadless:
 			msg = fmt.Sprintf("检测到新版本 HS-PRX v%s，可在 Web「设置 → HS-PRX 应用程序」升级或执行 hs-prx update app", latest)
 		}
 		notifier.Emit(notify.Event{
@@ -348,7 +379,40 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 		}
 		eng.notifyChange()
 	})
+	upd.SetCoreApplyCallback(func(ver string) error {
+		if eng.isShuttingDown() {
+			return nil
+		}
+		if coreMgr.Status().Running {
+			if err := eng.ReloadCoreIfRunning(eng.baseContext()); err != nil {
+				return err
+			}
+		} else if eng.isDesiredRunning() {
+			if err := eng.StartCore(eng.baseContext()); err != nil {
+				return err
+			}
+		}
+		c := eng.Config()
+		notifier.Emit(notify.Event{
+			Type:     notify.TypeCoreUpdated,
+			Severity: notify.SeverityInfo,
+			Title:    "HS-PRX 内核已更新",
+			Message:  fmt.Sprintf("代理内核（sing-box）已更新至 %s", ver),
+		}, c.Alerts)
+		eng.notifyChange()
+		return nil
+	})
 	eng.updater = upd
+
+	// Recover any stale Windows system proxy left over from a prior abrupt process crash.
+	if recovered, rerr := eng.sysProxy.RecoverStale(); recovered && rerr == nil {
+		notifier.Emit(notify.Event{
+			Type:     notify.TypeSystem,
+			Severity: notify.SeverityInfo,
+			Title:    "HS-PRX 已自动清理上次残留的系统代理",
+			Message:  "检测到上次异常退出残留的 Windows 系统代理设置，已自动恢复原状以防断网。",
+		}, cfg.Alerts)
+	}
 
 	monitor.SetOnStateChange(func() {
 		hasHealthy := eng.hasHealthyNode()
@@ -373,7 +437,13 @@ func NewEngine(paths config.Paths) (*Engine, error) {
 
 func openRotatedLog(path string) *os.File {
 	if info, err := os.Stat(path); err == nil && info.Size() > maxLogSizeBytes {
-		_ = os.Rename(path, path+".1")
+		backup := path + ".1"
+		_ = os.Remove(backup)
+		if err := os.Rename(path, backup); err != nil {
+			if tf, terr := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); terr == nil {
+				return tf
+			}
+		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -625,6 +695,7 @@ func (e *Engine) Monitor() *health.Monitor     { return e.monitor }
 func (e *Engine) Updater() *updater.Manager    { return e.updater }
 func (e *Engine) Core() *singbox.Manager       { return e.core }
 func (e *Engine) Stats() *stats.Collector      { return e.stats }
+func (e *Engine) SysProxy() *sysproxy.Manager  { return e.sysProxy }
 
 func (e *Engine) Config() config.Config {
 	e.mu.RLock()
@@ -677,6 +748,9 @@ func (e *Engine) Shutdown() error {
 	e.stats.Stop()
 	e.monitor.SetPaused(true)
 	e.monitor.Stop()
+	if e.sysProxy != nil {
+		_ = e.sysProxy.Restore()
+	}
 	err := e.core.Stop()
 
 	// Clear log sinks BEFORE closing file descriptor to prevent writes to closed fd.
@@ -710,6 +784,11 @@ func (e *Engine) startCoreLocked() error {
 	defer cancel()
 
 	cfg := e.coreConfigLocked(e.Config())
+	if cfg.TUN.Enabled && runtime.GOOS == "windows" && !isProcessElevated() {
+		err := errors.New("开启 Wintun TUN 虚拟网卡模式需要管理员权限或 Windows 系统服务（LocalSystem）运行")
+		e.notifyChange()
+		return err
+	}
 	e.monitor.SetPaused(true)
 	if err := e.core.Start(opCtx, cfg, e.monitor.ActiveMap()); err != nil {
 		e.monitor.SetPaused(false)
@@ -721,12 +800,42 @@ func (e *Engine) startCoreLocked() error {
 	e.lastStartAt = time.Now()
 	e.supMu.Unlock()
 
+	e.syncSystemProxyLocked(cfg, true)
 	e.monitor.SetPaused(false)
 	e.monitor.ReconcileSelectors(opCtx)
 	// Always bind monitor lifetime strictly to long-lived Engine context (NEVER an HTTP request ctx!).
 	e.monitor.Start(baseCtx)
 	e.notifyChange()
 	return nil
+}
+
+func (e *Engine) syncSystemProxyLocked(cfg config.Config, coreRunning bool) {
+	if e.sysProxy == nil || !e.sysProxy.Supported() {
+		return
+	}
+	if !coreRunning || !cfg.SystemProxy.Enabled {
+		_ = e.sysProxy.Restore()
+		return
+	}
+	epID, addr, err := sysproxy.ResolveTargetEndpoint(cfg)
+	if err != nil {
+		e.notifier.Emit(notify.Event{
+			Type:     notify.TypeSystem,
+			Severity: notify.SeverityWarning,
+			Title:    "HS-PRX 系统代理接管未生效",
+			Message:  err.Error(),
+		}, cfg.Alerts)
+		_ = e.sysProxy.Restore()
+		return
+	}
+	if err := e.sysProxy.Apply(epID, addr, cfg.SystemProxy.Bypass); err != nil {
+		e.notifier.Emit(notify.Event{
+			Type:     notify.TypeSystem,
+			Severity: notify.SeverityWarning,
+			Title:    "HS-PRX 系统代理设置失败",
+			Message:  err.Error(),
+		}, cfg.Alerts)
+	}
 }
 
 func (e *Engine) StopCore() error {
@@ -740,6 +849,9 @@ func (e *Engine) StopCore() error {
 
 	e.monitor.SetPaused(true)
 	e.monitor.Stop()
+	if e.sysProxy != nil {
+		_ = e.sysProxy.Restore()
+	}
 	err := e.core.Stop()
 	e.notifyChange()
 	return err
@@ -893,6 +1005,7 @@ func (e *Engine) reloadCoreLocked(prep *singbox.PreparedConfig) error {
 	e.lastStartAt = time.Now()
 	e.supMu.Unlock()
 
+	e.syncSystemProxyLocked(cfg, true)
 	e.monitor.SetPaused(false)
 	e.monitor.ReconcileSelectors(opCtx)
 	e.monitor.Start(baseCtx)
@@ -947,6 +1060,14 @@ func (e *Engine) UpdateConfigSmartCheckedRev(_ context.Context, expectedRev uint
 	if err := next.Validate(); err != nil {
 		return config.Config{}, curRev, err
 	}
+	if next.TUN.Enabled && runtime.GOOS == "windows" && !isProcessElevated() {
+		return config.Config{}, curRev, errors.New("开启 Wintun TUN 虚拟网卡模式需要管理员权限或以 Windows 系统服务（LocalSystem）运行")
+	}
+	if next.SystemProxy.Enabled && e.sysProxy != nil && e.sysProxy.Supported() {
+		if _, _, err := sysproxy.ResolveTargetEndpoint(next); err != nil {
+			return config.Config{}, curRev, err
+		}
+	}
 
 	// Clear any temporary runtime DNS failover when the user explicitly changes RemoteDNS/DirectDNS,
 	// disables auto_failover, or removes the active runtime backup from the candidate list.
@@ -964,6 +1085,9 @@ func (e *Engine) UpdateConfigSmartCheckedRev(_ context.Context, expectedRev uint
 		reloadCore = shouldReload(prev, next)
 	}
 	if prevRuntimeDNS != nextRuntimeDNS || prevRuntimeDirectDNS != nextRuntimeDirectDNS {
+		reloadCore = true
+	}
+	if !tunConfigsEqual(prev.TUN, next.TUN) {
 		reloadCore = true
 	}
 
@@ -1066,15 +1190,30 @@ func (e *Engine) UpdateConfigSmartCheckedRev(_ context.Context, expectedRev uint
 			_ = e.startCoreLocked()
 		}
 	} else if !reloadCore && wasRunning {
-		// Keep listenGuard synchronized even on fingerprint-skipped reloads so newly added
-		// ports bound to absent interface IPs still enter the waiting poller.
+		// Keep listenGuard and OS system proxy synchronized even when sing-box itself didn't restart.
 		_ = e.coreConfigLocked(next)
+		e.syncSystemProxyLocked(next, true)
 		if groupStrategiesChanged(prev, next) {
 			go e.monitor.EvaluateNow(e.baseContext())
 		}
+	} else if !wasRunning {
+		e.syncSystemProxyLocked(next, false)
 	}
 	e.notifyChange()
 	return next, committedRev, nil
+}
+
+func tunConfigsEqual(a, b config.TUNConfig) bool {
+	return a.Enabled == b.Enabled &&
+		a.EndpointID == b.EndpointID &&
+		a.InterfaceName == b.InterfaceName &&
+		a.Address == b.Address &&
+		a.AddressIPv6 == b.AddressIPv6 &&
+		a.EnableIPv6 == b.EnableIPv6 &&
+		a.MTU == b.MTU &&
+		a.Stack == b.Stack &&
+		a.AutoRouteEnabled() == b.AutoRouteEnabled() &&
+		a.StrictRouteEnabled() == b.StrictRouteEnabled()
 }
 
 func groupStrategiesChanged(prev, next config.Config) bool {
@@ -1156,6 +1295,9 @@ func (e *Engine) handleCoreCrash(exitErr error) {
 	// Immediately pause health probing so missing core does not produce false "All Nodes Down" alerts.
 	e.monitor.SetPaused(true)
 	e.monitor.Stop()
+	// Immediately release Windows system proxy takeover while the core is down so user applications
+	// never hang pointing at a dead loopback port; startCoreLocked() re-applies it upon recovery.
+	_ = e.sysProxy.Restore()
 
 	if e.isShuttingDown() || !e.isDesiredRunning() {
 		return
@@ -1314,14 +1456,45 @@ func (e *Engine) Status() StatusSnapshot {
 	perm := e.notifier.NotificationPermissionCached()
 	webUIOn := cfg.API.IsWebUIEnabled()
 	deploy := DetectDeployInfo()
+	updKind := e.updater.InstallKind()
+	updMode := updKind.UpdateMode()
+	elevated := isProcessElevated()
+	coreSt := e.core.Status()
+	sysProxySt := sysproxy.Status{}
+	if e.sysProxy != nil {
+		sysProxySt = e.sysProxy.Status()
+	}
+	tunSt := TUNStatus{
+		Supported:      runtime.GOOS == "windows",
+		Active:         coreSt.Running && coreSt.TUNActive,
+		Privileged:     elevated,
+		NeedsElevation: runtime.GOOS == "windows" && !elevated,
+		EndpointID:     coreSt.TUNEndpointID,
+		InterfaceName:  cfg.TUN.InterfaceName,
+		Address:        cfg.TUN.Address,
+		Stack:          cfg.TUN.Stack,
+	}
+	if tunSt.EndpointID == "" {
+		tunSt.EndpointID = cfg.TUN.EndpointID
+	}
+	scopeName := config.ScopeUser
+	if config.IsSystemPaths(e.store.Paths()) {
+		scopeName = config.ScopeSystem
+	}
 	caps := RuntimeCapabilities{
 		DesktopUI:           BuildMode == "desktop",
 		WebDaemonSystem:     daemon.WebSystemManageable(),
 		NativeNotifications: perm.Supported,
 		CriticalPopupDialog: BuildMode == "desktop" || (runtime.GOOS == "linux" && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "")),
-		// deb/rpm and container installs are upgraded outside the app (see UpdateState.AppUpdateHint).
-		InAppUpgrade:  deploy.InAppUpgrade && e.updater.InstallKind().UpdateMode() == updater.AppUpdateModeSelf,
-		WebUpdateHint: deploy.WebUpdateHint,
+		InAppUpgrade:        deploy.InAppUpgrade && (updMode == updater.AppUpdateModeSelf || updMode == updater.AppUpdateModeInstaller),
+		WebUpdateHint:       deploy.WebUpdateHint,
+		SystemProxyTakeover: sysProxySt.Supported,
+		WintunTUN:           runtime.GOOS == "windows",
+		WintunPrivileged:    runtime.GOOS == "windows" && elevated,
+		WindowsService:      runtime.GOOS == "windows",
+		RuntimeMode:         deploy.RuntimeMode,
+		InstallType:         string(updKind),
+		Scope:               scopeName,
 	}
 
 	return StatusSnapshot{
@@ -1342,7 +1515,11 @@ func (e *Engine) Status() StatusSnapshot {
 		WebUIDisabled:          !webUIOn,
 		Capabilities:           caps,
 		Desktop:                cfg.Desktop,
-		Core:                   e.core.Status(),
+		SystemProxyConfig:      cfg.SystemProxy,
+		SystemProxyStatus:      sysProxySt,
+		TUNConfig:              cfg.TUN,
+		TUNStatus:              tunSt,
+		Core:                   coreSt,
 		HostNetwork:            hostNet,
 		Routing:                cfg.Routing,
 		DNS:                    cfg.DNS,

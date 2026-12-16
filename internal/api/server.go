@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/6667084/HS-PRX/internal/app"
 	"github.com/6667084/HS-PRX/internal/config"
 	"github.com/6667084/HS-PRX/internal/daemon"
+	"github.com/6667084/HS-PRX/internal/fileutil"
 	"github.com/6667084/HS-PRX/internal/geoip"
 	"github.com/6667084/HS-PRX/internal/health"
 	"github.com/6667084/HS-PRX/internal/notify"
@@ -68,6 +70,12 @@ type Server struct {
 	loginGuard    *loginGuard
 	lastTestAlert time.Time
 
+	// Platform-enforced local security posture (true by default on Windows, never mutable over HTTP).
+	// requireLocalAuth forces authentication for every non-/healthz request even on loopback;
+	// disableDesktopCookie prevents setting/accepting cross-port RFC 6265 cookies or ?dk= URL secrets.
+	requireLocalAuth     bool
+	disableDesktopCookie bool
+
 	// sseHeartbeatNanos is the SSE heartbeat period (atomic so tests can shorten it safely).
 	sseHeartbeatNanos atomic.Int64
 }
@@ -78,14 +86,17 @@ func NewServer(engine *app.Engine, uiFS fs.FS) *Server {
 	if engine != nil {
 		runtimeDir = strings.TrimSpace(engine.Paths().RuntimeDir)
 	}
+	winStrict := runtime.GOOS == "windows"
 	s := &Server{
-		engine:      engine,
-		uiFS:        uiFS,
-		desktopKey:  loadOrCreateDesktopKey(runtimeDir),
-		shutdownCtx: sCtx,
-		shutdownFn:  sCancel,
-		sessions:    map[string]sessionEntry{},
-		loginGuard:  newLoginGuard(time.Now),
+		engine:               engine,
+		uiFS:                 uiFS,
+		desktopKey:           loadOrCreateDesktopKey(runtimeDir),
+		shutdownCtx:          sCtx,
+		shutdownFn:           sCancel,
+		sessions:             map[string]sessionEntry{},
+		loginGuard:           newLoginGuard(time.Now),
+		requireLocalAuth:     winStrict,
+		disableDesktopCookie: winStrict,
 	}
 	s.sseHeartbeatNanos.Store(int64(15 * time.Second))
 	mux := http.NewServeMux()
@@ -161,34 +172,21 @@ func loadOrCreateDesktopKey(runtimeDir string) string {
 }
 
 func writeAtomicPrivateFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".hs-prx-rt-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fileutil.WriteFileAtomic(path, data, 0o600)
+}
+
+// SetRequireLocalAuth overrides mandatory local loopback auth (used by platform startups and tests).
+func (s *Server) SetRequireLocalAuth(v bool) {
+	s.requireLocalAuth = v
+}
+
+// SetDisableDesktopCookie disables long-lived desktop cookies and ?dk= query auth (Windows policy / tests).
+func (s *Server) SetDisableDesktopCookie(v bool) {
+	s.disableDesktopCookie = v
+}
+
+func (s *Server) authenticationRequired(apiCfg config.APIConfig) bool {
+	return s.requireLocalAuth || apiCfg.HasAuth()
 }
 
 func (s *Server) writeRuntimeListenFile() {
@@ -275,11 +273,11 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 
 		if !strings.HasPrefix(r.URL.Path, "/api/") {
 			isDesk := s.isDesktopRequest(r)
-			if isDesk && (strings.TrimSpace(r.URL.Query().Get("dk")) != "" || strings.TrimSpace(r.Header.Get(desktopHeaderName)) != "") {
+			if isDesk && !s.disableDesktopCookie && (strings.TrimSpace(r.URL.Query().Get("dk")) != "" || strings.TrimSpace(r.Header.Get(desktopHeaderName)) != "") {
 				s.setDesktopCookie(w)
 			}
 			if !isDesk && !apiCfg.IsWebUIEnabled() {
-				if apiCfg.HasAuth() && !s.isBearerTokenValid(r, apiCfg) {
+				if s.authenticationRequired(apiCfg) && !s.isBearerTokenValid(r, apiCfg) {
 					// Unauthenticated outsiders learn nothing about what runs here.
 					writeNeutralNotFound(w, r)
 					return
@@ -289,7 +287,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			}
 			// Never hand the application shell, scripts, styles, icons or any other page
 			// (including /update-guide) to visitors who have not signed in.
-			if !isDesk && apiCfg.HasAuth() && !s.isRequestAuthenticated(r, apiCfg) {
+			if !isDesk && s.authenticationRequired(apiCfg) && !s.isRequestAuthenticated(r, apiCfg) {
 				s.writeLoginPage(w, r)
 				return
 			}
@@ -332,7 +330,7 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if apiCfg.HasAuth() {
+		if s.authenticationRequired(apiCfg) {
 			if !s.isRequestAuthenticated(r, apiCfg) {
 				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
@@ -392,7 +390,7 @@ func isLoopbackRemote(remoteAddr string) bool {
 }
 
 func (s *Server) setDesktopCookie(w http.ResponseWriter) {
-	if s.desktopKey == "" {
+	if s.desktopKey == "" || s.disableDesktopCookie {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
@@ -422,7 +420,15 @@ func (s *Server) hasValidDesktopKey(r *http.Request) bool {
 		v = strings.TrimSpace(v)
 		return v != "" && subtle.ConstantTimeCompare([]byte(v), []byte(s.desktopKey)) == 1
 	}
-	if match(r.URL.Query().Get("dk")) || match(r.Header.Get(desktopHeaderName)) {
+	if match(r.Header.Get(desktopHeaderName)) {
+		return true
+	}
+	if s.disableDesktopCookie {
+		// On Windows, long-lived desktop keys are strictly injected as an exact-origin header
+		// via WebView2 WebResourceRequested; URL query and cross-port cookies are never honoured.
+		return false
+	}
+	if match(r.URL.Query().Get("dk")) {
 		return true
 	}
 	for _, name := range []string{desktopCookieName, legacyDesktopCookieName} {
@@ -660,6 +666,15 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/desktop", s.handlePutDesktop)
 	mux.HandleFunc("POST /api/desktop/power-network", s.handleDesktopPowerNetwork)
 
+	mux.HandleFunc("GET /api/sysproxy", s.handleGetSystemProxy)
+	mux.HandleFunc("PUT /api/sysproxy", s.handlePutSystemProxy)
+	mux.HandleFunc("PATCH /api/sysproxy", s.handlePutSystemProxy)
+	mux.HandleFunc("POST /api/sysproxy/restore", s.handleRestoreSystemProxy)
+
+	mux.HandleFunc("GET /api/tun", s.handleGetTUN)
+	mux.HandleFunc("PUT /api/tun", s.handlePutTUN)
+	mux.HandleFunc("PATCH /api/tun", s.handlePutTUN)
+
 	mux.HandleFunc("GET /api/geo/countries", s.handleListCountries)
 
 	mux.HandleFunc("GET /api/groups", s.handleListGroups)
@@ -732,6 +747,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/daemon/status", s.handleDaemonStatus)
 	mux.HandleFunc("POST /api/daemon/install", s.handleDaemonInstall)
 	mux.HandleFunc("POST /api/daemon/uninstall", s.handleDaemonUninstall)
+	mux.HandleFunc("POST /api/daemon/migrate-to-service", s.handleDaemonMigrateToService)
 
 	mux.HandleFunc("POST /api/core/start", s.handleCoreStart)
 	mux.HandleFunc("POST /api/core/stop", s.handleCoreStop)
@@ -758,10 +774,11 @@ func (s *Server) statusWithListen() app.StatusSnapshot {
 func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 	apiCfg := s.engine.Config().API
 	isDesk := s.isDesktopRequest(r)
-	if isDesk && (strings.TrimSpace(r.URL.Query().Get("dk")) != "" || strings.TrimSpace(r.Header.Get(desktopHeaderName)) != "") {
+	if isDesk && !s.disableDesktopCookie && (strings.TrimSpace(r.URL.Query().Get("dk")) != "" || strings.TrimSpace(r.Header.Get(desktopHeaderName)) != "") {
 		s.setDesktopCookie(w)
 	}
-	authed := !apiCfg.HasAuth() || s.isRequestAuthenticated(r, apiCfg)
+	authReq := s.authenticationRequired(apiCfg)
+	authed := !authReq || s.isRequestAuthenticated(r, apiCfg)
 	if !authed {
 		// Visitors who have not signed in learn only that sign-in is required: no username,
 		// deployment environment, token flag or desktop hint.
@@ -777,7 +794,7 @@ func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	deploy := app.DetectDeployInfo()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"auth_required":     apiCfg.HasAuth(),
+		"auth_required":     authReq,
 		"web_ui_enabled":    apiCfg.IsWebUIEnabled(),
 		"web_auth_enabled":  apiCfg.HasWebCredentials(),
 		"token_protected":   strings.TrimSpace(apiCfg.Token) != "",
@@ -799,6 +816,10 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !apiCfg.HasAuth() {
+		if s.requireLocalAuth {
+			writeError(w, http.StatusForbidden, "尚未配置 Web 登录账号密码或 API 令牌，请先在桌面端设置或执行 hs-prx web enable")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
 		return
 	}
@@ -970,6 +991,9 @@ func (s *Server) handlePutWeb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, err := s.engine.UpdateConfig(r.Context(), func(c *config.Config) error {
+		if req.Enabled && s.requireLocalAuth && !c.API.HasAuth() {
+			return errors.New("开启外部 Web 管理界面前必须先设置登录账号密码或 API 令牌（请使用 hs-prx web enable 或在桌面端设置密码）")
+		}
 		c.API.SetWebUIEnabled(req.Enabled)
 		return nil
 	}, false)
@@ -3275,8 +3299,9 @@ func (s *Server) handleDaemonStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDaemonInstall(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Mode   string `json:"mode"`
-		System *bool  `json:"system,omitempty"`
+		Mode      string `json:"mode"`
+		System    *bool  `json:"system,omitempty"`
+		EnableTUN bool   `json:"enable_tun,omitempty"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSON(r, &req); err != nil {
@@ -3309,8 +3334,9 @@ func (s *Server) handleDaemonInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, err := daemon.InstallPrivileged(exe, s.engine.Paths(), daemon.InstallOptions{
-		Mode:   mode,
-		System: useSystem,
+		Mode:      mode,
+		System:    useSystem,
+		EnableTUN: req.EnableTUN,
 	})
 	if err != nil {
 		code := http.StatusInternalServerError
@@ -3344,6 +3370,57 @@ func (s *Server) handleDaemonUninstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleDaemonMigrateToService(w http.ResponseWriter, r *http.Request) {
+	if runtime.GOOS != "windows" {
+		writeError(w, http.StatusBadRequest, "仅 Windows 支持一键迁移为 Windows 系统服务")
+		return
+	}
+	isWebBrowser := !s.isDesktopRequest(r) && !s.isBearerTokenValid(r, s.engine.Config().API)
+	if isWebBrowser && !daemon.WebSystemManageable() {
+		writeError(w, http.StatusBadRequest, "请在 Windows 桌面客户端或本机管理员终端执行系统服务迁移")
+		return
+	}
+	var req struct {
+		EnableTUN bool `json:"enable_tun"`
+		DryRun    bool `json:"dry_run"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	paths := s.engine.Paths()
+	rep, err := daemon.MigrateWindowsToService(exe, daemon.WindowsMigrateOptions{
+		FromConfigDir: paths.ConfigDir,
+		FromDataDir:   paths.DataDir,
+		EnableTUN:     req.EnableTUN,
+		DryRun:        req.DryRun,
+	})
+	if err != nil {
+		if rep.NeedsMachineInstaller {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":                   rep.Message,
+				"needs_machine_installer": true,
+				"result":                  rep,
+			})
+			return
+		}
+		code := http.StatusInternalServerError
+		if errors.Is(err, daemon.ErrAuthCanceled) {
+			code = http.StatusBadRequest
+		}
+		writeError(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) handleCoreStart(w http.ResponseWriter, r *http.Request) {
@@ -3538,7 +3615,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 // Desktop clients and valid Bearer tokens keep passing; browser sessions stop once revoked.
 func (s *Server) streamStillAuthorized(r *http.Request) bool {
 	apiCfg := s.engine.Config().API
-	if !apiCfg.HasAuth() {
+	if !s.authenticationRequired(apiCfg) {
 		// Credential-free mode is only acceptable for direct local access.
 		return !hasForwardHeaders(r) && !apiCfg.IsPublicHost(requestHostname(r.Host))
 	}

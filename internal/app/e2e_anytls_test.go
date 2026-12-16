@@ -24,7 +24,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -224,15 +223,12 @@ func startRealAnyTLSServer(t *testing.T, singboxBin, dir, name, password, certPa
 	}
 
 	cmd := exec.Command(singboxBin, "run", "-c", cfgFile)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	configureTestCoreCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start AnyTLS server %s: %v", name, err)
 	}
 	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = syscall.Kill(cmd.Process.Pid, syscall.SIGTERM)
-			_, _ = cmd.Process.Wait()
-		}
+		stopTestCoreCmd(cmd)
 	})
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)

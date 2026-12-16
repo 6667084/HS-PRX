@@ -53,10 +53,17 @@ func SystemPaths() Paths {
 	return PathsFromDirs(SystemConfigDir, SystemDataDir)
 }
 
+// Scope identifiers for explicit CLI/service directory selection.
+const (
+	ScopeAuto   = ""
+	ScopeUser   = "user"
+	ScopeSystem = "system"
+)
+
 // IsSystemPaths reports whether p is the fixed system-wide layout.
 func IsSystemPaths(p Paths) bool {
-	return filepath.Clean(p.ConfigDir) == filepath.Clean(SystemConfigDir) &&
-		filepath.Clean(p.DataDir) == filepath.Clean(SystemDataDir)
+	return sameCleanPath(p.ConfigDir, SystemConfigDir) &&
+		sameCleanPath(p.DataDir, SystemDataDir)
 }
 
 // HasPathEnvOverride reports whether HS_PRX_CONFIG_DIR or HS_PRX_DATA_DIR is set.
@@ -124,20 +131,56 @@ func systemDirsActive(home string) bool {
 	return !fileExists(homePaths(home).ConfigFile)
 }
 
-// ResolvePaths resolves the config/data layout. Precedence:
-//  1. HS_PRX_CONFIG_DIR / HS_PRX_DATA_DIR (when both are set no home directory is needed at all,
-//     so containers without a passwd entry work);
-//  2. the system-wide layout for root on Linux (see systemDirsActive);
-//  3. the per-user home layout ($HOME, falling back to the passwd database).
+// ResolvePaths resolves the config/data layout using default scope rules.
 func ResolvePaths() (Paths, error) {
+	return ResolvePathsForScope(ScopeAuto)
+}
+
+// ResolvePathsForScope resolves the config/data layout with an optional explicit scope ("user" or "system").
+// Precedence:
+//  1. HS_PRX_CONFIG_DIR / HS_PRX_DATA_DIR (when both are set no home directory is needed at all,
+//     so containers and isolated tests always stay strictly isolated);
+//  2. explicit scope == "system" -> fixed system-wide layout (/etc/hs-prx on Linux, %ProgramData%\HS-PRX on Windows);
+//  3. on Linux root with ScopeAuto -> system-wide layout if active (see systemDirsActive);
+//  4. on Windows -> per-user LocalAppData (or explicit portable marker directory);
+//  5. on Unix -> per-user home layout ($HOME, falling back to the passwd database).
+func ResolvePathsForScope(scope string) (Paths, error) {
+	scope = strings.ToLower(strings.TrimSpace(scope))
 	cfgDir := strings.TrimSpace(os.Getenv("HS_PRX_CONFIG_DIR"))
 	dataDir := strings.TrimSpace(os.Getenv("HS_PRX_DATA_DIR"))
 	if cfgDir != "" && dataDir != "" {
 		return PathsFromDirs(cfgDir, dataDir), nil
 	}
 
+	if scope == ScopeSystem {
+		sys := SystemPaths()
+		if cfgDir == "" {
+			cfgDir = sys.ConfigDir
+		}
+		if dataDir == "" {
+			dataDir = sys.DataDir
+		}
+		return PathsFromDirs(cfgDir, dataDir), nil
+	}
+
+	if pathsGOOS == "windows" {
+		up, ok, err := resolvePlatformUserPaths()
+		if err != nil {
+			return Paths{}, err
+		}
+		if ok {
+			if cfgDir == "" {
+				cfgDir = up.ConfigDir
+			}
+			if dataDir == "" {
+				dataDir = up.DataDir
+			}
+			return PathsFromDirs(cfgDir, dataDir), nil
+		}
+	}
+
 	home, homeErr := resolveHomeDir()
-	if cfgDir == "" && dataDir == "" && systemDirsActive(home) {
+	if scope != ScopeUser && cfgDir == "" && dataDir == "" && systemDirsActive(home) {
 		return SystemPaths(), nil
 	}
 	if homeErr != nil {

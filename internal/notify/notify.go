@@ -181,6 +181,12 @@ func defaultPlatformPermission() PermissionInfo {
 			Supported: false,
 			Message:   "当前以命令行无头模式运行；请通过 HS-PRX.app 桌面应用启动以启用 macOS 原生系统通知权限",
 		}
+	case "windows":
+		return PermissionInfo{
+			Status:    PermUnsupported,
+			Supported: false,
+			Message:   "当前以命令行或系统服务模式运行；请通过 HS-PRX 桌面版启用 Windows 通知中心提醒（受系统勿扰与通知策略控制）",
+		}
 	default:
 		return PermissionInfo{
 			Status:    PermUnsupported,

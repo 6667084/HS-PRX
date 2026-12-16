@@ -43,6 +43,10 @@ func startIsolatedWebPromptServer(t *testing.T, webUIEnabled bool) (*app.Engine,
 	t.Cleanup(func() { _ = eng.Shutdown() })
 
 	srv := NewServer(eng, ui.FS())
+	// These tests exercise the Unix prompt/cookie matrix across simulated HS_PRX_DEPLOY_ENV values
+	// (Windows mandatory local auth & header-only desktop key enforcement are verified in local_auth_test.go).
+	srv.requireLocalAuth = false
+	srv.disableDesktopCookie = false
 	addr, err := srv.Start("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/6667084/HS-PRX/internal/config"
@@ -45,6 +46,9 @@ func TestCompareVersions(t *testing.T) {
 }
 
 func TestResolveBinaryPriorityAndVersionComparison(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX #!/bin/sh stub sing-box binaries; Windows core selection is tested in tun_selection_test.go")
+	}
 	root := t.TempDir()
 	bundledDir := filepath.Join(root, "bundled")
 	binDir := filepath.Join(root, "data", "bin")

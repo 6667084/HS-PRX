@@ -211,9 +211,13 @@ func TestHostAndOriginPolicyForPublicHosts(t *testing.T) {
 func TestReverseProxyWithoutCredentialsIsRefused(t *testing.T) {
 	e := newAuthEnv(t, withPublicHost)
 
-	// Plain local use without any credentials keeps working (default desktop/CLI shape).
-	if rec := e.do(http.MethodGet, e.host, "/api/status", ""); rec.Code != http.StatusOK {
-		t.Fatalf("local unauthenticated API must keep working: %d", rec.Code)
+	// Plain local use without any credentials keeps working on Unix; on Windows mandatory local auth enforces 401.
+	wantLocalCode := http.StatusOK
+	if e.srv.requireLocalAuth {
+		wantLocalCode = http.StatusUnauthorized
+	}
+	if rec := e.do(http.MethodGet, e.host, "/api/status", ""); rec.Code != wantLocalCode {
+		t.Fatalf("local unauthenticated API: got %d, want %d", rec.Code, wantLocalCode)
 	}
 	cases := []struct {
 		name string
@@ -302,7 +306,11 @@ func TestForwardedHeaderTrust(t *testing.T) {
 	legacy := mk(tLoopPeer, nil)
 	legacy.Host = e.host
 	legacy.AddCookie(&http.Cookie{Name: legacyDesktopCookieName, Value: dk})
-	if !e.srv.isDesktopRequest(legacy) {
+	if e.srv.disableDesktopCookie {
+		if e.srv.isDesktopRequest(legacy) {
+			t.Fatal("legacy desktop cookie must be rejected when disableDesktopCookie is enabled")
+		}
+	} else if !e.srv.isDesktopRequest(legacy) {
 		t.Fatal("legacy desktop cookie from a direct loopback client must keep working")
 	}
 
@@ -586,11 +594,20 @@ func TestUnauthenticatedVisitorsLearnNothing(t *testing.T) {
 			dc = c
 		}
 	}
-	if desktopCookieName != "dk" || dc == nil || !dc.HttpOnly {
-		t.Fatalf("desktop cookie must be the neutral HttpOnly dk cookie: %+v", dc)
-	}
-	if rec := e.do(http.MethodGet, e.host, "/app.js", "", cookie(dc)); rec.Code != http.StatusOK || strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
-		t.Fatalf("desktop cookie must unlock static assets: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	if e.srv.disableDesktopCookie {
+		if dc != nil {
+			t.Fatalf("desktop cookie must NOT be issued when disableDesktopCookie is enabled: %+v", dc)
+		}
+		if rec := e.do(http.MethodGet, e.host, "/app.js", "", header(desktopHeaderName, e.srv.DesktopKey())); rec.Code != http.StatusOK || strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+			t.Fatalf("desktop header must unlock static assets: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+		}
+	} else {
+		if desktopCookieName != "dk" || dc == nil || !dc.HttpOnly {
+			t.Fatalf("desktop cookie must be the neutral HttpOnly dk cookie: %+v", dc)
+		}
+		if rec := e.do(http.MethodGet, e.host, "/app.js", "", cookie(dc)); rec.Code != http.StatusOK || strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+			t.Fatalf("desktop cookie must unlock static assets: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+		}
 	}
 
 	// Web UI switched off: anonymous visitors get a neutral 404, not the product prompt.

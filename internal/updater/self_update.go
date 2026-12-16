@@ -203,6 +203,9 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 	// an unprivileged/in-app path. Windows user installer and portable ZIP run via the external
 	// staged Windows update coordinator.
 	kind := m.InstallKind()
+	if kind == InstallPackageUnverified || kind == InstallContainer || kind.IsPackage() {
+		return AppResult{}, &AppUpdateUnsupportedError{Kind: kind}
+	}
 	if runtime.GOOS == "windows" {
 		return m.updateAppWindows(ctx, kind)
 	}

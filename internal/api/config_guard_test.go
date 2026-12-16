@@ -43,6 +43,7 @@ func sendGuardJSON(server *Server, method, route, body string) *httptest.Respons
 	req := httptest.NewRequest(method, "http://localhost"+route, strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:0"
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(desktopHeaderName, server.DesktopKey())
 	rec := httptest.NewRecorder()
 	server.http.Handler.ServeHTTP(rec, req)
 	return rec
@@ -185,7 +186,12 @@ func TestEventStreamAlertCarriesCurrentAlertSwitches(t *testing.T) {
 	server, _ := newGuardAPIServer(t, cfg)
 	ts := httptest.NewServer(server.http.Handler)
 	defer ts.Close()
-	resp, err := http.Get(ts.URL + "/api/events?stream=1")
+	sseReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/events?stream=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseReq.Header.Set(desktopHeaderName, server.DesktopKey())
+	resp, err := http.DefaultClient.Do(sseReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +321,8 @@ func TestPutAlertsPartialNotifyEventsAndMutedSSE(t *testing.T) {
 	}
 
 	// External Web request (no desktop key, no bearer token) must NOT be able to mute host notify_events.
+	// Allow unauthenticated loopback Web request here to test the non-desktop filter across platforms.
+	server.requireLocalAuth = false
 	extReq, err := http.NewRequest(http.MethodPut, ts.URL+"/api/alerts", strings.NewReader(`{"desktop_notify":false,"critical_popup":false,"notify_events":{"all_down":false},"webhook_url":"https://hooks.example.com/web"}`))
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +435,12 @@ func TestPatchEndpointsRevisionConflictDNSHostsAndIncrementalSSE(t *testing.T) {
 	server.sseHeartbeatNanos.Store(int64(40 * time.Millisecond))
 	ts := httptest.NewServer(server.http.Handler)
 	defer ts.Close()
-	resp, err := http.Get(ts.URL + "/api/events?stream=1")
+	sseReq, err := http.NewRequest(http.MethodGet, ts.URL+"/api/events?stream=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseReq.Header.Set(desktopHeaderName, server.DesktopKey())
+	resp, err := http.DefaultClient.Do(sseReq)
 	if err != nil {
 		t.Fatal(err)
 	}

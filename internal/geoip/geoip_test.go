@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -106,7 +107,7 @@ func TestCachePersistenceAndInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cache file missing: %v", err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected 0600 permissions, got %o", fi.Mode().Perm())
 	}
 

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -213,8 +214,10 @@ func TestStoreLoadMigratesPlaintextPassword(t *testing.T) {
 	if !strings.Contains(string(disk), `"web_password_hash"`) {
 		t.Fatalf("hash must be persisted:\n%s", disk)
 	}
-	if st, _ := os.Stat(paths.ConfigFile); st.Mode().Perm() != 0o600 {
-		t.Fatalf("migrated config must stay 0600, got %v", st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if st, _ := os.Stat(paths.ConfigFile); st.Mode().Perm() != 0o600 {
+			t.Fatalf("migrated config must stay 0600, got %v", st.Mode().Perm())
+		}
 	}
 
 	again, err := store.Load()
@@ -231,6 +234,9 @@ func TestStoreLoadMigratesPlaintextPassword(t *testing.T) {
 }
 
 func TestStoreLoadMigrationFailureKeepsOriginal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows directories ignore POSIX os.Chmod(0o500) read-only mode bits")
+	}
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}

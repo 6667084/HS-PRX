@@ -161,7 +161,7 @@ func detectInstallKind() (InstallKind, string) {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
 		exe = resolved
 	}
-	if filepath.Clean(exe) != PackagedExecutable {
+	if filepath.ToSlash(filepath.Clean(exe)) != PackagedExecutable {
 		return InstallSelf, ""
 	}
 	// /usr/bin is the package location: only a query that positively answers "not owned" (or a

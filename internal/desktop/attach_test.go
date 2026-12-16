@@ -130,7 +130,9 @@ func TestWatchAttachedDaemonReconnectsToReResolvedAddress(t *testing.T) {
 	const liveKey = "live-desktop-key-placeholder-000000"
 	var gotKey atomic.Value
 	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if c, err := r.Cookie("hs_prx_desktop"); err == nil {
+		if k := r.Header.Get("X-HS-PRX-Desktop-Key"); k != "" {
+			gotKey.Store(k)
+		} else if c, err := r.Cookie("hs_prx_desktop"); err == nil {
 			gotKey.Store(c.Value)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")

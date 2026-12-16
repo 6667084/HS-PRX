@@ -656,6 +656,7 @@ func TestNodeCountryGroupsDragReorderAndEndpointGroupBinding(t *testing.T) {
 		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		req.Header.Set(desktopHeaderName, srv.DesktopKey())
 		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -811,9 +812,9 @@ func TestWebUIToggleAndDesktopKeyIsolation(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected external GET / to return 404 by default on darwin, got %d", resp.StatusCode)
+			t.Fatalf("expected external GET / to return 404 by default on %s, got %d", runtime.GOOS, resp.StatusCode)
 		}
 	} else {
 		if resp.StatusCode != http.StatusOK {
@@ -829,21 +830,36 @@ func TestWebUIToggleAndDesktopKeyIsolation(t *testing.T) {
 	var spoofInfo map[string]any
 	_ = json.NewDecoder(spoofResp.Body).Decode(&spoofInfo)
 	spoofResp.Body.Close()
-	if spoofInfo["client_is_desktop"] != false {
-		t.Fatalf("expected spoofed ?desktop=1 to report client_is_desktop=false, got %+v", spoofInfo)
+	if spoofInfo["client_is_desktop"] == true {
+		t.Fatalf("expected spoofed ?desktop=1 not to report client_is_desktop=true, got %+v", spoofInfo)
 	}
 
-	// Native desktop client with valid dk query gets 200 + HttpOnly hs_prx_desktop cookie even when Web UI is OFF.
+	// Exercise the desktop toggle flow: on Windows header-only mode is enforced (no ?dk= or cookie);
+	// temporarily allow toggling Web UI without credentials so this test covers the on/off matrix.
+	srv.requireLocalAuth = false
 	deskJar, _ := cookiejar.New(nil)
 	deskClient := &http.Client{Timeout: 5 * time.Second, Jar: deskJar}
-	deskResp, err := deskClient.Get(base + "/?desktop=1&dk=" + srv.DesktopKey())
-	if err != nil {
-		t.Fatal(err)
-	}
-	deskBody, _ := io.ReadAll(deskResp.Body)
-	deskResp.Body.Close()
-	if deskResp.StatusCode != http.StatusOK || !strings.Contains(string(deskBody), "HS-PRX") {
-		t.Fatalf("expected desktop GET /?desktop=1&dk=... to return 200, got %d", deskResp.StatusCode)
+	if srv.disableDesktopCookie {
+		deskClient.Transport = &desktopKeyTestTransport{base: http.DefaultTransport, key: srv.DesktopKey()}
+		deskResp, err := deskClient.Get(base + "/?desktop=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		deskBody, _ := io.ReadAll(deskResp.Body)
+		deskResp.Body.Close()
+		if deskResp.StatusCode != http.StatusOK || !strings.Contains(string(deskBody), "HS-PRX") {
+			t.Fatalf("expected desktop GET /?desktop=1 with header key to return 200, got %d", deskResp.StatusCode)
+		}
+	} else {
+		deskResp, err := deskClient.Get(base + "/?desktop=1&dk=" + srv.DesktopKey())
+		if err != nil {
+			t.Fatal(err)
+		}
+		deskBody, _ := io.ReadAll(deskResp.Body)
+		deskResp.Body.Close()
+		if deskResp.StatusCode != http.StatusOK || !strings.Contains(string(deskBody), "HS-PRX") {
+			t.Fatalf("expected desktop GET /?desktop=1&dk=... to return 200, got %d", deskResp.StatusCode)
+		}
 	}
 
 	// Subsequent subresource & API requests from desktop WebView succeed via hs_prx_desktop cookie without dk in URL.
@@ -1055,10 +1071,19 @@ func TestCodexAuditSecurityAndPersistenceFixes(t *testing.T) {
 	// 5. Turning Web UI OFF invalidates existing Web session AND blocks fresh /api/auth/login (403)!
 	deskJar, _ := cookiejar.New(nil)
 	deskClient := &http.Client{Timeout: 5 * time.Second, Jar: deskJar}
-	rInitDesk := doReq(deskClient, http.MethodGet, "/?desktop=1&dk="+srv.DesktopKey(), "")
-	rInitDesk.Body.Close()
-	if rInitDesk.StatusCode != http.StatusOK {
-		t.Fatalf("desktop init failed: %d", rInitDesk.StatusCode)
+	if srv.disableDesktopCookie {
+		deskClient.Transport = &desktopKeyTestTransport{base: http.DefaultTransport, key: srv.DesktopKey()}
+		rInitDesk := doReq(deskClient, http.MethodGet, "/?desktop=1", "")
+		rInitDesk.Body.Close()
+		if rInitDesk.StatusCode != http.StatusOK {
+			t.Fatalf("desktop init failed: %d", rInitDesk.StatusCode)
+		}
+	} else {
+		rInitDesk := doReq(deskClient, http.MethodGet, "/?desktop=1&dk="+srv.DesktopKey(), "")
+		rInitDesk.Body.Close()
+		if rInitDesk.StatusCode != http.StatusOK {
+			t.Fatalf("desktop init failed: %d", rInitDesk.StatusCode)
+		}
 	}
 
 	// Desktop client can report OS sleep/wake/network-offline events and set TW country cleanly.
@@ -1120,9 +1145,13 @@ func TestCodexAuditSecurityAndPersistenceFixes(t *testing.T) {
 	}
 	defer srv2.Shutdown(context.Background())
 
-	// Send previous desktop cookie to new server instance while Web UI is OFF -> must succeed!
+	// Send previous desktop credential to new server instance while Web UI is OFF -> must succeed!
 	req2, _ := http.NewRequest(http.MethodGet, "http://"+addr2+"/", nil)
-	req2.AddCookie(&http.Cookie{Name: desktopCookieName, Value: firstKey})
+	if srv2.disableDesktopCookie {
+		req2.Header.Set(desktopHeaderName, firstKey)
+	} else {
+		req2.AddCookie(&http.Cookie{Name: desktopCookieName, Value: firstKey})
+	}
 	resp2, err := (&http.Client{Timeout: 5 * time.Second}).Do(req2)
 	if err != nil {
 		t.Fatal(err)
@@ -1558,4 +1587,15 @@ func TestAPIDesktopPopoverCustomizationAndPartialUpdate(t *testing.T) {
 	if len(got2.PopoverHidden) != 1 || got2.PopoverHidden[0] != "flow" {
 		t.Fatalf("partial PUT clobbered popover_hidden: %v", got2.PopoverHidden)
 	}
+}
+
+type desktopKeyTestTransport struct {
+	base http.RoundTripper
+	key  string
+}
+
+func (t *desktopKeyTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set(desktopHeaderName, t.key)
+	return t.base.RoundTrip(clone)
 }

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -102,8 +103,10 @@ func TestCommitRuleFilesRollsBackWhenARenameFails(t *testing.T) {
 	if got, _ := os.ReadFile(existing); string(got) != "old-a" {
 		t.Fatalf("a.srs not restored: %q", got)
 	}
-	if info, _ := os.Stat(existing); info == nil || info.Mode().Perm() != 0o640 {
-		t.Fatalf("a.srs permissions not restored: %v", info)
+	if runtime.GOOS != "windows" {
+		if info, _ := os.Stat(existing); info == nil || info.Mode().Perm() != 0o640 {
+			t.Fatalf("a.srs permissions not restored: %v", info)
+		}
 	}
 	if _, statErr := os.Stat(created); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("b.srs did not exist before and must be removed again (stat err %v)", statErr)
@@ -184,8 +187,10 @@ func TestCommitRuleFilesRollsBackWithoutWritingWhenDiskIsFull(t *testing.T) {
 		if got, _ := os.ReadFile(a); string(got) != "old-a" {
 			t.Fatalf("link=%v: a.srs not restored: %q", linkWorks, got)
 		}
-		if info, _ := os.Stat(a); info == nil || info.Mode().Perm() != 0o640 {
-			t.Fatalf("link=%v: a.srs permissions not restored: %v", linkWorks, info)
+		if runtime.GOOS != "windows" {
+			if info, _ := os.Stat(a); info == nil || info.Mode().Perm() != 0o640 {
+				t.Fatalf("link=%v: a.srs permissions not restored: %v", linkWorks, info)
+			}
 		}
 		if got, _ := os.ReadFile(b); string(got) != "old-b" {
 			t.Fatalf("link=%v: b.srs changed: %q", linkWorks, got)

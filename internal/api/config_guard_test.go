@@ -415,6 +415,7 @@ func TestPatchEndpointsRevisionConflictDNSHostsAndIncrementalSSE(t *testing.T) {
 		reqBadRev.RemoteAddr = "127.0.0.1:0"
 		reqBadRev.Header.Set("Content-Type", "application/json")
 		reqBadRev.Header.Set("If-Match", badRev)
+		reqBadRev.Header.Set(desktopHeaderName, server.DesktopKey())
 		recBadRev := httptest.NewRecorder()
 		server.http.Handler.ServeHTTP(recBadRev, reqBadRev)
 		if recBadRev.Code != http.StatusBadRequest {

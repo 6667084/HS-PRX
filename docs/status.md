@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-16**（v1.16.0 开发就绪、待确认推送发版：Windows 全形态 V1 + V2、系统代理自动接管与 Wintun TUN 模式、Codex 交叉评审 13 项全量修复）。
+> **最后更新：2026-12-16**（**v1.16.0 已正式发布**：Windows 全形态 V1 + V2、系统代理自动接管与 Wintun TUN 模式、Ed25519 签名验签、全平台 5 路 CI 与 7 路 Release 全部通过）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,11 +9,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.15.1 · 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合与界面精修**（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.1>（**v1.16.0 代码已完成待用户确认推送发版**） |
+| 最新发布 | **v1.16.0 · Windows 全形态支持、系统代理自动接管与 Wintun TUN 模式**（2026-12-16）：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.0> |
 | 代码中的版本号 | `Makefile` `VERSION ?= 1.16.0`，`internal/app/engine.go` `Version = "1.16.0"` |
-| 最近一次 CI / Release | 线上最新为 v1.15.1：CI（运行 `49544359955`）与 Release 工作流（运行 `49545101395`）全部成功；v1.16.0 新增 Windows `amd64`/`arm64` CI 与发布任务，待推送 `main` 与打标 `v1.16.0` 触发 |
-| Release 附件 | v1.16.0 起计划新增 Windows 8 个附件：Per-User `setup.exe` ×2、Machine `machine-setup.exe` ×2、便携 `.zip` ×2、无头 `-headless.zip` ×2（以及配置密钥后的 `SHA256SUMS.txt.sig`），连同原有 macOS / Linux / 容器 23 个附件统一写入 `SHA256SUMS.txt` |
-| 容器镜像 | 线上最新 `ghcr.io/6667084/hs-prx:1.15.1`；代码 `compose*.yml` 已递增至 `1.16.0` |
+| 最近一次 CI / Release | CI（运行 `49828620672`：`test-linux`、`test-macos`、`container`、`test-windows`、`test-windows-arm64` 5/5 全部通过）与 Release 工作流（运行 `49830042118`：macOS / Linux / Windows `amd64`+`arm64` / 容器 7/7 全部通过）；为规避 GitHub `macos-latest`（arm64）池拥堵，macOS 任务已切至 `macos-15-intel` 标准运行器 |
+| Release 附件 | 32 个附件：macOS 6 + Linux 12 + Windows 8（Per-User `setup.exe` ×2、Machine `machine-setup.exe` ×2、便携 `.zip` ×2、无头 `-headless.zip` ×2）+ 容器离线镜像 2 + `compose*.yml` 2 + `SHA256SUMS.txt` + Ed25519 签名 `SHA256SUMS.txt.sig`；全部下载后 30/30 `shasum -a 256 -c` 校验通过、Ed25519 验签通过 |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.16.0` 与 `latest`（amd64 / arm64 多架构）；离线包 `hs-prx-image_1.16.0_linux_arm64.tar.gz` 已 `docker load` 验证 |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` / `hs-prx-core.exe` 分发；容器内使用官方静态 musl 版；Windows 桌面额外内置对应架构 `WebView2Loader.dll`（1.0.4402.50，BSD-3） |
 | 开放议题 | 无（`gh issue list`） |
 
@@ -21,11 +21,23 @@
 
 | 方式 | 交付物 | 入口文档 | 验证情况（1.11.0 起，1.12.0 补充） |
 |---|---|---|---|
-| 桌面版 | macOS `.dmg` / `.pkg`；Linux `hs-prx-desktop` deb / rpm；Windows `HS-PRX-*-setup.exe` / `machine-setup.exe` / `.zip` | [install.md](install.md)、[desktop.md](desktop.md)、[user-guide.md](user-guide.md) | macOS 与 Linux 见下方记录；Windows 已完成本机全量单测、LLVM-MinGW `amd64`/`arm64` 双架构桌面/无头交叉构建与压缩包校验，**真实 Windows GUI / Inno Setup / Wintun / SCM 行为待 CI 与 Windows 实机验证** |
-| 纯终端 | Linux `hs-prx` deb / rpm；`scripts/install.sh`；Windows `-headless.zip` & `scripts/install.ps1` | [server.md](server.md)、[install.md](install.md) | Debian 13 + systemd 容器实测通过；Windows 无头交叉构建通过，待 Windows CI 验证 |
+| 桌面版 | macOS `.dmg` / `.pkg`；Linux `hs-prx-desktop` deb / rpm；Windows `HS-PRX-*-setup.exe` / `machine-setup.exe` / `.zip` | [install.md](install.md)、[desktop.md](desktop.md)、[user-guide.md](user-guide.md) | macOS 与 Linux 见下方记录；Windows 已在 GitHub Actions `windows-latest`（`amd64`，`-race` + `-tags desktop` + Inno Setup 打包 + 隔离 CLI 冒烟）与 `windows-11-arm`（`arm64`，`-tags desktop` + Inno Setup 打包）全部实测通过，**真实 Windows 交互桌面 GUI / Wintun 驱动 / SCM 服务行为待 Windows 实机复测** |
+| 纯终端 | Linux `hs-prx` deb / rpm；`scripts/install.sh`；Windows `-headless.zip` & `scripts/install.ps1` | [server.md](server.md)、[install.md](install.md) | Debian 13 + systemd 容器实测通过；Windows `amd64`/`arm64` 无头构建与隔离 CLI 冒烟已在 Windows CI 通过，`install.ps1` 待 Windows 实机复测 |
 | Docker 容器 | `ghcr.io/6667084/hs-prx`、`compose.yml`（host 网络）、`compose.bridge.yml` | [server.md](server.md) 第二、四、七、八节 | 在 Docker-in-Docker 里原样运行 `compose.yml`：加固参数、健康检查、`docker exec` 命令行、重建后配置保留、deb → 容器迁移均通过 |
 
 ## 三、验证覆盖
+
+### 已验证（1.16.0）
+
+- 全平台 5 路 CI（运行 `49828620672`）：
+  - `test-windows`（`windows-latest`，`amd64`）：`go vet`（双标签）、`go test -race -v ./...`、`CC=x86_64-w64-mingw32-gcc go test -race -tags desktop ./internal/desktop/...`、Inno Setup 6（`ISCC.exe`）打包 `HS-PRX-1.16.0-windows-amd64-{setup,machine-setup}.exe` 与双 `.zip`、隔离目录 `hs-prx.exe` CLI 冒烟测试全部通过；
+  - `test-windows-arm64`（`windows-11-arm`，`arm64`）：原生 ARM64 `go vet`（双标签）、`go test ./...`、`go test -tags desktop ./internal/desktop/...` 与 `build-windows.sh` 全部通过；
+  - `test-macos`（`macos-15-intel`，交叉编译 Universal + arm64 + amd64）、`test-linux`（`ubuntu-24.04`）、`container`（Dockerfile / compose 校验 + amd64 容器冒烟）全部通过。
+- 发布与签名（Release 运行 `49830042118`）：
+  - 7 个任务（含 `build-windows-amd64` 与 `build-windows-arm64` 双架构 Inno Setup `.exe`）全部成功；
+  - 下载全部 32 个 Release 附件，`shasum -a 256 -c SHA256SUMS.txt` 30/30 OK，`cmd/sign-manifest -verify` 验证 `SHA256SUMS.txt.sig` 通过；
+  - 抽检核对 Windows `amd64`/`arm64` 共 4 个 PE 二进制（`hs-prx.exe`、`HS-PRX-Desktop.exe`）架构正确且均内嵌官方 Ed25519 公钥，macOS `darwin-{arm64,amd64}.tar.gz` 内 `hs-prx` 与 `hs-prx-core` Mach-O 架构正确，`compose*.yml` 默认镜像标签锚定 `1.16.0`，`hs-prx-image_1.16.0_linux_arm64.tar.gz` 离线包 `docker load` 与元数据检查通过。
+- 独立评审：Codex Astra 6.3（`--sandbox read-only`）审查全部 V1+V2 代码，确认并修复 7 项 P1 + 6 项 P2（共 13 项）。
 
 ### 已验证（1.12.0）
 
@@ -47,11 +59,10 @@
 
 ### 未验证（下次相关改动或发版时补测）
 
-- **Windows 实机与 CI 端到端验证（1.16.0 新增，推送后由 GitHub Actions `test-windows` / `test-windows-arm64` 及 Windows 实机补测）**：
-  - `HS-PRX-Desktop.exe` 在真实 Windows 10/11 上的 WebView2 渲染、Per-Monitor V2 DPI 缩放、任务栏吸附 Popover 与通知中心横幅；
+- **Windows 实机端到端验证（1.16.0 新增；原生 Windows 编译、单测、Inno Setup 打包与隔离 CLI 冒烟已在 GitHub Windows CI 通过，以下交互与内核驱动链路待 Windows 实机补测）**：
+  - `HS-PRX-Desktop.exe` 在真实 Windows 10/11 上的 WebView2 渲染、Per-Monitor V2 DPI 缩放、Windows 11 圆角任务栏 Popover 与通知中心横幅；
   - WinINet 系统代理接管与异常退出恢复、Wintun TUN 网卡创建与动态 WFP 规则回收；
-  - Windows Service SCM（`NT SERVICE\HS-PRX` 与 `LocalSystem`）、跨权限命名管道附着与一键迁移向导；
-  - Inno Setup 6（`ISCC.exe`）打包产出 `setup.exe` / `machine-setup.exe` 及外部更新协调器静默升级链路；
+  - Windows Service SCM（`NT SERVICE\HS-PRX` 与 `LocalSystem`）、跨权限命名管道附着、一键迁移向导及外部更新协调器静默升级链路；
   - `scripts/install.ps1` 在真实 PowerShell 5.1 / 7 上的运行表现。
 - RHEL 系（Fedora / Rocky / Alma）上真实安装 rpm 并运行 systemd 服务（只验证了 rpm 能构建）。
 - amd64 架构的 deb 在真实机器上运行（端到端测试在 arm64 容器里做）。
@@ -83,7 +94,7 @@
    - 目前只有 `hs-prx doctor` 会提示：普通安装报 error，容器内只报 warn（因为容器内看不到端口映射）；`port add --docker` 已强制认证；
    - 在公网服务器上，这样的端口就是开放代理。建议非回环监听且未开认证时拒绝保存，或至少在保存时明确告警。
 2. **凭据设置前的本机 Web 无认证**：执行 `hs-prx web passwd` 之前，本机回环上的 Web 管理不需要任何认证（原生安装与 host 网络容器都是如此）。建议无头模式下强制先设凭据或要求桌面密钥。
-3. **GitHub 镜像源下的校验**：配置第三方 GitHub 镜像时，安装包与 `SHA256SUMS.txt` 来自同一镜像，校验无法证明来源。可考虑校验文件始终从 GitHub 直连获取，或给 Release 加签名。
+3. **GitHub 镜像源下的校验**：v1.16.0 起已上线 Ed25519 `SHA256SUMS.txt.sig` 签名、Windows 内置公钥验签及 `install.ps1` 优先直连官方 GitHub 拉取 `SHA256SUMS.txt`；macOS / Linux `self_update` 与 `scripts/install.sh` 后续也可复用同一 Ed25519 验签体系。
 4. **bridge 网络下的登录限流**：桥接模式里所有外部请求都来自 Docker 网关 IP，按来源锁定会变成「所有人共用一个计数」。
 5. **迁移目标文件加锁**：`daemon migrate` 与 postinst 并发执行时没有文件锁（目前靠 dpkg 自身的串行）。
 6. **GitHub Actions 版本**：Actions 提示 Node.js 20 将弃用，需升级 `actions/checkout@v4`、`setup-go@v5` 等。
@@ -125,7 +136,7 @@
 
 - **上游内核**：[SagerNet/sing-box](https://github.com/SagerNet/sing-box) 官方发布包（版本见 `scripts/*.sh` 的 `SINGBOX_VERSION`）；容器用 `-musl` 静态包，校验值写在 `scripts/build-image.sh`。
 - **规则集**：`SagerNet/sing-geosite` 与 `sing-geoip` 的 `rule-set` 分支（8 套：`geosite-private`、`geosite-google`、`geosite-cn`、`geosite-tld-cn`、`geosite-apple@cn`、`geosite-geolocation-!cn`、`geosite-category-ads-all`、`geoip-cn`）。
-- **发布平台**：GitHub Releases（`6667084/HS-PRX`）与 GHCR，工作流用自带的 `GITHUB_TOKEN`，无额外密钥。
+- **发布平台**：GitHub Releases（`6667084/HS-PRX`）与 GHCR，工作流使用自带 `GITHUB_TOKEN`；另配置仓库 Secret `RELEASE_SIGNING_PRIVATE_KEY` 与 Variable `RELEASE_SIGNING_PUBLIC_KEYS`（Ed25519 密钥对）用于签发 `SHA256SUMS.txt.sig` 并在编译期注入 Windows 二进制公钥。
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
@@ -159,9 +170,14 @@
 - **本地验证情况**：
   - `go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`（19 包 294 项）、`go test -tags desktop -race ./...`（19 包 295 项）、`make build`、`node --check internal/ui/static/app.js`、`shellcheck scripts/build-windows.sh scripts/fetch-bundled-assets.sh` 全部通过，`go.mod` 零第三方依赖；
   - `GOOS=windows GOARCH=amd64/arm64 CGO_ENABLED=0 go vet ./...` 及 LLVM-MinGW UCRT `scripts/build-windows.sh` 双架构完整构建通过，产出 `hs-prx-1.16.0-windows-{amd64,arm64}.zip` 与 `-headless.zip`（含嵌入 `.ico`/`.manifest`/`VERSIONINFO` `.syso`、校验过的 `hs-prx-core.exe`、`WebView2Loader.dll` 与 8 套 `.srs` 规则）；`cmd/sign-manifest` 密钥生成 / 签名 / 验签回环通过。
-- **没做 / 待确认与待验证**：
-  - 尚未推送 `main`、未打 `v1.16.0` 标签、未发布 Release（按红线先向用户确认发布范围及是否配置 GitHub Ed25519 签名密钥）；
-  - Windows 实机图形/Wintun/SCM/Inno Setup/PowerShell 行为尚未在真实 Windows 主机上执行，推送后将由 `test-windows` / `test-windows-arm64` CI 与 Windows 实机补测。
+- **Windows CI 适配与发布校验**：
+  - 生成并配置 Ed25519 发布签名密钥对（私钥直传 GitHub Secret `RELEASE_SIGNING_PRIVATE_KEY`，公钥写入 Repository Variable `RELEASE_SIGNING_PUBLIC_KEYS`，本地临时私钥立即删除）；
+  - 逐轮修复 Windows 原生 CI 发现的问题：修正 `install_kind` 路径斜杠与 `self_update` 未校验分支顺序、适配原 Unix 假定测试（`0912c99`、`5d645a6`、`7807b40`）、为 Git Bash 下 `fetch-bundled-assets.sh` 补齐 `unzip → python3 → PowerShell` 回退（`9e233bc`）、修复 Git Bash 调用 `ISCC.exe` 时 `/D` 参数被 MSYS2 路径转换（`7102146`）；因 GitHub Actions `macos-latest`（macOS arm64）池持续拥堵超时，将 CI/Release macOS 运行器切至 `macos-15-intel` 标准免费主机（`566c555`，仍交叉产出 arm64 / amd64 / Universal 全部产物）；
+  - CI（运行 `49828620672`：5/5 全绿）与 Release 工作流（运行 `49830042118`：7/7 全绿）全部通过；
+  - 下载全部 32 个 Release 附件完成校验：`shasum -a 256 -c SHA256SUMS.txt` 30/30 OK、`SHA256SUMS.txt.sig` Ed25519 验签 OK、4 个 Windows 二进制均内置官方公钥且 PE 架构（x86-64 / Aarch64）正确、macOS `darwin-{arm64,amd64}.tar.gz` Mach-O 架构正确、`compose*.yml` 默认版本为 `1.16.0`、`hs-prx-image_1.16.0_linux_arm64.tar.gz` 离线包 `docker load` 与元数据检查通过；
+  - GitHub Release 标题与正文已改写为简体中文：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.0>。
+- **没做 / 待验证**：
+  - Windows 实机交互桌面 GUI（WebView2 / Popover / 托盘）、WinINet 系统代理、Wintun TUN 驱动、SCM 系统服务与 `install.ps1` 真实 PowerShell 行为待 Windows 实机手工复测。
 
 ### 2026-12-15 · v1.15.1 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合、节点图标快切与设置页/动效精修（Antigravity CLI）
 

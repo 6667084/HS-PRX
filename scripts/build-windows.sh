@@ -201,26 +201,30 @@ if [ "$PACKAGE" = "1" ] && { [ "$MODE" = "both" ] || [ "$MODE" = "desktop" ]; };
     WIN_STAGE="$STAGE_DIR"
     WIN_OUT="$OUT_DIR"
     WIN_ICON="$RES_DIR/hs-prx.ico"
+    WIN_USER_ISS="$ROOT_DIR/packaging/windows/HS-PRX-user.iss"
+    WIN_MACH_ISS="$ROOT_DIR/packaging/windows/HS-PRX-machine.iss"
     if command -v cygpath >/dev/null 2>&1; then
       WIN_STAGE="$(cygpath -w "$STAGE_DIR")"
       WIN_OUT="$(cygpath -w "$OUT_DIR")"
       WIN_ICON="$(cygpath -w "$RES_DIR/hs-prx.ico")"
+      WIN_USER_ISS="$(cygpath -w "$WIN_USER_ISS")"
+      WIN_MACH_ISS="$(cygpath -w "$WIN_MACH_ISS")"
     fi
     echo "    Running Inno Setup ($ISCC_BIN) for Per-User and Machine installers..."
-    "$ISCC_BIN" \
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$ISCC_BIN" \
       "/DMyAppVersion=${VERSION}" \
       "/DMyArch=${ARCH}" \
       "/DMyStageDir=${WIN_STAGE}" \
       "/DMyOutputDir=${WIN_OUT}" \
       "/DMyIconFile=${WIN_ICON}" \
-      "$ROOT_DIR/packaging/windows/HS-PRX-user.iss"
-    "$ISCC_BIN" \
+      "$WIN_USER_ISS"
+    MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' "$ISCC_BIN" \
       "/DMyAppVersion=${VERSION}" \
       "/DMyArch=${ARCH}" \
       "/DMyStageDir=${WIN_STAGE}" \
       "/DMyOutputDir=${WIN_OUT}" \
       "/DMyIconFile=${WIN_ICON}" \
-      "$ROOT_DIR/packaging/windows/HS-PRX-machine.iss"
+      "$WIN_MACH_ISS"
   else
     echo "    Warning: PACKAGE=1 requested but Inno Setup (ISCC.exe) was not found; skipping .exe installers" >&2
   fi

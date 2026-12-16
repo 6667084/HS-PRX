@@ -63,7 +63,7 @@ jobs:
         run: ARCHS=amd64 SMOKE_TEST=1 ./scripts/build-image.sh
 
   test-macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

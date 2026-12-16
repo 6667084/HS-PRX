@@ -9,6 +9,7 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 全局参数可放在命令任意位置：
 
 - `--json`：输出结构化 JSON；
+- `--scope <user|system>`：放在子命令之前，强制选择用户作用域（Windows `%LOCALAPPDATA%\HS-PRX`）或系统服务作用域（Windows `%ProgramData%\HS-PRX` / Linux `/etc/hs-prx`），避免混写两套目录；
 - `--api <地址>`：指定控制面地址。默认先读数据目录 `runtime/api-listen.json` 里记录的实际监听地址，再读配置里的 `api.listen`，最后用 `http://127.0.0.1:23330`。显式指定的地址连不上时命令以退出码 `1` 失败，**不会**改去读写本地配置文件（自 1.12.0 起）；
 - `--token <令牌>`：指定 Bearer 令牌，默认读取本地配置里的令牌。
 
@@ -21,7 +22,7 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | 命令 | 说明 |
 |---|---|
 | `hs-prx` / `hs-prx app [--minimized]` | 启动原生桌面菜单栏应用（若后台守护服务已在运行则自动附着；无图形环境自动降级为 `serve`） |
-| `hs-prx serve [--listen 127.0.0.1:23330] [--web-random] [--no-web] [--daemon]` | 运行代理核心、本地/远程 Web 管理界面与 API。参数：<br>• `--listen`：覆盖控制面监听地址，`127.0.0.1:0` 为随机端口；<br>• `--web-random`：仅在尚未设置 Web 登录凭据时开启 Web 管理，并自动生成账号密码，只在终端显示、不写日志，不改变监听地址；<br>• `--no-web`：只运行 API / 命令行控制面，禁用静态 Web 页面；<br>• `--daemon`：守护服务模式，桌面端正在运行时静默待机。 |
+| `hs-prx serve [--listen 127.0.0.1:23330] [--web-random] [--no-web] [--daemon] [--service-run]` | 运行代理核心、本地/远程 Web 管理界面与 API。参数：<br>• `--listen`：覆盖控制面监听地址，`127.0.0.1:0` 为随机端口；<br>• `--web-random`：仅在尚未设置 Web 登录凭据时开启 Web 管理，并自动生成账号密码，只在终端显示、不写日志，不改变监听地址；<br>• `--no-web`：只运行 API / 命令行控制面，禁用静态 Web 页面；<br>• `--daemon`：守护服务模式，桌面端正在运行时静默待机；<br>• `--service-run`：供 Windows SCM 系统服务内部启动使用（强制 `--scope system`）。 |
 | `hs-prx web <info\|on\|off\|enable\|passwd\|domain\|proxy-config\|token\|disable>` | 开关或配置 Web 管理界面（`hs-prx web help` 查看完整用法）。`info` 查看状态、访问地址与账号（**不显示密码与令牌**）；`on`/`off` 即时开关外部浏览器访问（桌面端与命令行不受影响）；`enable [--listen 127.0.0.1] [--public] [--port 端口] [--domain 域名]... [--user 账号] [--pass-stdin\|--pass-file 文件] [--rotate-token]` 开启 Web 管理，**默认只监听 `127.0.0.1`**（不指定 `--port` 时沿用当前端口，本机监听默认 23330、被占用时随机选择；并输出 SSH 隧道命令），`--public` 等同 `--listen 0.0.0.0`（明文 HTTP，有风险提示）；`passwd [--user 账号] [--pass-stdin\|--pass-file 文件]` 修改账号或密码（不提供密码则自动生成并只显示一次，密码最短 8 位）；`disable [--disable-ui]` 关闭远程访问并切回仅本机监听 |
 | `hs-prx web domain <ls\|add\|rm\|clear> [域名...]` | 管理经 HTTPS 反向代理访问的对外域名（可逗号分隔）；只有声明过的域名 + `https://` 才被放行，其余主机名一律拒绝 |
 | `hs-prx web proxy-config [--domain 域名]` | 重新打印 Nginx / Caddy 反向代理片段与 1Panel 操作说明 |
@@ -60,6 +61,8 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx dns cache [flush]` | 查看 DNS 缓存状态、配置容量、预设目录与最近手动解析记录；追加 `flush` 免重启清空内核内存 DNS 缓存 |
 | `hs-prx dns query <域名> [--type A\|AAAA\|HTTPS\|CNAME\|TXT]` | 通过当前运行内核的 Clash API 实时测试域名解析并返回应答、TTL 与耗时 |
 | `hs-prx dns hosts ls\|set\|rm` | 管理手动解析（自定义 Hosts）：`ls` 查看列表、`set <域名> <IP1,IP2> [--comment 备注] [--enabled true\|false]` 新增或更新、`rm <域名>` 删除 |
+| `hs-prx sysproxy <status\|on\|off\|restore> [--endpoint ep-default] [--bypass 规则] [--force]` | 管理 Windows 系统代理自动接管（WinINet，免管理员权限）：`on` 接管所选未开启认证的 mixed/http 端口并备份原设置，`off`/`restore` 安全还原并关闭自动接管（`--force` 强制还原） |
+| `hs-prx tun <status\|on\|off> [--endpoint ep-default] [--stack mixed\|system\|gvisor] [--mtu 9000] [--strict-route true\|false] [--disable-sysproxy true\|false]` | 管理 Windows Wintun TUN 虚拟网卡模式（需管理员权限或已开启 `--tun` 的 Windows 系统服务） |
 | `hs-prx update status [--json]` | 查看应用、内核与规则集版本、来源及自动更新配置 |
 | `hs-prx update app [--check]` | 检查或一键在线升级 HS-PRX 应用本体。tarball / 脚本安装：SHA-256 校验后原地替换并自动重启；**deb / rpm 安装请用 `sudo hs-prx update app`**：下载对应 deb/rpm、按 `SHA256SUMS.txt` 校验并由 dpkg/rpm 安装；容器内禁用（更换镜像） |
 | `hs-prx update core [--auto on\|off] [--interval 24]` | 立即更新内核（`hs-prx-core`）或配置独立自动更新 |
@@ -68,7 +71,9 @@ HS-PRX 的全部能力均同时提供命令行（CLI）与本地 HTTP JSON / SSE
 | `hs-prx alerts set [--desktop on\|off] [--critical on\|off] [--webhook <地址\|clear>] [--event-all-down on\|off] [--event-failover on\|off] [--event-recovered on\|off] [--event-fastest on\|off] [--event-dns on\|off] [--event-updates on\|off] [--event-system on\|off] [--json]` | 局部更新系统通知总开关、强弹窗、Webhook 或各分类通知开关（支持在线与离线原子修改；连接旧版本服务端时自动兼容或拒绝不支持的分类字段，避免误清空配置） |
 | `hs-prx alerts test [--critical]` | 发送测试提醒（普通系统通知或全节点故障置顶强弹窗） |
 | `hs-prx alerts events [--limit 30] [--json]` | 查看最近故障转移、恢复与更新事件 |
-| `hs-prx daemon install\|uninstall\|status [--mode serve\|app] [--system] [--user 用户] [--config-dir 目录] [--data-dir 目录] [--memory-max 512M]` | 管理开机自启（桌面环境下 `--system` 自动弹出原生系统管理员授权窗口；`--user` 指定系统级服务的运行用户；`--memory-max` 写入 systemd `MemoryMax=`，仅 Linux）。Linux root 使用 `/etc/hs-prx` 与 `/var/lib/hs-prx` |
+| `hs-prx daemon install\|uninstall\|status [--mode serve\|app] [--system] [--tun] [--user 用户] [--config-dir 目录] [--data-dir 目录] [--memory-max 512M]` | 管理开机自启（桌面环境下 `--system` 自动弹出原生系统管理员授权窗口；Windows 下 `--system` 注册 SCM 服务，默认最小权限 `NT SERVICE\HS-PRX`，追加 `--tun` 使用 `LocalSystem` 以支持 Wintun TUN；`--memory-max` 写入 systemd `MemoryMax=`，仅 Linux） |
+| `hs-prx daemon migrate-windows [--tun] [--from-config-dir 目录] [--from-data-dir 目录] [--dry-run] [--json]` | 将 Windows 个人版配置与规则集原子迁移至 `%ProgramData%\HS-PRX` 并注册启动 Windows 系统服务（仅接受受管理员保护目录中的 `hs-prx.exe`） |
+| `hs-prx daemon attach-info [--json]` | 检查 Windows 系统服务跨权限命名管道（`\\.\pipe\hs-prx-system-svc`）可达性与所有者信任状态 |
 | `hs-prx daemon logs [-n 100]` | 查看最近的运行日志（默认最后 100 行） |
 | `hs-prx daemon migrate [--dry-run] [--no-restart] [--json]` | 把 1.10.x 的 `/root/.config/hs-prx`、`/root/.local/share/hs-prx` 迁移到系统目录（deb/rpm 升级时自动执行；旧目录保留并写 `MIGRATED.txt`） |
 | `hs-prx daemon unit [--system] [--user 用户] [--bin 路径] [--memory-max 512M] [--json]` | 打印将要使用的 systemd 单元（含安全加固配置） |
@@ -147,8 +152,11 @@ read -rs P && printf '%s\n' "$P" | hs-prx web passwd --pass-stdin
 | `GET /api/updates` / `PUT`·`PATCH /api/updates` | 读写应用、内核与规则更新状态及自动更新开关与周期（支持指针局部合并与 `If-Match` `409`，返回 `{"config":…,"state":…}`）。`state` 中的 `app_update_mode`（`self` 就地升级 / `package` deb·rpm 请在终端执行 `sudo hs-prx update app` / `container` 更换镜像）与 `app_update_hint`（非 `self` 时给出的升级提示文案） |
 | `GET` 或 `POST /api/updates/app/check` / `POST /api/updates/app` | 检查 HS-PRX 新版本，或一键下载、SHA-256 校验、原子替换并自动重启应用。不能就地升级时 `POST /api/updates/app` 返回错误：<br>• deb / rpm 安装返回 HTTP 409，`error` 字段即 `app_update_hint` 那句提示，含命令 `sudo hs-prx update app`；<br>• 容器及其他不支持应用内升级的部署环境返回 HTTP 400，提示访问 `/update-guide` 查看升级步骤（容器请更换镜像）。 |
 | `POST /api/updates/core` / `POST /api/updates/rules` | 立即检查并更新内核或规则集 |
+| `GET /api/sysproxy` / `PUT /api/sysproxy` / `POST /api/sysproxy/restore` | 读写 Windows 系统代理自动接管配置与状态，或恢复系统代理并持久化关闭自动接管（`{"force":false\|true}`） |
+| `GET /api/tun` / `PUT /api/tun` | 读写 Windows Wintun TUN 虚拟网卡模式配置与权限/运行状态 |
 | `GET /api/daemon/status` | 查询系统级与用户级开机自启综合状态 |
-| `POST /api/daemon/install` / `POST /api/daemon/uninstall` | 安装或卸载开机自启（系统级操作自动弹出原生管理员授权窗口） |
+| `POST /api/daemon/install` / `POST /api/daemon/uninstall` | 安装或卸载开机自启（Windows 系统级安装支持 `{"enable_tun":true}`） |
+| `POST /api/daemon/migrate-to-service` | Windows 一键将个人版配置迁移至 `%ProgramData%\HS-PRX` 并注册启动系统服务（`{"enable_tun":bool,"dry_run":bool}`；缺少受保护机器级安装时返回 `409 Conflict` 与安装指引） |
 | `POST /api/core/start` / `POST /api/core/stop` / `POST /api/core/restart` | 控制代理核心启动、停止与重启 |
 | `GET /api/logs` | 读取代理核心最近运行日志 |
 | `GET /api/events` | 查询事件历史（事件类型含 `failover`、`recovered`、`fastest_switch`、`dns_switch`、`all_down`、`core_updated`、`rules_updated`、`app_update`、`system`、`test`）；携带 `Accept: text/event-stream` 或 `?stream=1` 时建立增量 SSE 推送流：全量配置/节点变化发 `status`、实时速率更新仅发轻量 `traffic`、保活发 `heartbeat`、`alert` 附带产生时刻的脱敏 `alert_config` 与 `muted` 标记 |

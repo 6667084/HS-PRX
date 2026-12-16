@@ -163,5 +163,19 @@ HS-PRX 每次探测节点时，会并发执行两项检测（零额外耗时叠�
 | macOS 应用 / tarball / 一键脚本 | LaunchDaemon / LaunchAgent / systemd（脚本沿用原单元） | Web「一键升级」或 `hs-prx update app`：SHA-256 校验、原地原子替换并自动重启（`app_update_mode=self`） | 数据目录，经代理通道自动更新 |
 | Linux deb / rpm | 加固的系统级单元 | `sudo hs-prx update app`：下载对应 deb/rpm，按 `SHA256SUMS.txt` 校验后由 dpkg/rpm 安装，保持包数据库一致（`app_update_mode=package`，Web 只给提示） | `/var/lib/hs-prx` |
 | Docker 容器 | 容器内运行 `hs-prx serve --daemon`，健康检查 `hs-prx healthcheck` | 更换镜像（`app_update_mode=container`，容器内自升级禁用） | 写入数据卷 `/data`；无 glibc 加载器时选用静态 musl 内核资产 |
+| Windows 个人安装器（Per-User Inno Setup） | `HS-PRX-Desktop.exe` + `HKCU\...\Run`（免管理员） | 应用内一键升级或 `hs-prx update app`：Ed25519（配置公钥时）+ `SHA256SUMS.txt` 校验，交由安装目录外的外部更新协调器静默运行新版 `setup.exe` 并重启（`app_update_mode=installer`） | `%LOCALAPPDATA%\HS-PRX\data\bin\<版本>\`（按版本隔离 + 失败自动回滚） |
+| Windows 便携版 / 无头压缩包（`.zip`） | `HS-PRX-Desktop.exe` / `hs-prx.exe`（禁止自动提权） | 校验 + 白名单解压后由外部更新协调器原子替换，失败按文件回滚（`app_update_mode=self`） | 同上（或 `hs-prx.portable` 同目录） |
+| Windows 机器级安装器 / 系统服务（SCM） | `C:\Program Files\HS-PRX\hs-prx.exe --scope system serve --service-run`（默认 `NT SERVICE\HS-PRX`，TUN 模式用 `LocalSystem`） | 管理员终端执行 `hs-prx --scope system update app` 或运行新版 `machine-setup.exe`（`app_update_mode=package`） | `%ProgramData%\HS-PRX\data`（受保护 NTFS DACL） |
 
 `GET /api/updates` 的 `app_update_mode` 与 `app_update_hint` 字段告知前端当前应显示哪种升级入口与提示文案。
+
+---
+
+## 十一、Windows 安全隔离与流量接管模型
+
+- **双入口与零黑框**：`cmd/hs-prx` 编译为控制台/服务二进制 `hs-prx.exe`（`CGO_ENABLED=0`），`cmd/hs-prx-desktop` 编译为 GUI 子系统 `HS-PRX-Desktop.exe`（`CGO_ENABLED=1 -tags desktop -ldflags="-H=windowsgui"`，内置微软 BSD-3 `WebView2.h` 并严格从同目录加载 `WebView2Loader.dll`）。
+- **强制本地认证与精确同源注入**：Windows 上 `requireLocalAuth` 与 `disableDesktopCookie` 默认开启，彻底关闭回环匿名放行、禁用 `?dk=` 与桌面 Cookie；WebView2 仅对精确匹配 `http://127.0.0.1:<当前端口>` 的请求注入 `X-HS-PRX-Desktop-Key` 请求头。
+- **跨权限命名管道与防提权边界**：
+  - 系统服务托管 `\\.\pipe\hs-prx-system-svc`（`FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS` + 受保护 SDDL），仅对已认证的管理员/SYSTEM 客户端返回 `desktop_key`，普通交互用户仅获知发现信息；桌面客户端使用 `SECURITY_IDENTIFICATION` 并校验管道内核对象所有者 SID 防本地管道抢占；
+  - 严禁对普通用户可写目录中的可执行文件注册系统服务或发起 UAC 提权（`fileutil.IsDirWritableByNonAdmins` 检查 NTFS DACL）。
+- **子进程隔离与流量接管**：`hs-prx-core.exe` 创建时通过 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象与句柄白名单，防止孤儿进程；WinINet 系统代理在接管前完整备份原注册表项且崩溃/停核时自动恢复；Wintun TUN 基于 sing-box 内置 Wintun 与动态 WFP 会话，异常退出内核自动回收网卡与防火墙规则。

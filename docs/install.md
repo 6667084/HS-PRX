@@ -2,7 +2,51 @@
 
 > 服务器部署（deb / rpm / 一键脚本 / Docker 容器的对比、反向代理、SSH 隧道、备份迁移与 1.10.x 升级注意事项）请阅读 **[服务器部署指南](server.md)**。
 
-HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`、`.deb`、`.rpm`）、轻量压缩包（`.tar.gz`）以及一键安装脚本。所有官方安装包均**内置对应架构的内核与 3 套默认 `.srs` 路由规则集**，首次安装无需先连接 GitHub 即可直接启动使用；接入节点连通后自动经代理通道检查更新。所有发布包均可在 **[GitHub Releases](https://github.com/6667084/HS-PRX/releases/latest)** 获取。
+HS-PRX 为 **Windows**、**macOS** 与 **Linux** 提供原生系统安装包（`.exe`、`.dmg`、`.pkg`、`.deb`、`.rpm`）、轻量压缩包（`.zip`、`.tar.gz`）以及一键安装脚本（`install.ps1` / `install.sh`）。所有官方安装包均**内置对应架构的内核与 8 套默认 `.srs` 路由规则集**，首次安装无需先连接 GitHub 即可直接启动使用；接入节点连通后自动经代理通道检查更新。所有发布包均可在 **[GitHub Releases](https://github.com/6667084/HS-PRX/releases/latest)** 获取。
+
+---
+
+## 零、Windows 安装（个人桌面版 / 系统服务版 / 便携版 / 无头版）
+
+系统要求：**Windows 10 21H2+ / Windows 11**（原生支持 `x64 / amd64` 与 `ARM64`）。桌面界面使用系统内置的 **Microsoft Edge WebView2 Runtime**（Windows 11 默认自带；如 Windows 10 缺失，启动时会弹出中文引导提示）。
+
+### 方式 1（推荐 · 免管理员）：个人桌面安装器或 PowerShell 一键安装
+
+- 下载 **`HS-PRX-1.16.0-windows-amd64-setup.exe`**（ARM64 下载 `HS-PRX-1.16.0-windows-arm64-setup.exe`）双击安装，默认装入 `%LOCALAPPDATA%\Programs\HS-PRX`，无需管理员权限；
+- 或在 PowerShell 中一行安装（自动检测架构并先从官方校验 `SHA256SUMS.txt`）：
+  ```powershell
+  irm https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.ps1 | iex
+  ```
+- 安装后提供开始菜单快捷方式 `HS-PRX`（指向 `HS-PRX-Desktop.exe`），并将 `hs-prx.exe` 自动加入当前用户 `PATH`；
+- 默认可使用 **系统代理自动接管（WinINet，免 UAC）** 与「登录后托盘自启」（`HKCU\...\Run`）；后续可在设置页点击「升级为 HS-PRX 应用」静默无感升级。
+
+### 方式 2（开机免登录 / Wintun TUN 推荐）：机器级安装器与 Windows 系统服务
+
+如需开机无需登录后台运行、多用户共享代理网关，或免 UAC 稳定启用 **Wintun TUN 虚拟网卡模式**，请以管理员身份安装机器级安装包 **`HS-PRX-1.16.0-windows-amd64-machine-setup.exe`**（装入受管理员保护的 `C:\Program Files\HS-PRX`），或在管理员 PowerShell 中执行：
+
+```powershell
+# 注册最小权限虚拟账号（NT SERVICE\HS-PRX）系统服务（推荐纯代理网关）
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.ps1))) -Scope System -InstallService
+
+# 或授予 LocalSystem 权限以支持 Wintun TUN 虚拟网卡模式
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install.ps1))) -Scope System -InstallService -EnableTUN
+```
+
+- 机器级系统服务使用受保护权限目录 `%ProgramData%\HS-PRX`，与个人版 `%LOCALAPPDATA%\HS-PRX` 完全隔离；
+- 升级机器级安装时请以管理员身份运行新版 `machine-setup.exe`，或在管理员终端执行 `hs-prx --scope system update app`。
+
+### 方式 3：便携版 / 无头服务器版（`.zip`）
+
+- 桌面便携版：`hs-prx-1.16.0-windows-<amd64|arm64>.zip`（在程序同目录新建空文件 `hs-prx.portable` 可启用完全便携目录存储）；
+- 无头纯终端版：`hs-prx-1.16.0-windows-<amd64|arm64>-headless.zip`（零 WebView2 依赖，仅含 `hs-prx.exe`、`hs-prx-core.exe` 与规则集）。
+
+### Windows 校验与卸载
+
+- **SHA-256 校验（PowerShell）**：
+  ```powershell
+  Get-FileHash -Algorithm SHA256 .\HS-PRX-1.16.0-windows-amd64-setup.exe
+  ```
+- **卸载**：在「Windows 设置 → 应用 → 已安装的应用」中找到 **HS-PRX** 卸载（机器级安装包会自动先卸载 `HS-PRX` 系统服务）；如需同时清除数据，手动删除 `%LOCALAPPDATA%\HS-PRX` 或 `%ProgramData%\HS-PRX`。
 
 ---
 
@@ -12,10 +56,10 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
 
 ### 方式 1（首选 · M 系列芯片最高效率）：单架构原生 `.dmg`
 
-- **Apple Silicon（M1 / M2 / M3 / M4+）**：直接下载 **`HS-PRX-1.15.1-macos-arm64.dmg`**。
+- **Apple Silicon（M1 / M2 / M3 / M4+）**：直接下载 **`HS-PRX-1.16.0-macos-arm64.dmg`**。
   - 主程序与内置内核均为纯原生单架构 `arm64` Mach-O 二进制，不含 `x86_64` 胖二进制冗余切片，零 Rosetta 2、体积减半、启动与运行效率最高。
   - 可在终端执行 `uname -m` 确认架构：输出 `arm64` 即为 M 系列芯片。
-- **Intel Mac（`x86_64`）**：下载 **`HS-PRX-1.15.1-macos-amd64.dmg`**。
+- **Intel Mac（`x86_64`）**：下载 **`HS-PRX-1.16.0-macos-amd64.dmg`**。
 
 安装步骤：
 1. 双击打开对应的 `.dmg`（M 系列芯片认准 `arm64.dmg`）。
@@ -31,8 +75,8 @@ HS-PRX 为 **macOS** 与 **Linux** 提供原生系统安装包（`.dmg`、`.pkg`
 
 ### 方式 2（跨芯片分发 / 一键含命令行）：通用版 `.dmg` 或 `.pkg`
 
-- 如需在同时存在 Apple Silicon 与 Intel 的多台 Mac 上统一分发，可选择 `HS-PRX-1.15.1-macos-universal.dmg`。
-- 如希望通过安装向导一步同时安装 `/Applications/HS-PRX.app` 与 `/usr/local/bin/hs-prx` 命令，可双击安装 `HS-PRX-1.15.1-macos-universal.pkg`（原生支持 `arm64` 与 `x86_64`，无需 Rosetta 2）。
+- 如需在同时存在 Apple Silicon 与 Intel 的多台 Mac 上统一分发，可选择 `HS-PRX-1.16.0-macos-universal.dmg`。
+- 如希望通过安装向导一步同时安装 `/Applications/HS-PRX.app` 与 `/usr/local/bin/hs-prx` 命令，可双击安装 `HS-PRX-1.16.0-macos-universal.pkg`（原生支持 `arm64` 与 `x86_64`，无需 Rosetta 2）。
 
 ### 已安装旧版本如何升级？（全部配置自动保留）
 
@@ -41,7 +85,7 @@ HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.con
 - **从 `v1.5.0` 及以上版本升级（推荐 · 应用内一键升级）**：
   - 打开 **HS-PRX → 设置 → HS-PRX 应用程序**，点击 **一键升级**（或在终端执行 `hs-prx update app`）；
   - 程序会自动经代理或直连下载对应芯片的纯原生更新包，完成 SHA-256 与版本双重校验后原子替换应用并自动重启。
-- **从更早的旧版本（`v1.2.x` / `v1.3.0` / `v1.4.0`）升级到最新 `v1.15.1`**：
+- **从更早的旧版本（`v1.2.x` / `v1.3.0` / `v1.4.0`）升级到最新 `v1.16.0`**：
   - **方法 A（终端一行命令原地升级，自动停止旧版并重启最新版）**：
     ```bash
     # 若需通过本机已运行的 HS-PRX 代理下载，可直接附加 HTTPS_PROXY=http://127.0.0.1:23333
@@ -49,7 +93,7 @@ HS-PRX 的所有节点、端口、分流与 DNS 配置均独立存放在 `~/.con
     ```
   - **方法 B（图形化覆盖替换）**：
     1. 右键退出正在运行的旧版 HS-PRX；
-    2. 下载最新 `HS-PRX-1.15.1-macos-arm64.dmg`（Intel 下载 `amd64.dmg`），将 `HS-PRX.app` 拖入「应用程序」并点击 **替换**，重新打开即可。
+    2. 下载最新 `HS-PRX-1.16.0-macos-arm64.dmg`（Intel 下载 `amd64.dmg`），将 `HS-PRX.app` 拖入「应用程序」并点击 **替换**，重新打开即可。
 
 ### 首次打开提示「无法验证开发者 / 已损坏」如何放行？
 
@@ -126,10 +170,10 @@ curl -fsSL https://raw.githubusercontent.com/6667084/HS-PRX/main/scripts/install
 ```bash
 # 桌面环境（自动安装 libgtk-3 与 libwebkit2gtk-4.1 依赖）
 sudo apt update
-sudo apt install ./hs-prx-desktop_1.15.1_amd64.deb    # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx-desktop_1.16.0_amd64.deb    # ARM64 请换为 arm64.deb
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo apt install ./hs-prx_1.15.1_amd64.deb            # ARM64 请换为 arm64.deb
+sudo apt install ./hs-prx_1.16.0_amd64.deb            # ARM64 请换为 arm64.deb
 sudo systemctl enable --now hs-prx                    # 系统服务开箱即用，使用 /etc/hs-prx 与 /var/lib/hs-prx
 ```
 
@@ -137,14 +181,14 @@ sudo systemctl enable --now hs-prx                    # 系统服务开箱即用
 
 ```bash
 # 桌面环境（Fedora / RHEL / Rocky）
-sudo dnf install ./hs-prx-desktop-1.15.1-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-desktop-1.16.0-1.x86_64.rpm  # ARM64 请换为 aarch64.rpm
 
 # 或无头服务器 / 仅命令行（零图形依赖）
-sudo dnf install ./hs-prx-1.15.1-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
+sudo dnf install ./hs-prx-1.16.0-1.x86_64.rpm          # ARM64 请换为 aarch64.rpm
 sudo systemctl enable --now hs-prx
 
 # openSUSE 用户可使用 zypper
-sudo zypper install --allow-unsigned-rpm ./hs-prx-1.15.1-1.x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./hs-prx-1.16.0-1.x86_64.rpm
 ```
 
 #### 从 1.10.x 升级系统包

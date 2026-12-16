@@ -6,6 +6,25 @@
 
 ---
 
+## v1.16.0 · 2026-12-16 · Windows 全形态支持（个人桌面版 / 系统服务版 / 无头版）、系统代理自动接管与 Wintun TUN 模式
+
+- **Windows 全形态原生交付（x64 / ARM64，零第三方 Go 依赖）**：
+  - **双入口架构**：提供 `HS-PRX-Desktop.exe`（Win32 + WebView2 图形桌面版，零黑框、支持 Per-Monitor V2 高分屏 DPI 与深色标题栏）与 `hs-prx.exe`（纯 Go `CGO_ENABLED=0` 命令行与原生 Windows Service SCM 服务入口），内置 `hs-prx-core.exe`（sing-box `v1.14.6`）、对应架构 `WebView2Loader.dll` 与 8 套 `.srs` 路由规则集；
+  - **四种安装包形态**：Per-User 个人安装器 `HS-PRX-1.16.0-windows-<arch>-setup.exe`（免管理员权限）、机器级/系统服务安装器 `HS-PRX-1.16.0-windows-<arch>-machine-setup.exe`（安装至受管理员保护的 `C:\Program Files\HS-PRX`）、便携压缩包 `hs-prx-1.16.0-windows-<arch>.zip` 与无头压缩包 `hs-prx-1.16.0-windows-<arch>-headless.zip`，并新增 PowerShell 一键安装脚本 `scripts/install.ps1`。
+- **Windows 流量接管：系统代理自动接管（免 UAC）与 Wintun TUN 虚拟网卡模式**：
+  - **系统代理自动接管（WinINet）**：无需管理员权限即可一键将 Windows 系统代理指向指定本地端口（自动配置回环与局域网绕过规则），启动/重载自动接管，停止/退出/内核崩溃自动还原，严格保留接管前原始备份且绝不覆盖用户后续手动修改的代理；启动自动检测并恢复异常退出残留（`RecoverStale`）；支持设置页卡片、托盘右键菜单、API（`/api/sysproxy`、`/api/sysproxy/restore`）及 CLI（`hs-prx sysproxy <status|on|off|restore>`）；
+  - **Wintun TUN 虚拟网卡模式**：利用内置 sing-box `1.14.6` 自带 Wintun 与动态 WFP 会话（异常退出内核自动回收规则与网卡），支持 `mixed`/`system`/`gvisor` 协议栈、`auto_route`、`strict_route` 与自动 DNS 劫持；普通权限下清晰提示以管理员运行或迁移至具备 TUN 权限的 Windows 系统服务；支持设置页、托盘菜单、API（`/api/tun`）与 CLI（`hs-prx tun <status|on|off>`）。
+- **Windows 桌面体验与跨权限系统服务架构（V1 + V2）**：
+  - 原生任务栏托盘状态图标（正常 / 告警 / 已停止）、Explorer 重启自动重建、托盘右键快捷菜单、**吸附任务栏状态卡（Popover，Windows 11 原生圆角与多边任务栏定位）**、带 `HSPRX.Desktop` AppUserModelID 的 Windows 通知中心提醒与点击唤起、休眠唤醒及网络接口变更监听；
+  - 原生 Windows SCM 系统服务（默认使用最小权限虚拟服务账号 `NT SERVICE\HS-PRX`，开启 `--tun` 时使用 `LocalSystem`），配合 `--scope user|system` 严格隔离 `%LOCALAPPDATA%\HS-PRX` 与受保护 DACL 的 `%ProgramData%\HS-PRX`；
+  - **跨权限安全命名管道与服务附着**：系统服务宿主受保护的 `\\.\pipe\hs-prx-system-svc`（防管道抢占 + `SECURITY_IDENTIFICATION` 防令牌冒充 + 仅对管理员返回 `desktop_key`），桌面端自动识别并附着到运行中的 Windows 系统服务，避免端口冲突；提供「一键迁移为 Windows 系统服务」向导（API `/api/daemon/migrate-to-service` 与 CLI `hs-prx daemon migrate-windows [--tun]`）。
+- **安全边界与三通道受信任升级加固**：
+  - Windows 本地控制 API 强制认证（关闭默认匿名回环豁免、禁用 `?dk=` 与 Cookie、仅允许 WebView2 精确同源拦截注入 `X-HS-PRX-Desktop-Key` 请求头），新装默认关闭外部 Web 页面；
+  - 子进程通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）与句柄白名单原子绑定，杜绝 `hs-prx-core.exe` 孤儿进程；
+  - 区分个人安装器 / 便携压缩包 / 机器级安装器三条升级通道，支持外部暂存升级协调器、严格白名单防穿越 ZIP 解压、版本化内核目录与启动失败自动隔离回滚，并新增 Ed25519 发布清单签名校验工具 `cmd/sign-manifest`（`SHA256SUMS.txt.sig`）。
+- **注意（验证范围说明）**：
+  - 本次改动已通过 macOS 全量 `-race` 测试（19 个包 294/295 项）、Windows `amd64`/`arm64` 无头与桌面交叉构建验证及 Codex 独立安全与可靠性交叉评审（并完成全部 13 项问题修复）；Windows 实机图形/Wintun/SCM 行为待 GitHub Actions `windows-latest` / `windows-11-arm` CI 与 Windows 实机验证。
+
 ## v1.15.1 · 2026-12-15 · 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合、节点图标快切与设置页/动效精修
 
 - **设置页 DNS 排版与强迫症级对齐**：

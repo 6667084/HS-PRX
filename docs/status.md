@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-15**（v1.15.1：直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合、节点图标快切与设置页/动效精修）。
+> **最后更新：2026-12-16**（v1.16.0 开发就绪、待确认推送发版：Windows 全形态 V1 + V2、系统代理自动接管与 Wintun TUN 模式、Codex 交叉评审 13 项全量修复）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,20 +9,20 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.15.1 · 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合与界面精修**（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.1>；上一版 v1.15.0（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.0> |
-| 代码中的版本号 | `Makefile` `VERSION ?= 1.15.1`，`internal/app/engine.go` `Version = "1.15.1"` |
-| 最近一次 CI / Release | CI（运行 `49544359955`）与 Release 工作流（运行 `49545101395`）全部成功；23 个附件下载校验与离线镜像检验均已通过（`gh run list --limit 5` 查看最新状态） |
-| Release 附件 | 23 个：macOS `.dmg` ×3、`.pkg`、darwin `.tar.gz` ×2；Linux 无头版与桌面版 `.deb` / `.rpm`（amd64、arm64）及 `.tar.gz`；容器离线镜像包 `hs-prx-image_<版本>_linux_{amd64,arm64}.tar.gz`；`compose.yml`、`compose.bridge.yml`；`SHA256SUMS.txt`（覆盖以上全部） |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.15.1` 与 `latest`（同一摘要），amd64 + arm64 多架构，**公开** |
-| 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` 之名分发；容器内使用官方静态 musl 版 |
+| 最新发布 | **v1.15.1 · 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合与界面精修**（2026-12-15）：<https://github.com/6667084/HS-PRX/releases/tag/v1.15.1>（**v1.16.0 代码已完成待用户确认推送发版**） |
+| 代码中的版本号 | `Makefile` `VERSION ?= 1.16.0`，`internal/app/engine.go` `Version = "1.16.0"` |
+| 最近一次 CI / Release | 线上最新为 v1.15.1：CI（运行 `49544359955`）与 Release 工作流（运行 `49545101395`）全部成功；v1.16.0 新增 Windows `amd64`/`arm64` CI 与发布任务，待推送 `main` 与打标 `v1.16.0` 触发 |
+| Release 附件 | v1.16.0 起计划新增 Windows 8 个附件：Per-User `setup.exe` ×2、Machine `machine-setup.exe` ×2、便携 `.zip` ×2、无头 `-headless.zip` ×2（以及配置密钥后的 `SHA256SUMS.txt.sig`），连同原有 macOS / Linux / 容器 23 个附件统一写入 `SHA256SUMS.txt` |
+| 容器镜像 | 线上最新 `ghcr.io/6667084/hs-prx:1.15.1`；代码 `compose*.yml` 已递增至 `1.16.0` |
+| 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` / `hs-prx-core.exe` 分发；容器内使用官方静态 musl 版；Windows 桌面额外内置对应架构 `WebView2Loader.dll`（1.0.4402.50，BSD-3） |
 | 开放议题 | 无（`gh issue list`） |
 
 ## 二、三种使用方式
 
 | 方式 | 交付物 | 入口文档 | 验证情况（1.11.0 起，1.12.0 补充） |
 |---|---|---|---|
-| 桌面版 | macOS `.dmg` / `.pkg`；Linux `hs-prx-desktop` deb / rpm | [install.md](install.md)、[desktop.md](desktop.md)、[user-guide.md](user-guide.md) | macOS：隔离目录 + 随机端口启动，按桌面窗口与弹出卡片（`?view=popover`）的方式在浏览器里访问界面。Linux GTK：1.12.0 在 Debian 13 容器 + Xvfb（无窗口管理器、无托盘）里实测单实例唤起、无托盘最小化启动、强提醒对话框打开时退出、关闭窗口退出。原生菜单栏外观、真实 GNOME / KDE 托盘未复测 |
-| 纯终端 | Linux `hs-prx` deb / rpm；`scripts/install.sh` | [server.md](server.md)、[install.md](install.md) | Debian 13 + systemd 容器内：全新安装、从 1.10.2 升级（含迁移）、回滚到 1.10.2 均通过；安装脚本在 Debian 13、Ubuntu 24.04 实测 |
+| 桌面版 | macOS `.dmg` / `.pkg`；Linux `hs-prx-desktop` deb / rpm；Windows `HS-PRX-*-setup.exe` / `machine-setup.exe` / `.zip` | [install.md](install.md)、[desktop.md](desktop.md)、[user-guide.md](user-guide.md) | macOS 与 Linux 见下方记录；Windows 已完成本机全量单测、LLVM-MinGW `amd64`/`arm64` 双架构桌面/无头交叉构建与压缩包校验，**真实 Windows GUI / Inno Setup / Wintun / SCM 行为待 CI 与 Windows 实机验证** |
+| 纯终端 | Linux `hs-prx` deb / rpm；`scripts/install.sh`；Windows `-headless.zip` & `scripts/install.ps1` | [server.md](server.md)、[install.md](install.md) | Debian 13 + systemd 容器实测通过；Windows 无头交叉构建通过，待 Windows CI 验证 |
 | Docker 容器 | `ghcr.io/6667084/hs-prx`、`compose.yml`（host 网络）、`compose.bridge.yml` | [server.md](server.md) 第二、四、七、八节 | 在 Docker-in-Docker 里原样运行 `compose.yml`：加固参数、健康检查、`docker exec` 命令行、重建后配置保留、deb → 容器迁移均通过 |
 
 ## 三、验证覆盖
@@ -47,6 +47,12 @@
 
 ### 未验证（下次相关改动或发版时补测）
 
+- **Windows 实机与 CI 端到端验证（1.16.0 新增，推送后由 GitHub Actions `test-windows` / `test-windows-arm64` 及 Windows 实机补测）**：
+  - `HS-PRX-Desktop.exe` 在真实 Windows 10/11 上的 WebView2 渲染、Per-Monitor V2 DPI 缩放、任务栏吸附 Popover 与通知中心横幅；
+  - WinINet 系统代理接管与异常退出恢复、Wintun TUN 网卡创建与动态 WFP 规则回收；
+  - Windows Service SCM（`NT SERVICE\HS-PRX` 与 `LocalSystem`）、跨权限命名管道附着与一键迁移向导；
+  - Inno Setup 6（`ISCC.exe`）打包产出 `setup.exe` / `machine-setup.exe` 及外部更新协调器静默升级链路；
+  - `scripts/install.ps1` 在真实 PowerShell 5.1 / 7 上的运行表现。
 - RHEL 系（Fedora / Rocky / Alma）上真实安装 rpm 并运行 systemd 服务（只验证了 rpm 能构建）。
 - amd64 架构的 deb 在真实机器上运行（端到端测试在 arm64 容器里做）。
 - 真实的「1.11.0 → 1.12.0」包管理器升级：`sudo hs-prx update app` 只在模拟的发布源上走通过，可用本次 Release 实测。
@@ -109,6 +115,11 @@
 | 登录失败按来源锁定（5 次，1 分钟起翻倍，最长 15 分钟），不按账号 | 按账号锁定会被他人用来锁死管理员 | `internal/api/login_guard.go` |
 | 未登录只见中性登录页，`/api/auth/info` 只返回两个布尔值，`/healthz` 免登录只返回 `ok` | 降低公网扫描时的可识别特征 | `internal/api/neutral_pages.go`、`internal/ui/static/login.html` |
 | 安装脚本不静默改防火墙，`--open-firewall` 才放行 | 避免在用户不知情时暴露端口 | `scripts/install.sh` |
+| Windows 双入口（`hs-prx.exe` 控制台/服务 + `HS-PRX-Desktop.exe` GUI）与纯 C11 `WebView2.h` 集成 | 避免 GUI 弹出控制台黑框，保持零第三方 Go 依赖，严格同目录加载 `WebView2Loader.dll` | `cmd/hs-prx/`、`cmd/hs-prx-desktop/`、`internal/desktop/*_windows.*` |
+| Windows 本地控制 API 默认强制认证、禁 `?dk=` 与桌面 Cookie、仅允许 WebView2 精确同源请求头注入 | 防止本机恶意网页或低权限进程未经授权控制代理或窃取凭据 | `internal/api/server.go`、`internal/desktop/webview_windows.c` |
+| Windows 系统服务默认最小权限 `NT SERVICE\HS-PRX`，Wintun TUN 模式按需使用 `LocalSystem`，严禁对普通用户可写目录注册服务或提权 | 兼顾最小权限与 Wintun 驱动权限要求，杜绝本地提权路径 | `internal/daemon/windows_service.go`、`windows_policy.go`、`internal/fileutil/fileutil_windows.go` |
+| Windows 跨权限命名管道（`\\.\pipe\hs-prx-system-svc`）强制防抢占、`SECURITY_IDENTIFICATION` 防冒充且绝不向非管理员返回 `desktop_key` | 桌面端安全发现并附着系统服务，同时严格守住权限隔离边界 | `internal/daemon/win_pipe_ipc*.go` |
+| Windows 流量接管同时支持免 UAC WinINet 系统代理（保留原备份 + 崩溃自动还原）与内置 sing-box Wintun TUN（动态 WFP 会话） | 兼顾免管理员开箱即用与全流量接管能力，避免残留断网 | `internal/sysproxy/*`、`internal/singbox/compiler.go`、`internal/app/engine.go` |
 
 ## 七、外部依赖与资源
 
@@ -118,6 +129,39 @@
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
+
+### 2026-12-16 · v1.16.0 Windows 全形态版本（V1 + V2）、系统代理自动接管与 Wintun TUN 模式（Antigravity CLI + Codex 交叉评审）
+
+- **改动内容（按方案顺序完成全部 V1 P0–P4 与 V2 1–3，零第三方 Go 依赖）**：
+  1. **V1-P0 双入口与构建工具链**：抽离 `internal/cli/`，建立 `cmd/hs-prx`（无头 CLI + Windows SCM 服务）与 `cmd/hs-prx-desktop`（`-tags desktop -H=windowsgui`）；引入微软官方 BSD-3 `WebView2.h`；扩展 `scripts/fetch-bundled-assets.sh` 支持拉取校验 Windows `amd64`/`arm64` 版 `sing-box v1.14.6` 与 `WebView2Loader.dll`。
+  2. **V1-P1 跨平台核心、流量接管与强制本地认证**：
+     - 新建 `internal/fileutil`（原子写入含 Windows 共享冲突重试、高位哨兵字节锁、受保护 SDDL 目录创建、NTFS DACL 非管理员可写检查、`FileIdentity`、共享桌面激活管道名）；
+     - 落地 Windows Known Folder 作用域隔离（`--scope user|system`，`%LOCALAPPDATA%\HS-PRX` 与 `%ProgramData%\HS-PRX`，可选 `hs-prx.portable`）；
+     - 落地 Windows 强制本地认证（关闭匿名回环放行、禁 `?dk=` 与桌面 Cookie、新增正反安全单测 `local_auth_test.go`）；
+     - 落地 WinINet 系统代理自动接管（`internal/sysproxy`：原始备份保护、不覆盖用户外部修改、崩溃与停核自动还原、异常残留启动恢复 `RecoverStale`）、Wintun TUN 编译器与权限检查（`internal/singbox/compiler.go`、`internal/app/engine.go`）、`PROC_THREAD_ATTRIBUTE_JOB_LIST` 原子绑定 Job Object、版本化内核目录与失败自动隔离回滚、CLI `sysproxy`/`tun` 与 API `/api/sysproxy`、`/api/tun`。
+  3. **V1-P2 个人桌面版与 WebView2 集成**：纯 C11 `WebView2.h` 宿主（精确同源 `X-HS-PRX-Desktop-Key` 请求头注入、外部链接放行、崩溃自恢复、初始化失败中文诊断弹窗）、Win32 高分屏 Per-Monitor V2 DPI、深色标题栏、托盘图标与右键菜单（含系统代理与 Wintun TUN 快捷开关）、同用户命名管道单实例唤起、设置页「Windows 流量接管」卡片。
+  4. **V1-P3 Windows Service (SCM) 与作用域隔离**：纯 Go `advapi32.dll` 实现 `HKCU\...\Run` 登录后托盘自启、SCM 系统服务安装/卸载/只读状态查询（默认 `NT SERVICE\HS-PRX`，`--tun` 为 `LocalSystem`，严禁对普通用户可写目录注册或提权）及原生 `StartServiceCtrlDispatcherW` 服务运行时（支持休眠唤醒事件与重启退出码）。
+  5. **V1-P4 打包、三通道受信任升级、Ed25519 签名与 CI/Release**：实现 Per-User 安装器 / 便携 ZIP / 机器级安装器三通道外部协调器升级（`__win-apply-update`）、白名单防穿越 ZIP 解压、Ed25519 签名工具 `cmd/sign-manifest`、多尺寸 `.ico` 生成器 `scripts/gen-win-ico.go`、Windows `.manifest`/`.rc`/Inno Setup `.iss`、`scripts/build-windows.sh`、`Makefile` Windows 目标以及 `.github/workflows/ci.yml`（`test-windows` + `test-windows-arm64`）与 `release.yml`（含公钥/私钥一致性强校验）。
+  6. **V2-1 跨权限命名管道与服务附着**：实现 `\\.\pipe\hs-prx-system-svc`（`FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS` + 客户端 `SECURITY_IDENTIFICATION` + 所有者 SID 防抢占校验 + 仅管理员返回 `desktop_key`），`HS-PRX-Desktop.exe` 自动发现并附着运行中的 Windows 系统服务，设置页展示「已附着系统服务」徽章。
+  7. **V2-2 一键升级为 Windows 系统服务向导**：新增 `internal/daemon/win_migrate*.go`、`POST /api/daemon/migrate-to-service`、`hs-prx daemon migrate-windows [--tun]` 与设置页迁移向导弹窗（原子迁移配置/规则/统计、不复制桌面密钥与运行锁、绝不对用户可写目录提权）。
+  8. **V2-3 任务栏 Popover、Action Center 通知与 `install.ps1`**：为任务栏吸附状态卡补充 Windows 11 原生圆角（`DWMWA_WINDOW_CORNER_PREFERENCE`）、四边任务栏自适应定位与 Esc 关闭，注册显式 `HSPRX.Desktop` AppUserModelID 接入 Windows 通知中心，新增 `scripts/install.ps1`（优先直连官方 GitHub 校验 `SHA256SUMS.txt`）。
+- **独立安全与可靠性交叉评审（Codex Astra 6.3 `--sandbox read-only`）与全量修复**：
+  - 共确认并修复 **7 项 P1 + 6 项 P2（全部 13 项）**：
+    - 内核崩溃停机/重试前立即恢复 WinINet 系统代理防止断网残留；
+    - `sysproxy.Restore()` 读注册表出错返回错误并保留备份，且用户主动关闭代理后不再强制恢复旧代理；`wininetBackend.Read()` 不吞注册表读错；
+    - 统一桌面端激活管道与升级协调器退出管道至共享 `fileutil.DesktopActivatePipeName` 并校验 JSON 退出回执；
+    - 便携版升级回滚失败保留对应备份并汇总报错；系统服务迁移失败按原有配置状态准确恢复或清理；
+    - `installWindowsSystem` 与机器级更新协调器严格确认旧服务进入 `SERVICE_STOPPED` 后再修改/安装，重启失败显式报错；
+    - `/api/sysproxy/restore` 与离线 `hs-prx sysproxy restore` 统一持久化关闭自动接管并校验写入错误；
+    - WebView2 异步初始化与控制器创建失败释放残余 COM 对象并给出中文错误提示；
+    - `scripts/install.ps1` 明确拒绝 `-Headless`/`-Portable` 与 `-InstallService`/`-EnableTUN` 冲突组合；
+    - `.github/workflows/release.yml` 强制检查公钥与私钥配置一致并在发布前用内置公钥实测验签 `SHA256SUMS.txt.sig`。
+- **本地验证情况**：
+  - `go vet ./...`、`go vet -tags desktop ./...`、`go test -race ./...`（19 包 294 项）、`go test -tags desktop -race ./...`（19 包 295 项）、`make build`、`node --check internal/ui/static/app.js`、`shellcheck scripts/build-windows.sh scripts/fetch-bundled-assets.sh` 全部通过，`go.mod` 零第三方依赖；
+  - `GOOS=windows GOARCH=amd64/arm64 CGO_ENABLED=0 go vet ./...` 及 LLVM-MinGW UCRT `scripts/build-windows.sh` 双架构完整构建通过，产出 `hs-prx-1.16.0-windows-{amd64,arm64}.zip` 与 `-headless.zip`（含嵌入 `.ico`/`.manifest`/`VERSIONINFO` `.syso`、校验过的 `hs-prx-core.exe`、`WebView2Loader.dll` 与 8 套 `.srs` 规则）；`cmd/sign-manifest` 密钥生成 / 签名 / 验签回环通过。
+- **没做 / 待确认与待验证**：
+  - 尚未推送 `main`、未打 `v1.16.0` 标签、未发布 Release（按红线先向用户确认发布范围及是否配置 GitHub Ed25519 签名密钥）；
+  - Windows 实机图形/Wintun/SCM/Inno Setup/PowerShell 行为尚未在真实 Windows 主机上执行，推送后将由 `test-windows` / `test-windows-arm64` CI 与 Windows 实机补测。
 
 ### 2026-12-15 · v1.15.1 直连 DNS 冗余测速、未命中流量直连兜底、DNS 分流整合、节点图标快切与设置页/动效精修（Antigravity CLI）
 

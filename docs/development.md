@@ -212,3 +212,21 @@ docker exec hsprx-e2e sh -c 'systemctl is-system-running --wait; dpkg -i /pkgs/h
 | Linux 桌面第二次启动后，已运行的实例崩溃（1.12.0 开发中发现） | WebKitGTK 的 JavaScriptCore 用 `SIGUSR1` 暂停 GC 线程，不能再用这个信号做单实例唤起；改用数据目录 `runtime/desktop-activate.sock` |
 | 让其他模型 / 智能体审查时动到了宿主的系统服务 | 非只读模式的审查会运行 `daemon install/uninstall`、`app` 等代码路径，曾对用户域 `io.hsprx.daemon` 执行 `launchctl bootout`。审查一律用只读模式，或在提示词里禁止这些命令并要求记录 PID；系统级行为放进容器里测 |
 | 在无窗口管理器的 Xvfb 里用 `xdotool windowclose` 测关闭窗口，程序报 `BadDrawable` 退出码 1 | 该命令直接销毁 X 窗口，不是真实的关闭操作；测试要发送 `WM_DELETE_WINDOW` 客户端消息 |
+| `llvm-windres` 编译 `.rc` 时传 `-D STR="1.16.0"` 或给 `aarch64-w64-mingw32-windres` 传 `-F pe-arm64` 报错 | `scripts/build-windows.sh` 改为生成临时 `version.rh` 并在 `.rc` 中直接使用数值常量（不 `#include <winver.h>`），前缀版 `*-windres` 不传 `-F` |
+| Go `-race` 在 `windows/arm64` 上不受上游支持 | CI 的 `test-windows`（`windows-latest` `amd64`）跑 `go test -race`，`test-windows-arm64`（`windows-11-arm`）跑 `go test ./...` |
+| `scripts/fetch-bundled-assets.sh` 读取环境变量 `OUT_DIR` 而非位置参数 `$1` | `scripts/build-windows.sh` 必须显式传入 `OUT_DIR="$STAGE_DIR"`，避免覆盖外层 `OUT_DIR` |
+
+---
+
+## Windows 交叉构建与 Ed25519 发布签名配置
+
+- **本地交叉构建（macOS / Linux + LLVM-MinGW UCRT）**：
+  - 安装 `llvm-mingw` UCRT 工具链并加入 `PATH`，执行：
+    ```bash
+    GOARCH=amd64 MODE=both PACKAGE=0 ./scripts/build-windows.sh
+    GOARCH=arm64 MODE=both PACKAGE=0 ./scripts/build-windows.sh
+    ```
+  - 在装有 Inno Setup 6（`ISCC.exe`）的 Windows 主机或 GitHub Actions（`windows-latest` / `windows-11-arm`）上设置 `PACKAGE=1` 即可同时产出 Per-User 与 Machine `.exe` 安装包。
+- **Ed25519 发布清单签名（`SHA256SUMS.txt.sig`）**：
+  - 使用内置工具生成密钥对：`go run ./cmd/sign-manifest -keygen -out-key release.key`；
+  - 将公钥 hex 写入 GitHub 仓库变量 `RELEASE_SIGNING_PUBLIC_KEYS`，将私钥写入受保护的 GitHub Secret `RELEASE_SIGNING_PRIVATE_KEY`（两者必须同时配置，Release 工作流会在发布前强制校验签名与公钥匹配）。

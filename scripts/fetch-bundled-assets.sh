@@ -127,10 +127,41 @@ if [ "$need_download" = "1" ]; then
   fi
 fi
 
+extract_zip() {
+  local src="$1"
+  local dst="$2"
+  local member="${3:-}"
+  if command -v unzip >/dev/null 2>&1; then
+    if [ -n "$member" ]; then
+      unzip -q -o "$src" "$member" -d "$dst"
+    else
+      unzip -q -o "$src" -d "$dst"
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, sys, zipfile
+src, dst, member = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(src, "r") as z:
+    if member:
+        z.extract(member, dst)
+    else:
+        z.extractall(dst)
+' "$src" "$dst" "$member"
+  elif command -v powershell.exe >/dev/null 2>&1; then
+    local win_src win_dst
+    win_src="$(cygpath -w "$src")"
+    win_dst="$(cygpath -w "$dst")"
+    powershell.exe -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${win_src}', '${win_dst}')"
+  else
+    echo "Error: neither unzip, python3, nor powershell.exe available to extract $src" >&2
+    exit 1
+  fi
+}
+
 TMP_EXTRACT="$(mktemp -d)"
 trap 'rm -rf "$TMP_EXTRACT"' EXIT
 if [ "$ARCHIVE_EXT" = "zip" ]; then
-  unzip -q "$ARCHIVE_PATH" -d "$TMP_EXTRACT"
+  extract_zip "$ARCHIVE_PATH" "$TMP_EXTRACT"
 else
   tar -xzf "$ARCHIVE_PATH" -C "$TMP_EXTRACT"
 fi
@@ -183,7 +214,7 @@ if [ "$TARGET_OS" = "windows" ] && [ "$BUNDLE_WEBVIEW2" = "1" ]; then
   fi
   WV2_TMP="$TMP_EXTRACT/webview2"
   mkdir -p "$WV2_TMP"
-  unzip -q -o "$WV2_PATH" "build/native/${WV2_ARCH}/WebView2Loader.dll" -d "$WV2_TMP"
+  extract_zip "$WV2_PATH" "$WV2_TMP" "build/native/${WV2_ARCH}/WebView2Loader.dll"
   install -m 0755 "$WV2_TMP/build/native/${WV2_ARCH}/WebView2Loader.dll" "$OUT_DIR/WebView2Loader.dll"
   WV2_BUNDLED=1
 fi

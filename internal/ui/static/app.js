@@ -70,7 +70,8 @@ const TEXT = {
 
 const URL_PARAMS = new URLSearchParams(window.location.search);
 const IS_POPOVER = URL_PARAMS.get('view') === 'popover';
-const HAS_NATIVE_BRIDGE = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hsprx);
+const HAS_WEBVIEW2_BRIDGE = !!(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function');
+const HAS_NATIVE_BRIDGE = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hsprx) || HAS_WEBVIEW2_BRIDGE;
 let serverConfirmedDesktop = null;
 function isDesktopClient() {
   if (HAS_NATIVE_BRIDGE) return true;
@@ -78,6 +79,7 @@ function isDesktopClient() {
   return URL_PARAMS.get('desktop') === '1' && !!URL_PARAMS.get('dk');
 }
 let apiToken = (() => {
+  if (HAS_WEBVIEW2_BRIDGE) return '';
   const fromURL = URL_PARAMS.get('token') || '';
   if (fromURL) {
     try { localStorage.setItem('hs-prx-api-token', fromURL); } catch {}
@@ -230,6 +232,10 @@ function postNative(payload) {
   try {
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hsprx) {
       window.webkit.messageHandlers.hsprx.postMessage(payload);
+      return true;
+    }
+    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+      window.chrome.webview.postMessage(payload);
       return true;
     }
   } catch {}
@@ -2294,10 +2300,28 @@ function renderClientCapabilities() {
 
   if (deskCard) {
     deskCard.classList.toggle('hidden', !showDeskCard);
-    const hasPopoverUI = status.os === 'darwin';
+    const hasPopoverUI = status.os === 'darwin' || status.os === 'windows';
     deskCard.querySelectorAll('[data-macos-popover-opt="1"]').forEach(row => {
       row.classList.toggle('hidden', !hasPopoverUI);
     });
+    if (status.os === 'windows') {
+      const popRow = document.getElementById('deskPopoverChk')?.closest('.group-row');
+      if (popRow) {
+        const t = popRow.querySelector('.row-title');
+        const s = popRow.querySelector('.row-sub');
+        if (t) t.textContent = '吸附任务栏状态卡';
+        if (s) s.textContent = '左键点击系统托盘图标弹出精简状态卡';
+      }
+      const dockRow = document.getElementById('deskHideDockChk')?.closest('.group-row');
+      if (dockRow) dockRow.classList.add('hidden');
+      const mbRow = document.getElementById('deskHideMenuBarChk')?.closest('.group-row');
+      if (mbRow) {
+        const t = mbRow.querySelector('.row-title');
+        const s = mbRow.querySelector('.row-sub');
+        if (t) t.textContent = '隐藏系统托盘图标';
+        if (s) s.textContent = '开启后将始终展示独立主窗口，防止无法唤起';
+      }
+    }
   }
   if (daemonCard) daemonCard.classList.toggle('hidden', !showDaemonCard);
 
@@ -2305,9 +2329,25 @@ function renderClientCapabilities() {
     daemonAppBtn.classList.toggle('hidden', !deskClient);
   }
   if (daemonHelpSub) {
-    daemonHelpSub.textContent = deskClient
-      ? '「开机后台自启」与「登录后托盘自启」可安全同时开启：后台服务免登录运行，托盘进程自动附着且全局仅保留一个状态栏图标'
-      : '点击「开机后台自启」将自动配置 systemd 系统服务，服务器重启后自动运行';
+    if (status.os === 'windows') {
+      daemonHelpSub.textContent = deskClient
+        ? '「登录后托盘自启」免管理员权限（HKCU Run）；「Windows 系统服务」开机免登录后台运行，使用独立 %ProgramData%\\HS-PRX 配置目录'
+        : 'Windows 系统服务由管理员通过 hs-prx --scope system daemon install --system 管理';
+    } else {
+      daemonHelpSub.textContent = deskClient
+        ? '「开机后台自启」与「登录后托盘自启」可安全同时开启：后台服务免登录运行，托盘进程自动附着且全局仅保留一个状态栏图标'
+        : '点击「开机后台自启」将自动配置 systemd 系统服务，服务器重启后自动运行';
+    }
+  }
+  const winMigBtn = document.getElementById('winMigrateSvcBtn');
+  const winSvcRow = document.getElementById('winSvcAttachedRow');
+  const isWin = status.os === 'windows';
+  const isWinSvc = !!(caps.deploy && caps.deploy.env === 'windows_service');
+  if (winMigBtn) {
+    winMigBtn.classList.toggle('hidden', !(isWin && deskClient && !isWinSvc));
+  }
+  if (winSvcRow) {
+    winSvcRow.classList.toggle('hidden', !(isWin && isWinSvc));
   }
 
   // Hide desktop-only notification, category switches & critical popup controls in Web Management UI.
@@ -2352,7 +2392,9 @@ function renderWebAccessRow() {
       webStateBadge.textContent = '已开启';
       webStateBadge.className = 'pill-badge ok';
     } else {
-      webStateBadge.textContent = status.os === 'darwin' ? '已关闭（macOS 默认）' : '已关闭';
+      webStateBadge.textContent = status.os === 'darwin'
+        ? '已关闭（macOS 默认）'
+        : (status.os === 'windows' ? '已关闭（Windows 默认）' : '已关闭');
       webStateBadge.className = 'pill-badge';
     }
   }
@@ -2381,6 +2423,10 @@ function renderWebAccessRow() {
         webSub.textContent = 'macOS 桌面版默认关闭外部浏览器访问（HS-PRX.app 桌面客户端与命令行不受影响）；如需在浏览器管理请手动开启';
       } else if (deployEnv === 'macos_headless') {
         webSub.textContent = 'macOS 默认关闭外部浏览器访问（命令行不受影响）；打开右侧开关或在终端执行 hs-prx web on 即可访问';
+      } else if (deployEnv === 'windows_desktop') {
+        webSub.textContent = 'Windows 默认关闭外部浏览器访问并启用强制本地认证；如需在浏览器管理请先设置账号密码再手动开启';
+      } else if (deployEnv === 'windows_service' || deployEnv === 'windows_headless') {
+        webSub.textContent = 'Windows 默认关闭外部浏览器访问；如需开启请在终端执行 hs-prx web enable 设置凭据后开启';
       } else if (deployEnv === 'linux_desktop') {
         webSub.textContent = '已关闭外部浏览器访问（Linux 桌面端与命令行不受影响）；打开右侧开关或执行 hs-prx web on 后可通过浏览器访问';
       } else {
@@ -4952,6 +4998,7 @@ function renderSystem() {
     setSw(f.id, enabled);
   });
   updateNotifyEventsSummaryBadge();
+  renderWindowsTakeoverCard();
 
   const mirrorBadge = document.getElementById('mirrorSummaryBadge');
   if (mirrorBadge) {
@@ -9043,6 +9090,46 @@ document.getElementById('daemonUninstallBtn').addEventListener('click', async e 
   }
 });
 
+const winMigSvcBtnEl = document.getElementById('winMigrateSvcBtn');
+if (winMigSvcBtnEl) {
+  winMigSvcBtnEl.addEventListener('click', () => {
+    openModal('升级为 Windows 系统服务', `
+      <div class="stack-sm">
+        <div class="row-sub">此向导会将个人版配置与规则集安全迁移至受管理员保护的 <code class="mono">%ProgramData%\\HS-PRX</code>，并注册 Windows 系统服务（开机免登录自动运行）。</div>
+        <div class="row-sub">迁移过程中不会复制桌面密钥或运行锁；完成后重启桌面客户端将自动通过受信任命名管道附着到系统服务。</div>
+        <label class="field" style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:6px;">
+          <input type="checkbox" id="winMigEnableTUNChk" style="width:auto;margin-top:3px;" />
+          <span><strong>启用 LocalSystem 权限以支持 Wintun TUN 虚拟网卡模式</strong><br/><span class="small muted">不勾选则使用最小权限虚拟服务账号 <code class="mono">NT SERVICE\\HS-PRX</code>（推荐仅做代理网关时使用）</span></span>
+        </label>
+        <div class="row-actions" style="justify-content:flex-end;margin-top:12px;">
+          <button type="button" class="btn sm" id="winMigCancelBtn">取消</button>
+          <button type="button" class="btn sm primary" id="winMigConfirmBtn">确认迁移</button>
+        </div>
+      </div>
+    `);
+    const cancelBtn = document.getElementById('winMigCancelBtn');
+    const confirmBtn = document.getElementById('winMigConfirmBtn');
+    if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
+    if (confirmBtn) {
+      confirmBtn.addEventListener('click', async () => {
+        const enableTUN = !!document.getElementById('winMigEnableTUNChk')?.checked;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = '迁移并等待 UAC 授权…';
+        try {
+          const data = await api('POST', '/api/daemon/migrate-to-service', { enable_tun: enableTUN });
+          closeModal();
+          toast(data.message || '已成功迁移并启动 Windows 系统服务', 6000);
+          await refreshDaemonStatus();
+        } catch (err) {
+          toast(err.message || '迁移 Windows 系统服务失败', 7000);
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = '确认迁移';
+        }
+      });
+    }
+  });
+}
+
 // 配置与节点导入 / 导出（跨设备一键迁移）
 function inspectBackupPreview(scope, rawText) {
   const trimmed = String(rawText || '').trim();
@@ -9584,3 +9671,163 @@ fetchAuthInfo().then(() => refresh()).then(() => {
   }
   setTimeout(() => document.body.classList.add('ui-ready'), 120);
 });
+
+// ---- Windows Traffic Takeover Card (System Proxy + Wintun TUN) ----
+let winTakeoverInFlight = 0;
+
+function renderWindowsTakeoverCard() {
+  const card = document.getElementById('winTakeoverCard');
+  if (!card || !status || IS_POPOVER) return;
+  const caps = status.capabilities || {};
+  const show = !!(caps.system_proxy_takeover || caps.wintun_tun);
+  card.classList.toggle('hidden', !show);
+  if (!show || winTakeoverInFlight > 0) return;
+
+  const spCfg = status.system_proxy_config || {};
+  const spSt = status.system_proxy_status || {};
+  const tunCfg = status.tun_config || {};
+  const tunSt = status.tun_status || {};
+
+  const badge = document.getElementById('winTakeoverBadge');
+  if (badge) {
+    if (tunSt.active) {
+      badge.textContent = 'Wintun TUN 运行中';
+      badge.className = 'pill-badge ok';
+    } else if (spSt.active && spCfg.enabled) {
+      badge.textContent = `系统代理 · ${spSt.server || ''}`;
+      badge.className = 'pill-badge ok';
+    } else {
+      badge.textContent = '纯净网关';
+      badge.className = 'pill-badge';
+    }
+  }
+
+  const spRow = document.getElementById('winSysProxyRow');
+  const spEpRow = document.getElementById('winSysProxyEpRow');
+  if (spRow) spRow.classList.toggle('hidden', !caps.system_proxy_takeover);
+  if (spEpRow) spEpRow.classList.toggle('hidden', !caps.system_proxy_takeover);
+  setSwitch(document.getElementById('winSysProxyChk'), !!spCfg.enabled);
+  const spBadge = document.getElementById('winSysProxyBadge');
+  if (spBadge) {
+    if (spSt.active && spCfg.enabled) {
+      spBadge.textContent = spSt.server || '已接管';
+      spBadge.className = 'pill-badge mono ok';
+    } else if (spSt.stale_detected) {
+      spBadge.textContent = '检测到残留';
+      spBadge.className = 'pill-badge mono warn';
+    } else {
+      spBadge.textContent = '未开启';
+      spBadge.className = 'pill-badge mono';
+    }
+  }
+
+  const tunRow = document.getElementById('winTunRow');
+  const tunEpRow = document.getElementById('winTunEpRow');
+  const tunStrictRow = document.getElementById('winTunStrictRow');
+  if (tunRow) tunRow.classList.toggle('hidden', !caps.wintun_tun);
+  if (tunEpRow) tunEpRow.classList.toggle('hidden', !caps.wintun_tun);
+  if (tunStrictRow) tunStrictRow.classList.toggle('hidden', !caps.wintun_tun);
+  setSwitch(document.getElementById('winTunChk'), !!tunCfg.enabled);
+  const tunBadge = document.getElementById('winTunBadge');
+  if (tunBadge) {
+    if (tunSt.active) {
+      tunBadge.textContent = `${tunSt.interface_name || 'hs-prx-tun'} · ${tunSt.stack || 'mixed'}`;
+      tunBadge.className = 'pill-badge mono ok';
+    } else if (tunSt.needs_elevation) {
+      tunBadge.textContent = '需管理员 / 系统服务';
+      tunBadge.className = 'pill-badge mono warn';
+    } else {
+      tunBadge.textContent = '未开启';
+      tunBadge.className = 'pill-badge mono';
+    }
+  }
+  const tunPrivHint = document.getElementById('winTunPrivHint');
+  if (tunPrivHint) {
+    tunPrivHint.textContent = tunSt.needs_elevation
+      ? '当前为普通用户权限；请以管理员身份运行或迁移为 Windows 系统服务（LocalSystem）后再开启 TUN'
+      : '已具备 Wintun 驱动权限；TUN 将跟随所选端口的节点分组与故障转移规则';
+  }
+  const stackSel = document.getElementById('winTunStackSel');
+  if (stackSel) stackSel.value = tunCfg.stack || 'mixed';
+  setSwitch(document.getElementById('winTunStrictChk'), tunCfg.strict_route !== false);
+
+  const eps = (status.endpoints || []).map(er => er.endpoint).filter(Boolean);
+  const fillEpSelect = (selId, currentId, onlyHTTP) => {
+    const sel = document.getElementById(selId);
+    if (!sel) return;
+    const opts = ['<option value="">自动选择首个可用端口</option>'];
+    eps.forEach(ep => {
+      if (onlyHTTP && ep.protocol === 'socks5') return;
+      opts.push(`<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (:${ep.port} · ${escapeHtml(ep.protocol)})</option>`);
+    });
+    sel.innerHTML = opts.join('');
+    sel.value = currentId || '';
+  };
+  fillEpSelect('winSysProxyEpSel', spCfg.endpoint_id || '', true);
+  fillEpSelect('winTunEpSel', tunCfg.endpoint_id || '', false);
+}
+
+(function bindWindowsTakeoverHandlers() {
+  const spChk = document.getElementById('winSysProxyChk');
+  const spEpSel = document.getElementById('winSysProxyEpSel');
+  const spRestoreBtn = document.getElementById('winSysProxyRestoreBtn');
+  const tunChk = document.getElementById('winTunChk');
+  const tunEpSel = document.getElementById('winTunEpSel');
+  const tunStackSel = document.getElementById('winTunStackSel');
+  const tunStrictChk = document.getElementById('winTunStrictChk');
+
+  const saveSysProxy = async payload => {
+    winTakeoverInFlight++;
+    try {
+      await api('PUT', '/api/sysproxy', payload);
+      toast(payload.enabled === false ? '已关闭系统代理并恢复原设置' : '系统代理设置已更新');
+      await refresh();
+    } catch (err) {
+      toast(err.message || '更新系统代理失败');
+      await refresh();
+    } finally {
+      winTakeoverInFlight = Math.max(0, winTakeoverInFlight - 1);
+    }
+  };
+  if (spChk) spChk.addEventListener('change', () => saveSysProxy({ enabled: spChk.checked, endpoint_id: spEpSel ? spEpSel.value : '' }));
+  if (spEpSel) spEpSel.addEventListener('change', () => saveSysProxy({ enabled: spChk ? spChk.checked : false, endpoint_id: spEpSel.value }));
+  if (spRestoreBtn) {
+    spRestoreBtn.addEventListener('click', async () => {
+      winTakeoverInFlight++;
+      try {
+        await api('POST', '/api/sysproxy/restore', { force: true });
+        toast('已恢复 Windows 系统代理设置');
+        await refresh();
+      } catch (err) {
+        toast(err.message || '恢复系统代理失败');
+      } finally {
+        winTakeoverInFlight = Math.max(0, winTakeoverInFlight - 1);
+      }
+    });
+  }
+
+  const saveTUN = async payload => {
+    winTakeoverInFlight++;
+    try {
+      await api('PUT', '/api/tun', payload);
+      toast(payload.enabled ? 'Wintun TUN 虚拟网卡模式已开启' : 'Wintun TUN 设置已更新');
+      await refresh();
+    } catch (err) {
+      toast(err.message || '更新 Wintun TUN 失败');
+      await refresh();
+    } finally {
+      winTakeoverInFlight = Math.max(0, winTakeoverInFlight - 1);
+    }
+  };
+  const collectTUN = enabledOverride => ({
+    enabled: enabledOverride !== undefined ? enabledOverride : (tunChk ? tunChk.checked : false),
+    endpoint_id: tunEpSel ? tunEpSel.value : '',
+    stack: tunStackSel ? tunStackSel.value : 'mixed',
+    strict_route: tunStrictChk ? tunStrictChk.checked : true,
+    disable_system_proxy: enabledOverride === true
+  });
+  if (tunChk) tunChk.addEventListener('change', () => saveTUN(collectTUN(tunChk.checked)));
+  if (tunEpSel) tunEpSel.addEventListener('change', () => saveTUN(collectTUN()));
+  if (tunStackSel) tunStackSel.addEventListener('change', () => saveTUN(collectTUN()));
+  if (tunStrictChk) tunStrictChk.addEventListener('change', () => saveTUN(collectTUN()));
+})();

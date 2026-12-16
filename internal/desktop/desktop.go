@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -226,7 +227,9 @@ func desktopAPIDo(baseURL, token, desktopKey, method, path string, body any, out
 	}
 	if desktopKey != "" {
 		req.Header.Set("X-HS-PRX-Desktop-Key", desktopKey)
-		req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: desktopKey})
+		if runtime.GOOS != "windows" {
+			req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: desktopKey})
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -290,7 +293,10 @@ func watchAttachedDaemon(ctx context.Context, target *AttachTarget, baseURL, tok
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		if desktopKey != "" {
-			req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: desktopKey})
+			req.Header.Set("X-HS-PRX-Desktop-Key", desktopKey)
+			if runtime.GOOS != "windows" {
+				req.AddCookie(&http.Cookie{Name: "hs_prx_desktop", Value: desktopKey})
+			}
 		}
 		resp, err := client.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {

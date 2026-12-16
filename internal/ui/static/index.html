@@ -757,8 +757,77 @@
         </div>
 
         <div class="sys-columns top-gap" id="sysColumns">
-          <!-- 左列：窗口状态栏、健康检测、内核与规则更新 -->
+          <!-- 左列：Windows 流量接管、窗口状态栏、健康检测、内核与规则更新 -->
           <div class="sys-col">
+            <div class="surface sys-card hidden" id="winTakeoverCard">
+              <div class="sys-card-head">
+                <div class="card-head-group">
+                  <span class="card-head">Windows 流量接管</span>
+                  <span class="pill-badge" id="winTakeoverBadge">纯净网关</span>
+                </div>
+                <button type="button" class="btn sm" id="winSysProxyRestoreBtn" title="恢复系统代理到接管前设置">恢复系统代理</button>
+              </div>
+              <div class="group-list sys-card-list">
+                <div class="group-row compact" id="winSysProxyRow">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span>系统代理自动接管（WinINet）</span>
+                      <span class="pill-badge mono" id="winSysProxyBadge">未开启</span>
+                    </div>
+                    <div class="row-sub" id="winSysProxySub">无需管理员权限，自动接管浏览器与系统应用 HTTP/HTTPS 流量；退出或停止内核时自动恢复原设置</div>
+                  </div>
+                  <label class="switch" title="开启或关闭 Windows 系统代理接管">
+                    <input type="checkbox" id="winSysProxyChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="group-row compact" id="winSysProxyEpRow">
+                  <div class="row-main">
+                    <div class="row-title">系统代理绑定端口</div>
+                    <div class="row-sub">仅支持免认证的 Mixed / HTTP 代理端口</div>
+                  </div>
+                  <select id="winSysProxyEpSel"></select>
+                </div>
+                <div class="group-row compact" id="winTunRow">
+                  <div class="row-main">
+                    <div class="row-title">
+                      <span>Wintun TUN 虚拟网卡模式</span>
+                      <span class="pill-badge mono" id="winTunBadge">未开启</span>
+                    </div>
+                    <div class="row-sub" id="winTunSub">通过 sing-box 内置 Wintun 驱动接管整机流量（支持不支持系统代理的终端、游戏与应用；需管理员权限或系统服务）</div>
+                  </div>
+                  <label class="switch" title="开启或关闭 Wintun TUN 虚拟网卡模式">
+                    <input type="checkbox" id="winTunChk" />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+                <div class="group-row compact" id="winTunEpRow">
+                  <div class="row-main">
+                    <div class="row-title">TUN 跟随节点池与协议栈</div>
+                    <div class="row-sub" id="winTunPrivHint">跟随所选端口的节点分组与故障转移规则</div>
+                  </div>
+                  <div class="inline-controls">
+                    <select id="winTunEpSel"></select>
+                    <select id="winTunStackSel">
+                      <option value="mixed">mixed（推荐）</option>
+                      <option value="system">system</option>
+                      <option value="gvisor">gvisor</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="group-row compact" id="winTunStrictRow">
+                  <div class="row-main">
+                    <div class="row-title">TUN 严格路由（防 DNS 泄漏）</div>
+                    <div class="row-sub">通过 Windows 动态 WFP 会话阻止绕过 TUN 的明文 DNS 泄漏</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" id="winTunStrictChk" checked />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
             <div class="surface sys-card" id="desktopSettingsCard">
               <div class="sys-card-head">
                 <span class="card-head">窗口与状态栏</span>
@@ -970,8 +1039,15 @@
                 <div class="row-actions">
                   <button class="btn sm primary" id="daemonInstallServeBtn">开机后台自启</button>
                   <button class="btn sm" id="daemonInstallAppBtn">登录后托盘自启</button>
+                  <button class="btn sm hidden" id="winMigrateSvcBtn">迁移为系统服务</button>
                   <button class="btn sm danger-outline" id="daemonUninstallBtn">卸载自启</button>
                 </div>
+              </div>
+              <div class="group-row compact hidden" id="winSvcAttachedRow">
+                <div class="row-main">
+                  <div class="row-sub" id="winSvcAttachedText">当前桌面端已通过受信任命名管道附着到 Windows 系统服务（%ProgramData%\HS-PRX）</div>
+                </div>
+                <span class="pill-badge ok" id="winSvcAttachedBadge">已附着系统服务</span>
               </div>
             </div>
 

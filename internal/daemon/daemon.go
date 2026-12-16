@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/6667084/HS-PRX/internal/config"
 )
@@ -62,10 +61,13 @@ var reSafeUsername = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 type InstallOptions struct {
 	Mode   string // "serve" (default) | "app" (desktop tray minimized on login)
-	System bool   // Install system-wide LaunchDaemon (/Library/LaunchDaemons) or systemd (/etc/systemd/system)
+	System bool   // Install system-wide LaunchDaemon (/Library/LaunchDaemons), systemd (/etc/systemd/system), or Windows SCM Service
 	User   string // Target non-root user for system-wide daemon so config/data paths & permissions stay aligned
 	// MemoryMax is an optional systemd MemoryMax= value (e.g. "512M", "1G", "80%"); Linux only.
 	MemoryMax string
+	// EnableTUN installs the Windows SCM Service under LocalSystem so sing-box Wintun TUN mode has kernel driver permission.
+	// Default false uses least-privilege NT SERVICE\HS-PRX virtual service account. Windows only.
+	EnableTUN bool
 }
 
 type Info struct {
@@ -73,6 +75,7 @@ type Info struct {
 	Scope           string `json:"scope,omitempty"` // "" | "user" | "system" | "both"
 	Mode            string `json:"mode,omitempty"`
 	ServiceFile     string `json:"service_file"`
+	ServiceAccount  string `json:"service_account,omitempty"`
 	Installed       bool   `json:"installed"`
 	Running         bool   `json:"running"`
 	PID             int    `json:"pid,omitempty"`
@@ -90,6 +93,11 @@ type Info struct {
 
 func ServiceFilePath(system bool) (string, error) {
 	switch runtime.GOOS {
+	case "windows":
+		if system {
+			return WindowsSCMDisplayPath, nil
+		}
+		return WindowsRunDisplayPath, nil
 	case "darwin":
 		if system {
 			return filepath.Join("/Library/LaunchDaemons", MacOSSystemLabel+".plist"), nil
@@ -120,6 +128,9 @@ func ServiceFilePath(system bool) (string, error) {
 // WebSystemManageable reports whether system-level auto-start installation/uninstallation
 // can execute directly from a headless Web API call without an interactive OS GUI prompt.
 func WebSystemManageable() bool {
+	if runtime.GOOS == "windows" {
+		return isProcessElevated()
+	}
 	if runtime.GOOS != "linux" {
 		return false
 	}
@@ -156,7 +167,7 @@ const SandboxedSystemdHint = "HS-PRX 服务运行在 systemd 安全沙箱中（P
 	"请在服务器终端执行：sudo systemctl enable --now hs-prx（开启）或 sudo systemctl disable --now hs-prx（关闭）"
 
 func isReadOnlyFSErr(err error) bool {
-	return errors.Is(err, syscall.EROFS)
+	return isReadOnlyFSError(err)
 }
 
 // InstallPrivileged installs user-level or system-level auto-start.
@@ -164,6 +175,9 @@ func isReadOnlyFSErr(err error) bool {
 // the native OS administrator authorization dialog (macOS Touch ID / password sheet or Linux pkexec)
 // and completes installation upon approval.
 func InstallPrivileged(binPath string, paths config.Paths, opts InstallOptions) (Info, error) {
+	if runtime.GOOS == "windows" {
+		return installPrivilegedWindows(binPath, paths, opts)
+	}
 	if opts.Mode == "" {
 		opts.Mode = "serve"
 	}
@@ -184,7 +198,7 @@ func InstallPrivileged(binPath string, paths config.Paths, opts InstallOptions) 
 		return Info{}, err
 	}
 
-	if !opts.System || os.Geteuid() == 0 {
+	if !opts.System || isProcessElevated() {
 		if _, err := Install(absBin, paths, opts); err != nil {
 			return Info{}, err
 		}
@@ -231,12 +245,15 @@ func InstallPrivileged(binPath string, paths config.Paths, opts InstallOptions) 
 // If a system-level service is installed and we are not root, it automatically prompts the native
 // OS administrator authorization dialog to complete removal.
 func UninstallPrivileged(binPath string) (Info, error) {
+	if runtime.GOOS == "windows" {
+		return uninstallPrivilegedWindows(binPath)
+	}
 	// Always uninstall user-level service first (no admin privilege required).
 	_, _ = Uninstall(false)
 
 	sysInfo, err := Status(true)
 	if err == nil && sysInfo.Installed {
-		if os.Geteuid() == 0 {
+		if isProcessElevated() {
 			if _, err := Uninstall(true); err != nil {
 				return Info{}, err
 			}
@@ -332,6 +349,12 @@ func Install(binPath string, paths config.Paths, opts InstallOptions) (Info, err
 	}
 	if opts.Mode != "serve" && opts.Mode != "app" {
 		return Info{}, fmt.Errorf("无效的自启模式 %q（仅支持 serve 或 app）", opts.Mode)
+	}
+	if runtime.GOOS == "windows" {
+		if opts.MemoryMax != "" {
+			return Info{}, errors.New("--memory-max 仅适用于 Linux systemd 服务")
+		}
+		return installWindows(binPath, paths, opts)
 	}
 	if opts.User != "" && !reSafeUsername.MatchString(opts.User) {
 		return Info{}, fmt.Errorf("无效的系统用户名 %q", opts.User)
@@ -514,6 +537,9 @@ func resolveTargetUserHome(opts InstallOptions) (string, string) {
 }
 
 func Uninstall(system bool) (Info, error) {
+	if runtime.GOOS == "windows" {
+		return uninstallWindows(system)
+	}
 	svcPath, err := ServiceFilePath(system)
 	if err != nil {
 		return Info{}, err
@@ -573,6 +599,7 @@ func CombinedStatus() (Info, error) {
 
 	out := Info{
 		Platform:        runtime.GOOS,
+		ServiceAccount:  sysInfo.ServiceAccount,
 		SystemInstalled: sysInfo.Installed,
 		SystemRunning:   sysInfo.Running,
 		SystemFile:      sysInfo.ServiceFile,
@@ -626,7 +653,11 @@ func CombinedStatus() (Info, error) {
 		out.RebootReady = usrInfo.RebootReady
 		out.Warning = usrInfo.Warning
 		if usrInfo.Mode == "app" {
-			out.Detail = "登录后自动启动并驻留顶部菜单栏"
+			if runtime.GOOS == "windows" {
+				out.Detail = "登录后自动启动并驻留任务栏托盘"
+			} else {
+				out.Detail = "登录后自动启动并驻留顶部菜单栏"
+			}
 		} else if usrInfo.Running {
 			out.Detail = fmt.Sprintf("登录后台自启运行中（PID %d）", usrInfo.PID)
 		} else {
@@ -646,6 +677,9 @@ func CombinedStatus() (Info, error) {
 }
 
 func Status(system bool) (Info, error) {
+	if runtime.GOOS == "windows" {
+		return statusWindows(system)
+	}
 	svcPath, err := ServiceFilePath(system)
 	if err != nil {
 		return Info{}, err
@@ -1009,10 +1043,6 @@ func packagedUnitMatches(unit string) bool {
 		}
 	}
 	return false
-}
-
-func dirWritable(dir string) bool {
-	return syscall.Access(dir, 2 /* W_OK */) == nil
 }
 
 func systemdEscape(s string) string {

@@ -6,7 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"syscall"
+
+	"github.com/6667084/HS-PRX/internal/fileutil"
 )
 
 var ErrAlreadyRunning = errors.New("已有另一个 HS-PRX 实例正在运行")
@@ -50,10 +51,10 @@ func IsInstanceRunning(runtimeDir string) bool {
 		return !os.IsNotExist(err)
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+	if err := fileutil.LockFile(f, true, true); err != nil {
+		return errors.Is(err, fileutil.ErrWouldBlock)
 	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = fileutil.UnlockFile(f)
 	return false
 }
 
@@ -90,7 +91,7 @@ func stringTrimSpace(s string) string {
 }
 
 func acquireNamedLock(runtimeDir, filename string) (*InstanceLock, error) {
-	if err := os.MkdirAll(runtimeDir, 0o700); err != nil {
+	if err := fileutil.MkdirAllPrivate(runtimeDir, 0o700); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(runtimeDir, filename)
@@ -98,9 +99,9 @@ func acquireNamedLock(runtimeDir, filename string) (*InstanceLock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open instance lock: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := fileutil.LockFile(f, true, true); err != nil {
 		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		if errors.Is(err, fileutil.ErrWouldBlock) {
 			return nil, ErrAlreadyRunning
 		}
 		return nil, fmt.Errorf("acquire instance lock: %w", err)
@@ -116,7 +117,7 @@ func (l *InstanceLock) Release() {
 	if l == nil || l.file == nil {
 		return
 	}
-	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	_ = fileutil.UnlockFile(l.file)
 	_ = l.file.Close()
 	l.file = nil
 }

@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bufio"
@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -86,24 +85,14 @@ func readStdinLine() (string, error) {
 	return line, err
 }
 
-// setTerminalEcho toggles echo of the terminal attached to stdin via stty(1), which exists on
-// every supported macOS / Linux system. Failures are ignored: the worst case is that the typed
-// secret is visible on screen, exactly as with a plain read.
-func setTerminalEcho(on bool) error {
-	arg := "-echo"
-	if on {
-		arg = "echo"
-	}
-	cmd := exec.Command("stty", arg)
-	cmd.Stdin = os.Stdin
-	return cmd.Run()
-}
-
 // readHiddenLine prompts on stderr and reads one line from an interactive terminal with echo
-// disabled. Echo is restored even if the user presses Ctrl-C. If echo cannot be disabled the
-// prompt says so instead of pretending the input is hidden.
+// disabled. Echo is restored even if the user presses Ctrl-C. On Windows, if console echo cannot
+// be disabled it refuses to read secrets in plaintext and guides the user to --pass-stdin/--pass-file.
 func readHiddenLine(prompt string) (string, error) {
 	if err := setTerminalEcho(false); err != nil {
+		if !allowVisibleEchoFallback() {
+			return "", fmt.Errorf("无法关闭终端回显（%w），已拒绝明文输入密码；请改用 --pass-stdin（管道）或 --pass-file", err)
+		}
 		fmt.Fprint(os.Stderr, prompt+"（注意：无法关闭回显，输入内容会显示在屏幕上）：")
 		return readStdinLine()
 	}

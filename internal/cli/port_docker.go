@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"errors"
@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode"
 
 	"github.com/6667084/HS-PRX/internal/config"
@@ -74,7 +73,7 @@ var dockerPortFree = func(host string, port int) bool {
 		_ = ln.Close()
 		return true
 	}
-	return !errors.Is(err, syscall.EADDRINUSE)
+	return !isAddrUnavailableErr(err)
 }
 
 // dockerListenTarget is where the new port listens.

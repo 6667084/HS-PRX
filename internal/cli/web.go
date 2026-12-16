@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"errors"
@@ -506,6 +506,9 @@ func cmdWebToggle(ctx *cliContext, enable bool) int {
 	}
 	var savedListen string
 	if err := ctx.mutateOffline(func(c *config.Config) error {
+		if enable && runtime.GOOS == "windows" && !c.API.HasAuth() {
+			return errors.New("Windows 下开启外部 Web 管理界面前必须先设置登录凭据，请执行：hs-prx web enable")
+		}
 		c.API.SetWebUIEnabled(enable)
 		savedListen = c.API.Listen
 		return nil

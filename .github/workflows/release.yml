@@ -218,8 +218,121 @@ jobs:
           compression-level: 0
           path: dist/hs-prx-image_*.tar.gz
 
+  build-windows-amd64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Install pinned LLVM-MinGW UCRT toolchain (x86_64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip"
+          $expected = "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797"
+          $zip = Join-Path $env:RUNNER_TEMP "llvm-mingw-x86_64.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "llvm-mingw"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "LLVM-MinGW SHA-256 mismatch: got $actual want $expected" }
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $dst "llvm-mingw-20261215-ucrt-x86_64\bin")
+      - name: Determine version
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          TAG="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "invalid release tag: $TAG" >&2; exit 1 ;;
+          esac
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build Windows amd64 installers and archives
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_SIGNING_PUBLIC_KEYS: ${{ vars.RELEASE_SIGNING_PUBLIC_KEYS }}
+        run: MODE=both PACKAGE=1 GOARCH=amd64 ./scripts/build-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: |
+            dist/HS-PRX-*-windows-amd64-setup.exe
+            dist/HS-PRX-*-windows-amd64-machine-setup.exe
+            dist/hs-prx-*-windows-amd64.zip
+            dist/hs-prx-*-windows-amd64-headless.zip
+
+  build-windows-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Install pinned LLVM-MinGW UCRT toolchain (aarch64) & Inno Setup
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-aarch64.zip"
+          $expected = "229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6"
+          $zip = Join-Path $env:RUNNER_TEMP "llvm-mingw-aarch64.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "llvm-mingw"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "LLVM-MinGW ARM64 SHA-256 mismatch: got $actual want $expected" }
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $dst "llvm-mingw-20261215-ucrt-aarch64\bin")
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install -y innosetup --no-progress
+          }
+      - name: Determine version
+        id: ver
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          TAG="$REF_NAME"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "invalid release tag: $TAG" >&2; exit 1 ;;
+          esac
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Build Windows arm64 installers and archives
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_SIGNING_PUBLIC_KEYS: ${{ vars.RELEASE_SIGNING_PUBLIC_KEYS }}
+        run: MODE=both PACKAGE=1 GOARCH=arm64 ./scripts/build-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          path: |
+            dist/HS-PRX-*-windows-arm64-setup.exe
+            dist/HS-PRX-*-windows-arm64-machine-setup.exe
+            dist/hs-prx-*-windows-arm64.zip
+            dist/hs-prx-*-windows-arm64-headless.zip
+
   publish:
-    needs: [build-macos, build-linux-amd64, build-linux-arm64-desktop, build-image]
+    needs: [build-macos, build-linux-amd64, build-linux-arm64-desktop, build-windows-amd64, build-windows-arm64, build-image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -227,10 +340,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
-          sparse-checkout: |
-            compose.yml
-            compose.bridge.yml
-          sparse-checkout-cone-mode: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -250,11 +363,42 @@ jobs:
             sed "s/\${HS_PRX_VERSION:-[^}]*}/\${HS_PRX_VERSION:-${VERSION}}/g" "$f" > "release-assets/$f"
             grep -q "HS_PRX_VERSION:-${VERSION}}" "release-assets/$f"
           done
-      - name: Generate checksums
+      - name: Generate checksums and Ed25519 signature (strictly verified against release public keys)
+        env:
+          RELEASE_SIGNING_PRIVATE_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+          RELEASE_SIGNING_PUBLIC_KEYS: ${{ vars.RELEASE_SIGNING_PUBLIC_KEYS }}
         run: |
-          cd release-assets
-          LC_ALL=C sha256sum -- *.dmg *.pkg *.deb *.rpm *.tar.gz *.yml > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (
+            cd release-assets
+            shopt -s nullglob
+            LC_ALL=C sha256sum -- *.dmg *.pkg *.deb *.rpm *.exe *.zip *.tar.gz *.yml > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          if [ -n "$RELEASE_SIGNING_PUBLIC_KEYS" ] && [ -z "$RELEASE_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::RELEASE_SIGNING_PUBLIC_KEYS is configured in built binaries, so RELEASE_SIGNING_PRIVATE_KEY secret MUST be set to sign SHA256SUMS.txt.sig!" >&2
+            exit 1
+          fi
+          if [ -n "$RELEASE_SIGNING_PRIVATE_KEY" ]; then
+            go run ./cmd/sign-manifest -in release-assets/SHA256SUMS.txt -out release-assets/SHA256SUMS.txt.sig
+            if [ -n "$RELEASE_SIGNING_PUBLIC_KEYS" ]; then
+              verified=0
+              IFS=',' read -r -a pub_list <<< "$RELEASE_SIGNING_PUBLIC_KEYS"
+              for pub in "${pub_list[@]}"; do
+                pub="$(printf '%s' "$pub" | tr -d '[:space:]')"
+                [ -n "$pub" ] || continue
+                if go run ./cmd/sign-manifest -verify -in release-assets/SHA256SUMS.txt -sig release-assets/SHA256SUMS.txt.sig -pub "$pub"; then
+                  verified=1
+                  break
+                fi
+              done
+              if [ "$verified" != "1" ]; then
+                echo "::error::SHA256SUMS.txt.sig does NOT match any public key in RELEASE_SIGNING_PUBLIC_KEYS!" >&2
+                exit 1
+              fi
+            fi
+          else
+            echo "::notice::Neither RELEASE_SIGNING_PUBLIC_KEYS nor RELEASE_SIGNING_PRIVATE_KEY is configured; skipping SHA256SUMS.txt.sig"
+          fi
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

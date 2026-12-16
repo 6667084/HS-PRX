@@ -78,3 +78,77 @@ jobs:
           go test -race -tags desktop ./internal/desktop/...
       - name: Build macOS desktop .app & installers
         run: ./scripts/package-macos.sh
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Install pinned LLVM-MinGW UCRT toolchain (x86_64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip"
+          $expected = "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797"
+          $zip = Join-Path $env:RUNNER_TEMP "llvm-mingw-x86_64.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "llvm-mingw"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "LLVM-MinGW SHA-256 mismatch: got $actual want $expected" }
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $bin = Join-Path $dst "llvm-mingw-20261215-ucrt-x86_64\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+      - name: Vet and test (headless & desktop)
+        shell: bash
+        run: |
+          go vet ./...
+          go vet -tags desktop ./...
+          go test -race -v ./...
+          CC=x86_64-w64-mingw32-gcc go test -race -tags desktop ./internal/desktop/...
+      - name: Build Windows amd64 packages (.zip & Inno Setup .exe) and run isolated CLI smoke test
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          MODE=both PACKAGE=1 GOARCH=amd64 ./scripts/build-windows.sh
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          HS_PRX_CONFIG_DIR="$SMOKE_DIR/cfg" HS_PRX_DATA_DIR="$SMOKE_DIR/data" ./dist/win-stage-amd64/hs-prx.exe version
+          HS_PRX_CONFIG_DIR="$SMOKE_DIR/cfg" HS_PRX_DATA_DIR="$SMOKE_DIR/data" ./dist/win-stage-amd64/hs-prx.exe status --json
+          HS_PRX_CONFIG_DIR="$SMOKE_DIR/cfg" HS_PRX_DATA_DIR="$SMOKE_DIR/data" ./dist/win-stage-amd64/hs-prx.exe sysproxy status --json
+          HS_PRX_CONFIG_DIR="$SMOKE_DIR/cfg" HS_PRX_DATA_DIR="$SMOKE_DIR/data" ./dist/win-stage-amd64/hs-prx.exe tun status --json
+          HS_PRX_CONFIG_DIR="$SMOKE_DIR/cfg" HS_PRX_DATA_DIR="$SMOKE_DIR/data" ./dist/win-stage-amd64/hs-prx.exe daemon status --json
+
+  test-windows-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Install pinned LLVM-MinGW UCRT toolchain (aarch64)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-aarch64.zip"
+          $expected = "229e7ee3a76c1a8a1814691508bbd1671976262f7b63b9c260aeac3bad047bc6"
+          $zip = Join-Path $env:RUNNER_TEMP "llvm-mingw-aarch64.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "llvm-mingw"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "LLVM-MinGW ARM64 SHA-256 mismatch: got $actual want $expected" }
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $bin = Join-Path $dst "llvm-mingw-20261215-ucrt-aarch64\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+      - name: Vet, test, and build Windows arm64
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          go vet ./...
+          go vet -tags desktop ./...
+          go test ./...
+          CC=aarch64-w64-mingw32-gcc go test -tags desktop ./internal/desktop/...
+          MODE=both PACKAGE=0 GOARCH=arm64 ./scripts/build-windows.sh

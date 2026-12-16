@@ -31,11 +31,16 @@ const (
 	// failed (database locked or broken, command crashed or timed out), so it is unknown whether a
 	// package manager owns the file. In-place replacement is refused; detection is retried later.
 	InstallPackageUnverified InstallKind = "package-unverified"
+	// Windows installation kinds determined via sibling install-meta.json or install path.
+	InstallWinUserInstaller    InstallKind = "win-user-installer"
+	InstallWinMachineInstaller InstallKind = "win-machine-installer"
+	InstallWinPortable         InstallKind = "win-portable"
 )
 
 // App update modes exposed as State.AppUpdateMode.
 const (
 	AppUpdateModeSelf      = "self"
+	AppUpdateModeInstaller = "installer"
 	AppUpdateModePackage   = "package"
 	AppUpdateModeContainer = "container"
 )
@@ -46,12 +51,16 @@ const PackagedExecutable = "/usr/bin/hs-prx"
 // PackageUpdateCommand is the terminal command that upgrades a deb/rpm installation.
 const PackageUpdateCommand = "sudo hs-prx update app"
 
-// IsPackage reports whether the installation is managed by dpkg or rpm.
-func (k InstallKind) IsPackage() bool { return k == InstallDeb || k == InstallRPM }
+// IsPackage reports whether the installation is managed by an OS package / machine installer.
+func (k InstallKind) IsPackage() bool {
+	return k == InstallDeb || k == InstallRPM || k == InstallWinMachineInstaller
+}
 
-// UpdateMode maps the installation kind to "self" | "package" | "container".
+// UpdateMode maps the installation kind to "self" | "installer" | "package" | "container".
 func (k InstallKind) UpdateMode() string {
 	switch {
+	case k == InstallWinUserInstaller:
+		return AppUpdateModeInstaller
 	case k.IsPackage() || k == InstallPackageUnverified:
 		return AppUpdateModePackage
 	case k == InstallContainer:
@@ -65,6 +74,8 @@ func (k InstallKind) UpdateMode() string {
 // (empty for self-upgradable installations).
 func (k InstallKind) UpdateHint() string {
 	switch {
+	case k == InstallWinMachineInstaller:
+		return "当前为 Windows 机器级 / 系统服务安装，请以管理员身份运行新版 HS-PRX-*-machine-setup.exe 或在管理员终端执行：hs-prx --scope system update app"
 	case k.IsPackage():
 		return "当前通过系统包安装，请在服务器终端执行：" + PackageUpdateCommand
 	case k == InstallContainer:
@@ -136,6 +147,9 @@ func detectInstallKind() (InstallKind, string) {
 	switch strings.ToLower(strings.TrimSpace(installKindGetenv("HS_PRX_DEPLOY_ENV"))) {
 	case "docker", "container", "podman", "k8s", "kubernetes":
 		return InstallContainer, ""
+	}
+	if installKindGOOS == "windows" {
+		return detectWindowsInstallKind(), ""
 	}
 	if installKindGOOS != "linux" {
 		return InstallSelf, ""

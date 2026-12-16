@@ -179,6 +179,9 @@ func (m *Manager) UpdateAppViaPackage(ctx context.Context) (AppResult, error) {
 	defer m.appOpMu.Unlock()
 
 	kind := m.InstallKind()
+	if kind == InstallWinMachineInstaller {
+		return m.updateAppMachineWindows(ctx)
+	}
 	if !kind.IsPackage() {
 		return AppResult{}, fmt.Errorf("当前安装方式（%s）不是系统包，无需通过包管理器升级", kind)
 	}

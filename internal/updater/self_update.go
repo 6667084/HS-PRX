@@ -18,7 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/singbox"
@@ -34,11 +34,16 @@ type AppCheckResult struct {
 
 type AppResult struct {
 	Updated        bool   `json:"updated"`
+	Accepted       bool   `json:"accepted,omitempty"`
+	State          string `json:"state,omitempty"`
 	CurrentVersion string `json:"current_version"`
 	Version        string `json:"version"`
+	TargetVersion  string `json:"target_version,omitempty"`
 	TargetKind     string `json:"target_kind,omitempty"`
 	TargetPath     string `json:"target_path,omitempty"`
 	ServerPID      int    `json:"server_pid,omitempty"`
+	CoordinatorPID int    `json:"coordinator_pid,omitempty"`
+	RestartPending bool   `json:"restart_pending,omitempty"`
 	Restarting     bool   `json:"restarting"`
 	Message        string `json:"message"`
 }
@@ -99,6 +104,21 @@ func selectAppAssetName(ver, goos, goarch, buildMode string) (string, error) {
 			return fmt.Sprintf("hs-prx-%s-linux-%s-desktop.tar.gz", ver, goarch), nil
 		}
 		return fmt.Sprintf("hs-prx-%s-linux-%s.tar.gz", ver, goarch), nil
+	case "windows":
+		if goarch != "arm64" && goarch != "amd64" {
+			return "", fmt.Errorf("不支持的 Windows 架构：%s", goarch)
+		}
+		switch DetectInstallKind() {
+		case InstallWinUserInstaller:
+			return fmt.Sprintf("HS-PRX-%s-windows-%s-setup.exe", ver, goarch), nil
+		case InstallWinMachineInstaller:
+			return fmt.Sprintf("HS-PRX-%s-windows-%s-machine-setup.exe", ver, goarch), nil
+		default:
+			if buildMode == "headless" {
+				return fmt.Sprintf("hs-prx-%s-windows-%s-headless.zip", ver, goarch), nil
+			}
+			return fmt.Sprintf("hs-prx-%s-windows-%s.zip", ver, goarch), nil
+		}
 	default:
 		return "", fmt.Errorf("当前操作系统 %s 暂不支持在线自更新", goos)
 	}
@@ -126,7 +146,9 @@ func (m *Manager) CheckAppUpdate(ctx context.Context) (AppCheckResult, error) {
 	latest := strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
 	hasUpdate := curVer != "" && singbox.CompareVersions(latest, curVer) > 0
 	var assetName string
-	if kind := m.InstallKind(); kind.IsPackage() {
+	if kind := m.InstallKind(); kind == InstallWinMachineInstaller {
+		assetName, _ = selectAppAssetName(latest, "windows", runtime.GOARCH, buildMode)
+	} else if kind.IsPackage() {
 		// Same decision as UpdateAppViaPackage: the owning package and its recorded version count.
 		// If the owner cannot be determined, report on the binary version and name no asset.
 		if pkg, perr := ownerPackage(ctx, kind); perr == nil {
@@ -177,10 +199,14 @@ func (m *Manager) UpdateApp(ctx context.Context) (AppResult, error) {
 	m.appOpMu.Lock()
 	defer m.appOpMu.Unlock()
 
-	// deb/rpm and container installs are never modified in place: the package database (resp. the
-	// image) is the single source of truth, and the hardened service cannot write /usr anyway. The
-	// same holds while ownership of /usr/bin/hs-prx could not be verified (package-unverified).
-	if kind := m.InstallKind(); kind != InstallSelf && kind != "" {
+	// deb/rpm, Windows machine installer, and container installs are never modified in place from
+	// an unprivileged/in-app path. Windows user installer and portable ZIP run via the external
+	// staged Windows update coordinator.
+	kind := m.InstallKind()
+	if runtime.GOOS == "windows" {
+		return m.updateAppWindows(ctx, kind)
+	}
+	if kind != InstallSelf && kind != "" {
 		return AppResult{}, &AppUpdateUnsupportedError{Kind: kind}
 	}
 
@@ -731,7 +757,7 @@ func installBinaryAtomic(srcBin, destBin string) error {
 			return fmt.Errorf("管理员授权更新失败：%s", msg)
 		}
 	}
-	if errors.Is(err, syscall.EROFS) {
+	if isReadOnlyFSErr(err) {
 		return fmt.Errorf("%s 所在文件系统为只读（服务运行在 systemd 安全沙箱中），请在服务器终端执行：%s", destBin, PackageUpdateCommand)
 	}
 	return fmt.Errorf("当前用户无权写入 %s，请使用 %s 完成升级", destBin, PackageUpdateCommand)
@@ -792,13 +818,6 @@ func copyDirRecursive(src, dst string) error {
 		}
 		return out.Close()
 	})
-}
-
-func isPermissionErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS)
 }
 
 func shellQuote(s string) string {
@@ -923,9 +942,19 @@ func matchLaunchctlPrintPID(out string, pid int) bool {
 	return false
 }
 
+var runningAsWindowsService atomic.Bool
+
+// SetRunningAsWindowsService marks the current process as supervised by the Windows SCM.
+func SetRunningAsWindowsService(v bool) {
+	runningAsWindowsService.Store(v)
+}
+
 // IsManagedByServiceManager reports whether the current background service process is supervised by
-// Linux systemd or macOS LaunchDaemon and should delegate restart to the OS service manager.
+// Linux systemd, macOS LaunchDaemon, or Windows SCM and should delegate restart to the OS service manager.
 func IsManagedByServiceManager() bool {
+	if runtime.GOOS == "windows" && runningAsWindowsService.Load() {
+		return true
+	}
 	if os.Getenv("INVOCATION_ID") != "" {
 		return true
 	}
@@ -1099,55 +1128,4 @@ if [ "$launched" -eq 0 ] && [ -x "$BIN" ]; then
 fi
 `)
 	return b.String()
-}
-
-// SpawnRelaunchHelperWithOptions spawns a detached shell helper that waits for the current PID
-// to exit cleanly, launches the upgraded HS-PRX app or binary, and verifies that the new instance
-// actually starts (falling back to direct binary launch if macOS LaunchServices fails silently).
-// For headless/background `serve` processes running under systemd or macOS LaunchDaemon, no helper
-// is spawned because the process exits with RestartExitCode (non-zero) so launchd/systemd restarts it.
-// For macOS desktop GUI `.app` processes (even when originally launched by a user LaunchAgent), we
-// always spawn the detached relaunch helper and exit cleanly with code 0 so the upgraded GUI opens
-// immediately without LaunchAgent spawning a duplicate instance.
-func SpawnRelaunchHelperWithOptions(opts RelaunchOptions) error {
-	isServeProcess := len(opts.OrigArgs) > 0 && opts.OrigArgs[0] == "serve"
-	if os.Getenv("INVOCATION_ID") != "" {
-		return nil
-	}
-	if isServeProcess && IsManagedByServiceManager() {
-		return nil
-	}
-
-	pid := opts.WaitPID
-	if pid <= 0 {
-		pid = os.Getpid()
-		opts.WaitPID = pid
-	}
-
-	var script string
-	if runtime.GOOS == "darwin" && opts.TargetKind == "macos_app" && !isServeProcess {
-		script = buildMacOSAppRelaunchScript(opts)
-	} else {
-		execBin := opts.TargetPath
-		if runtime.GOOS == "darwin" && opts.TargetKind == "macos_app" {
-			execBin = filepath.Join(opts.TargetPath, "Contents", "MacOS", "hs-prx")
-		}
-		parts := make([]string, 0, 1+len(opts.OrigArgs))
-		parts = append(parts, shellQuote(execBin))
-		for _, a := range opts.OrigArgs {
-			parts = append(parts, shellQuote(a))
-		}
-		launchCmd := "env -u XPC_SERVICE_NAME -u LAUNCH_JOB_LABEL " + strings.Join(parts, " ")
-		script = fmt.Sprintf(
-			"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.4; nohup %s >/dev/null 2>&1 </dev/null &",
-			pid, launchCmd,
-		)
-	}
-
-	cmd := exec.Command("/bin/sh", "-c", script)
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd.Start()
 }

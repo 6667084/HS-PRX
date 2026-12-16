@@ -1,0 +1,45 @@
+#include "version.rh"
+
+#ifndef HSPRX_VER_MAJOR
+#define HSPRX_VER_MAJOR 1
+#endif
+#ifndef HSPRX_VER_MINOR
+#define HSPRX_VER_MINOR 16
+#endif
+#ifndef HSPRX_VER_PATCH
+#define HSPRX_VER_PATCH 0
+#endif
+#ifndef HSPRX_VER_STR
+#define HSPRX_VER_STR "1.16.0"
+#endif
+
+1 ICON "hs-prx.ico"
+1 24 "hs-prx-desktop.manifest"
+
+1 VERSIONINFO
+FILEVERSION     HSPRX_VER_MAJOR,HSPRX_VER_MINOR,HSPRX_VER_PATCH,0
+PRODUCTVERSION  HSPRX_VER_MAJOR,HSPRX_VER_MINOR,HSPRX_VER_PATCH,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004L
+FILETYPE        0x1L
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "HS-PRX"
+            VALUE "FileDescription",  "HS-PRX AnyTLS Proxy Gateway Desktop"
+            VALUE "FileVersion",      HSPRX_VER_STR
+            VALUE "InternalName",     "HS-PRX-Desktop"
+            VALUE "OriginalFilename", "HS-PRX-Desktop.exe"
+            VALUE "ProductName",      "HS-PRX"
+            VALUE "ProductVersion",   HSPRX_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

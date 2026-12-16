@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/6667084/HS-PRX/internal/config"
+	"github.com/6667084/HS-PRX/internal/fileutil"
 	"github.com/6667084/HS-PRX/internal/singbox"
 )
 
@@ -128,6 +129,7 @@ type Manager struct {
 	getConfig                func() config.Config
 	proxyProvider            func() (*url.URL, bool)
 	onCoreUpdated            func(version string)
+	onCoreApply              func(version string) error
 	onRulesUpdated           func(changed []string)
 	onBatchUpdated           func(coreVer string, changedRules []string)
 	onAppUpdateFound         func(latest, releaseURL string)
@@ -178,6 +180,15 @@ func (m *Manager) SetCallbacks(onCore func(string), onRules func([]string)) {
 	defer m.mu.Unlock()
 	m.onCoreUpdated = onCore
 	m.onRulesUpdated = onRules
+}
+
+// SetCoreApplyCallback registers a fallible apply hook (e.g. engine reload with verification).
+// When set, UpdateCore only commits the new versioned core after fn returns nil; on error it
+// quarantines the broken version and rolls back core-selection.json automatically.
+func (m *Manager) SetCoreApplyCallback(fn func(version string) error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onCoreApply = fn
 }
 
 // SetProxyProvider registers a dynamic callback returning a healthy local proxy URL
@@ -462,7 +473,7 @@ func (m *Manager) updateCoreInternal(ctx context.Context, invokeCallback bool) (
 	m.state.CoreLatest = ver
 	m.mu.Unlock()
 
-	destPath := filepath.Join(m.paths.BinDir, singbox.CoreBinaryName)
+	destPath := filepath.Join(m.paths.BinDir, singbox.CoreBinaryFilename())
 	if curInfo, err := singbox.NewManager(m.paths).ResolveBinaryInfo(ctx, ""); err == nil && curInfo.Version != "" {
 		if singbox.CompareVersions(curInfo.Version, ver) >= 0 {
 			m.mu.Lock()
@@ -525,13 +536,17 @@ func (m *Manager) updateCoreInternal(ctx context.Context, invokeCallback bool) (
 		}
 	}
 
-	binBytes, err := extractSingboxBinary(archiveBytes)
+	binBytes, err := extractSingboxBinaryForAsset(archiveBytes, assetName)
 	if err != nil {
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
 
-	tmpFile, err := os.CreateTemp(m.paths.BinDir, ".core-new-*")
+	tmpPattern := ".core-new-*"
+	if runtime.GOOS == "windows" {
+		tmpPattern = ".core-new-*.exe"
+	}
+	tmpFile, err := os.CreateTemp(m.paths.BinDir, tmpPattern)
 	if err != nil {
 		m.setCoreErr(err)
 		return CoreResult{}, err
@@ -566,20 +581,59 @@ func (m *Manager) updateCoreInternal(ctx context.Context, invokeCallback bool) (
 		m.setCoreErr(fmt.Errorf("downloaded core failed verification: %w", err))
 		return CoreResult{}, err
 	}
-	if !strings.HasPrefix(verifiedVer, ver) {
+	if singbox.CompareVersions(verifiedVer, ver) != 0 {
 		err := fmt.Errorf("downloaded core version mismatch: got %q expected %q", verifiedVer, ver)
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
 
-	if err := os.Rename(tmpPath, destPath); err != nil {
+	useVersioned := runtime.GOOS == "windows"
+	if useVersioned {
+		destPath = singbox.ManagedVersionedBinaryPath(m.paths.BinDir, verifiedVer)
+		if err := fileutil.MkdirAllPrivate(filepath.Dir(destPath), 0o700); err != nil {
+			m.setCoreErr(err)
+			return CoreResult{}, err
+		}
+	}
+	if err := fileutil.WriteFileAtomic(destPath, binBytes, 0o755); err != nil {
 		m.setCoreErr(err)
 		return CoreResult{}, err
 	}
+	_ = os.Remove(tmpPath)
 	cleanup = false
-	syncDir(m.paths.BinDir)
-	// A pre-1.11 managed copy would otherwise linger next to the new one.
-	_ = os.Remove(filepath.Join(m.paths.BinDir, singbox.LegacyCoreBinaryName))
+	syncDir(filepath.Dir(destPath))
+	if !useVersioned {
+		_ = os.Remove(filepath.Join(m.paths.BinDir, singbox.LegacyCoreBinaryName))
+	} else {
+		sel := singbox.LoadCoreSelection(m.paths.RuntimeDir)
+		sel.ActiveVersion = strings.TrimPrefix(strings.TrimSpace(verifiedVer), "v")
+		if sel.Quarantined != nil {
+			delete(sel.Quarantined, sel.ActiveVersion)
+		}
+		if err := singbox.SaveCoreSelection(m.paths.RuntimeDir, sel); err != nil {
+			m.setCoreErr(err)
+			return CoreResult{}, err
+		}
+	}
+
+	m.mu.RLock()
+	applyCB := m.onCoreApply
+	legacyCB := m.onCoreUpdated
+	m.mu.RUnlock()
+
+	if invokeCallback && applyCB != nil {
+		if applyErr := applyCB(verifiedVer); applyErr != nil {
+			if useVersioned {
+				_ = singbox.QuarantineCoreVersion(m.paths.RuntimeDir, verifiedVer, applyErr.Error())
+			}
+			m.setCoreErr(fmt.Errorf("新内核 %s 激活失败，已自动回滚：%w", verifiedVer, applyErr))
+			return CoreResult{}, fmt.Errorf("新内核 %s 激活失败，已自动回滚：%w", verifiedVer, applyErr)
+		}
+	}
+	if useVersioned {
+		_ = singbox.CommitCoreSelection(m.paths.RuntimeDir, verifiedVer)
+		go singbox.CleanupOldManagedVersions(m.paths.BinDir, m.paths.RuntimeDir, verifiedVer)
+	}
 
 	m.mu.Lock()
 	m.state.CoreVersion = verifiedVer
@@ -587,13 +641,12 @@ func (m *Manager) updateCoreInternal(ctx context.Context, invokeCallback bool) (
 	m.state.CoreLatest = verifiedVer
 	m.state.CoreUpdatedAt = time.Now()
 	m.state.CoreError = ""
-	cb := m.onCoreUpdated
 	m.mu.Unlock()
 	succeeded = true
 	m.saveState()
 
-	if invokeCallback && cb != nil {
-		cb(verifiedVer)
+	if invokeCallback && applyCB == nil && legacyCB != nil {
+		legacyCB(verifiedVer)
 	}
 	return CoreResult{Updated: true, Version: verifiedVer, Path: destPath}, nil
 }
@@ -771,6 +824,9 @@ var glibcLoaderPaths = map[string]string{
 // is verified the same way.
 func (m *Manager) coreAssetCandidates(ver string) []string {
 	base := fmt.Sprintf("sing-box-%s-%s-%s", ver, coreAssetGOOS, coreAssetGOARCH)
+	if coreAssetGOOS == "windows" {
+		return []string{base + ".zip"}
+	}
 	if m.preferMuslCore() {
 		return []string{base + "-musl.tar.gz", base + ".tar.gz"}
 	}
@@ -785,6 +841,13 @@ func (m *Manager) preferMuslCore() bool {
 		return true
 	}
 	return !glibcLoaderPresent(coreAssetGOARCH)
+}
+
+func extractSingboxBinaryForAsset(archiveBytes []byte, assetName string) ([]byte, error) {
+	if strings.HasSuffix(strings.ToLower(assetName), ".zip") {
+		return ExtractSingboxFromZip(archiveBytes)
+	}
+	return extractSingboxBinary(archiveBytes)
 }
 
 // extractSingboxBinary returns the core executable from an upstream release archive. Upstream names
@@ -1033,15 +1096,7 @@ func fileSHA256(path string) string {
 }
 
 func writeAtomicBytes(path string, data []byte, perm os.FileMode) error {
-	tmpName, err := writeTempBytes(filepath.Dir(path), data, perm)
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return fileutil.WriteFileAtomic(path, data, perm)
 }
 
 // writeTempBytes writes data to a new, synced temporary file in dir and returns its path.

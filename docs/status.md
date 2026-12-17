@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-17**（准备发布 **v1.16.1**：修复 Windows DNS 渲染崩溃与测试失效、macOS 初始 `no such host` 误报、远端/直连 DNS 排序与自动选优、设置页 DNS/缓存/Hosts 默认折叠、节点页一键折叠与持久化、UDP vs TCP/DoH 测速准确性修复，并通过 Codex 独立只读审计全部 17 项修复）。
+> **最后更新：2026-12-17**（**v1.16.1 已正式发布**：修复 Windows DNS 渲染崩溃与测试失效、macOS 初始 `no such host` 误报、远端/直连 DNS 排序与自动选优、设置页 DNS/缓存/Hosts 默认折叠、节点页一键折叠与持久化、UDP vs TCP/DoH 测速校准；全平台 5 路 CI 与 7 路 Release 全部通过，32 个附件、SHA-256、Ed25519 签名与离线镜像校验通过）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,11 +9,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.16.1（发布中）**；上一正式版 **v1.16.0**（2026-12-16）：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.0> |
+| 最新发布 | **v1.16.1 · 修复 Windows/macOS DNS 测试异常、DNS 排序与自动选优、默认折叠及节点一键折叠持久化**（2026-12-17）：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.1> |
 | 代码中的版本号 | `Makefile` `VERSION ?= 1.16.1`，`internal/app/engine.go` `Version = "1.16.1"` |
-| 最近一次 CI / Release | CI（运行 `49828620672`：`test-linux`、`test-macos`、`container`、`test-windows`、`test-windows-arm64` 5/5 全部通过）与 Release 工作流（运行 `49830042118`：macOS / Linux / Windows `amd64`+`arm64` / 容器 7/7 全部通过）；为规避 GitHub `macos-latest`（arm64）池拥堵，macOS 任务已切至 `macos-15-intel` 标准运行器 |
+| 最近一次 CI / Release | CI（运行 `50070061040`：`test-linux`、`test-macos`、`container`、`test-windows`、`test-windows-arm64` 5/5 全部通过）与 Release 工作流（运行 `50071194923`：macOS / Linux / Windows `amd64`+`arm64` / 容器 7/7 全部通过） |
 | Release 附件 | 32 个附件：macOS 6 + Linux 12 + Windows 8（Per-User `setup.exe` ×2、Machine `machine-setup.exe` ×2、便携 `.zip` ×2、无头 `-headless.zip` ×2）+ 容器离线镜像 2 + `compose*.yml` 2 + `SHA256SUMS.txt` + Ed25519 签名 `SHA256SUMS.txt.sig`；全部下载后 30/30 `shasum -a 256 -c` 校验通过、Ed25519 验签通过 |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.16.1` 与 `latest`（amd64 / arm64 多架构） |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.16.1` 与 `latest`（amd64 / arm64 多架构）；离线包 `hs-prx-image_1.16.1_linux_arm64.tar.gz` 已 `docker load` 验证（`arm64 65532:65532 [/usr/bin/hs-prx]`） |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` / `hs-prx-core.exe` 分发；容器内使用官方静态 musl 版；Windows 桌面额外内置对应架构 `WebView2Loader.dll`（1.0.4402.50，BSD-3） |
 | 开放议题 | 无（`gh issue list`） |
 
@@ -36,6 +36,9 @@
   - 节点页一键折叠/展开（`#nodesToggleAllGroupsBtn`）及 `localStorage` 跨刷新持久化（全折叠 / 全展开 / 混合状态）；
   - 模拟 Windows 桌面环境（`os: "windows"`、`system_proxy_takeover: true`、`wintun_tun: true`）：`#winTakeoverCard` 与远端/直连 DNS 列表及测速均正常执行、0 `pageerror`。
 - 独立只读代码审计：Codex Astra 6.3（`codex exec --sandbox read-only`）全面审计全部 14 个改动文件，报告 5 项 P1 + 12 项 P2，全部逐条核实修复并补齐回归测试。
+- 全平台 CI 与 Release 校验：
+  - CI（运行 `50070061040`：`test-linux`、`test-macos`、`test-windows`、`test-windows-arm64`、`container` 5/5 全绿）；顺手修复 macOS 15 `hdiutil create` 块边界空间估算不足问题（`scripts/package-macos.sh` 显式加 `+64 MiB` 余量）；
+  - Release（运行 `50071194923`：7/7 全绿）；下载全部 32 个附件，`shasum -a 256 -c SHA256SUMS.txt` 30/30 OK，`cmd/sign-manifest -verify` Ed25519 验签 OK，`compose*.yml` 锚定 `1.16.1`，`hs-prx-image_1.16.1_linux_arm64.tar.gz` `docker load` 检查 OK；GitHub Release 标题与正文已更新为简体中文：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.1>。
 
 ### 已验证（1.16.0）
 
@@ -169,6 +172,9 @@
      - Wintun TUN 下在 `sniff`/`hijack-dns` 之前仅针对 `hs-prx` 宿主进程发往已配置直连 DNS 目标与端口的流量精准放行（杜绝 UDP/53 命中 1ms 本地缓存，且绝不绕过用户代理/拦截规则）；
      - DoH 通过 `httptrace.ClientTrace`（`GotConnInfo.Reused`）真实区分长连接复用与重连，TCP/DoT 通过 OS 级错误码（Windows `WSAECONNRESET` 10054 / `WSAECONNABORTED` 10053，Unix `ECONNRESET`/`ECONNABORTED`/`EPIPE`）识别单次连接服务端，不再吞掉后续真实错误，三态 `conn_reused`（`true`/`false`/`nil`）消除预算不足时的误标，统一预热与采样域名、移除对正常 TLS 握手的激进惩罚并缩短 Happy Eyeballs 延迟至 100ms。
   5. **安全与一致性加固**：拒绝带查询参数/片段的 DNS URL 且校验/运行错误脱敏，补齐探测代际防旧结果回写、Context 取消即刻中断 Socket 阻塞读、`ProbeRemoteDNS` `active` 一致性与 `409` `current_revision`。
+- **发版与全量校验**：
+  - 修复 macOS 15 `hdiutil create` 自动估算 DMG 空间触发 `No space left on device` 的问题（`scripts/package-macos.sh` 显式追加 `+64 MiB` 余量，`17e26d4`）；
+  - CI 运行 `50070061040`（5/5 全绿）与 Release 运行 `50071194923`（7/7 全绿）全部通过；下载 32 个附件完成 30/30 SHA-256 校验、Ed25519 验签、`compose*.yml` 版本核对与 `hs-prx-image_1.16.1_linux_arm64.tar.gz` `docker load` 验证，并发布简体中文 Release 说明：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.1>。
 - **没做 / 待实机复测**：
   - 真实 Windows 10/11 机器上的 WebView2 UI 与 Wintun TUN 进程路径匹配（`process_path`）需待 Windows 实机验证（已在 macOS 隔离 Playwright 模拟 Windows 桌面状态及 GitHub Windows CI 验证编译与单测）。
 

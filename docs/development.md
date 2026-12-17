@@ -215,6 +215,7 @@ docker exec hsprx-e2e sh -c 'systemctl is-system-running --wait; dpkg -i /pkgs/h
 | `llvm-windres` 编译 `.rc` 时传 `-D STR="1.16.0"` 或给 `aarch64-w64-mingw32-windres` 传 `-F pe-arm64` 报错 | `scripts/build-windows.sh` 改为生成临时 `version.rh` 并在 `.rc` 中直接使用数值常量（不 `#include <winver.h>`），前缀版 `*-windres` 不传 `-F` |
 | Go `-race` 在 `windows/arm64` 上不受上游支持 | CI 的 `test-windows`（`windows-latest` `amd64`）跑 `go test -race`，`test-windows-arm64`（`windows-11-arm`）跑 `go test ./...` |
 | `scripts/fetch-bundled-assets.sh` 读取环境变量 `OUT_DIR` 而非位置参数 `$1` | `scripts/build-windows.sh` 必须显式传入 `OUT_DIR="$STAGE_DIR"`，避免覆盖外层 `OUT_DIR` |
+| macOS 15 上 `hdiutil create -srcfolder` 未传 `-size` 时偶发 `No space left on device` | `scripts/package-macos.sh` 现先用 `du -sm` 估算目录大小并追加 `+64 MiB` 余量传 `-size "${size_mb}m"`，同时每个 DMG 打包完成后及时清理临时 stage 目录 |
 
 ---
 

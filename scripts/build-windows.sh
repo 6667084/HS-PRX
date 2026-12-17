@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="${VERSION:-$(sed -n 's/^VERSION[[:space:]]*?=[[:space:]]*//p' Makefile | head -n 1)}"
-VERSION="${VERSION:-1.16.0}"
+VERSION="${VERSION:-1.16.1}"
 ARCH="${GOARCH:-amd64}"
 MODE="${MODE:-both}"
 PACKAGE="${PACKAGE:-0}"

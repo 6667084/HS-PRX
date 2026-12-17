@@ -6,6 +6,24 @@
 
 ---
 
+## v1.16.1 · 2026-12-17 · 修复 Windows DNS 测试异常与 macOS 初始误报、DNS 排序与自动选优、默认折叠、节点一键折叠持久化及 UDP/TCP 测速准确性修复
+
+- **修复 Windows 桌面版 DNS 测试无响应 / 渲染中断与 macOS 初始打开报错**：
+  - **Windows 关键修复**：修复 `renderWindowsTakeoverCard()` 调用未定义函数 `escapeHtml()` 导致设置页渲染中断、远端与直连 DNS 列表和测速按钮失效的问题（改为 `esc()`）；同步修正 `windows_service` 部署环境判断与 Windows 文件保存回调状态值（`ok` / `canceled`），并为 DNS 测速接口加上显式超时与中文错误提示；
+  - **macOS 初始「`no such host`」误报修复**：本机系统 DNS 探测改为优先 IPv4 查询并带 IPv6-only 回退与瞬态确认重试；后台巡检在断网/休眠唤醒期间绝不记录故障状态，新增唤醒与网络恢复后的合并防抖复验（支持单候选 `local` 与非主选异常自动自愈），并将 `no such host` 与 Windows Socket 错误码（`WSAECONNRESET` / `WSAECONNABORTED`）统一转为简体中文诊断。
+- **远端与直连 DNS 均支持优先级排序与「顺序优先 / 自动选优最快」策略**：
+  - 新增 `dns.remote_strategy` 与 `dns.direct_strategy`（`order` 顺序优先 / `fastest` 自动选优最快），同步支持设置页分段切换器、API（`PATCH /api/dns`）与命令行（`hs-prx dns set --remote-strategy / --direct-strategy`）；
+  - 远端与直连 DNS 候选池均支持拖拽手柄、行内 `↑` / `↓` 按钮（支持键盘方向键与焦点保持）以及 **按延迟排序**（自动补测未测速或过期候选，按与后端一致的综合延迟 `effective_score_ms` 重排并保存）；拖拽期绑定基线版本号 `If-Match` 与取消保护（`pointercancel` / `Esc`），杜绝跨窗口并发覆盖；
+  - 「自动选优最快」后台每 5 分钟评估一次（2 分钟冷却、15 ms 切换防抖门槛），提交前严格核对最新策略与候选池快照，内核重载失败时自动回滚并重启旧内核保证代理不中断。
+- **设置页 DNS / 缓存 / Hosts 默认折叠 & 节点页一键折叠与状态持久化**：
+  - 设置页「DNS 解析与候选池」、内部「高级 DNS、直连冗余测速与缓存参数」、「DNS 缓存管理与实时解析测试」以及「手动解析（自定义 Hosts）」四块区域现均默认折叠（标题栏展示实时摘要徽章，深链跳转自动展开）；
+  - 节点页顶部新增 **全部折叠 / 全部展开** 按钮（实时同步 `aria-expanded`），分组折叠状态自动持久化至本机浏览器存储，刷新或重启应用不再恢复全部展开。
+- **排查并修复同网络下 UDP 快 / TCP·DoH 慢的测速偏差**：
+  - **严格 RFC 1035 有效答案校验**：`validateDNSResponsePacket` 现强制校验 `TC=0`、`ANCOUNT>=1` 并解析校验有效 `A`/`AAAA`/`CNAME` 回答记录，杜绝返回空答案或截断包的解析器被误判为「1 ms 健康」；
+  - **TUN 自进程直连 DNS 精准豁免**：开启 Wintun TUN 时仅对 `hs-prx` 宿主进程发往已配置直连 DNS 地址与对应端口（53/443/853）的探测流量在 `sniff`/`hijack-dns` 之前直连放行，避免 UDP/53 被 TUN 劫持命中 1 ms 本地缓存造成虚低延迟，同时绝不绕过用户对订阅、更新或 Webhook 流量的代理与拦截规则；
+  - **真实长连接复用检测与公平预算**：DoH 引入 `httptrace.ClientTrace`（`GotConnInfo.Reused`）严格区分复用长连接与被迫重连，TCP/DoT 引入原生 Windows/Unix Socket 错误码识别（`WSAECONNRESET` 10054 / `WSAECONNABORTED` 10053），移除对 DoH/DoT 首连 TLS 校验的激进惩罚，对齐全协议预热与采样域名、引入 `FallbackDelay: 100ms` 减少 IPv6 探测拖慢，三态 `conn_reused` 字段仅在确认为服务端断连时标注「无复用」。
+- **安全与一致性加固**：拒绝带查询参数或片段的 DNS URL 并对校验/运行错误做脱敏，修复 `POST /api/dns/probe` 的 `active` 字段一致性与 `409 Conflict` `current_revision` 返回，新增探测代际计数防止慢批次覆盖新结果。
+
 ## v1.16.0 · 2026-12-16 · Windows 全形态支持（个人桌面版 / 系统服务版 / 无头版）、系统代理自动接管与 Wintun TUN 模式
 
 - **Windows 全形态原生交付（x64 / ARM64，零第三方 Go 依赖）**：

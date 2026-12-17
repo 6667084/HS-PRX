@@ -1,6 +1,6 @@
 # 项目现状与交接
 
-> **最后更新：2026-12-16**（**v1.16.0 已正式发布**：Windows 全形态 V1 + V2、系统代理自动接管与 Wintun TUN 模式、Ed25519 签名验签、全平台 5 路 CI 与 7 路 Release 全部通过）。
+> **最后更新：2026-12-17**（准备发布 **v1.16.1**：修复 Windows DNS 渲染崩溃与测试失效、macOS 初始 `no such host` 误报、远端/直连 DNS 排序与自动选优、设置页 DNS/缓存/Hosts 默认折叠、节点页一键折叠与持久化、UDP vs TCP/DoH 测速准确性修复，并通过 Codex 独立只读审计全部 17 项修复）。
 > 本文件记录「现在是什么状态、还差什么、为什么这样设计」，是新接手的智能体或维护者首先要读的文件。**每次任务结束都要更新**（规则见 [AGENTS.md](../AGENTS.md) 第六节）。文档与代码或实测结果冲突时，以代码和实测为准，并修正本文件。
 
 ---
@@ -9,11 +9,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 最新发布 | **v1.16.0 · Windows 全形态支持、系统代理自动接管与 Wintun TUN 模式**（2026-12-16）：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.0> |
-| 代码中的版本号 | `Makefile` `VERSION ?= 1.16.0`，`internal/app/engine.go` `Version = "1.16.0"` |
+| 最新发布 | **v1.16.1（发布中）**；上一正式版 **v1.16.0**（2026-12-16）：<https://github.com/6667084/HS-PRX/releases/tag/v1.16.0> |
+| 代码中的版本号 | `Makefile` `VERSION ?= 1.16.1`，`internal/app/engine.go` `Version = "1.16.1"` |
 | 最近一次 CI / Release | CI（运行 `49828620672`：`test-linux`、`test-macos`、`container`、`test-windows`、`test-windows-arm64` 5/5 全部通过）与 Release 工作流（运行 `49830042118`：macOS / Linux / Windows `amd64`+`arm64` / 容器 7/7 全部通过）；为规避 GitHub `macos-latest`（arm64）池拥堵，macOS 任务已切至 `macos-15-intel` 标准运行器 |
 | Release 附件 | 32 个附件：macOS 6 + Linux 12 + Windows 8（Per-User `setup.exe` ×2、Machine `machine-setup.exe` ×2、便携 `.zip` ×2、无头 `-headless.zip` ×2）+ 容器离线镜像 2 + `compose*.yml` 2 + `SHA256SUMS.txt` + Ed25519 签名 `SHA256SUMS.txt.sig`；全部下载后 30/30 `shasum -a 256 -c` 校验通过、Ed25519 验签通过 |
-| 容器镜像 | `ghcr.io/6667084/hs-prx:1.16.0` 与 `latest`（amd64 / arm64 多架构）；离线包 `hs-prx-image_1.16.0_linux_arm64.tar.gz` 已 `docker load` 验证 |
+| 容器镜像 | `ghcr.io/6667084/hs-prx:1.16.1` 与 `latest`（amd64 / arm64 多架构） |
 | 内置内核 | 上游 sing-box **1.14.6**，以 `hs-prx-core` / `hs-prx-core.exe` 分发；容器内使用官方静态 musl 版；Windows 桌面额外内置对应架构 `WebView2Loader.dll`（1.0.4402.50，BSD-3） |
 | 开放议题 | 无（`gh issue list`） |
 
@@ -26,6 +26,16 @@
 | Docker 容器 | `ghcr.io/6667084/hs-prx`、`compose.yml`（host 网络）、`compose.bridge.yml` | [server.md](server.md) 第二、四、七、八节 | 在 Docker-in-Docker 里原样运行 `compose.yml`：加固参数、健康检查、`docker exec` 命令行、重建后配置保留、deb → 容器迁移均通过 |
 
 ## 三、验证覆盖
+
+### 已验证（1.16.1）
+
+- 本地构建与测试：`node --check internal/ui/static/app.js`、`git diff --check`、`go vet ./...`、`go vet -tags desktop ./...`、`GOOS=windows GOARCH=amd64/arm64 CGO_ENABLED=0 go vet ./...`、`go test -race ./...`（19 包 302 项）、`go test -tags desktop -race ./...`（19 包 303 项）、`CGO_ENABLED=0 go build ./...`、`make build`、`make build-desktop`、`sing-box 1.14.6 check`（验证 TUN 精准直连 DNS 放行规则）全部通过；`go.mod` 零第三方依赖。
+- 隔离浏览器端到端验证（Playwright / Chrome for Testing，隔离临时配置目录 + 随机端口）：
+  - 默认折叠：设置页 `#dnsMainCard`、`#dnsAdvancedFold`、`#dnsCacheCard`、`#dnsHostsCard` 初始全部折叠；
+  - 远端与直连 DNS 排序与策略：按钮与键盘 `ArrowUp`/`ArrowDown` 重排（含焦点保持）、WAI-ARIA `radiogroup` 键盘切换 `order`/`fastest`、未测速候选自动触发全池测速并按 `effective_score_ms` 重排、宽窄视口（1120px / 760px）浅深双主题 0 水平溢出；
+  - 节点页一键折叠/展开（`#nodesToggleAllGroupsBtn`）及 `localStorage` 跨刷新持久化（全折叠 / 全展开 / 混合状态）；
+  - 模拟 Windows 桌面环境（`os: "windows"`、`system_proxy_takeover: true`、`wintun_tun: true`）：`#winTakeoverCard` 与远端/直连 DNS 列表及测速均正常执行、0 `pageerror`。
+- 独立只读代码审计：Codex Astra 6.3（`codex exec --sandbox read-only`）全面审计全部 14 个改动文件，报告 5 项 P1 + 12 项 P2，全部逐条核实修复并补齐回归测试。
 
 ### 已验证（1.16.0）
 
@@ -140,6 +150,27 @@
 - **生产部署**：线上服务器的运维与迁移记录不放在本仓库，本仓库只交付版本与通用迁移步骤（[server.md](server.md) 第八、九节）。
 
 ## 八、最近任务记录（新的写在最上面）
+
+### 2026-12-17 · v1.16.1 Windows/macOS DNS 测试修复、DNS 排序与自动选优、默认折叠、节点一键折叠持久化与 UDP/TCP 测速校准（Antigravity CLI + Codex 独立审计）
+
+- **改动内容（覆盖用户全部 6 项要求 + Codex 独立只读审计 5 P1 / 12 P2 全部修复）**：
+  1. **修复 Windows DNS 测试失效与 macOS 初始 `no such host` 误报**：
+     - 定位并修复 Windows 桌面版致命前端缺陷：`internal/ui/static/app.js` `renderWindowsTakeoverCard()` 调用未定义的 `escapeHtml()`，导致 Windows 下 `renderSystem()` 抛出 `ReferenceError` 中断，后续 DNS 卡片与测速按钮无法渲染/刷新；同步修复 `windows_service` 判断与 `desktop_windows.c` 文件保存回执状态（`ok`/`canceled`），为 DNS 测速接口加显式 55s 超时和中文 `AbortError` 提示；
+     - 修复 macOS 初始打开显示 `异常 · lookup www.taobao.com: no such host`：本机系统 DNS 探测改为优先 IPv4 + IPv6-only 回退 + 瞬态重试；断网/休眠期间不记录 `down`；新增合并防抖的唤醒/联网恢复自愈（覆盖单候选 `local` 与非主选 `down` 条目）；中文化 `no such host` 与 Windows Socket 错误。
+  2. **远端与直连 DNS 排序及「顺序优先 / 自动选优最快」策略**：
+     - 新增 `dns.remote_strategy` / `dns.direct_strategy`（`order` / `fastest`），贯通 `config`、`engine`、`api`、`cli`（`--remote-strategy` / `--direct-strategy`）与设置页双候选池 UI；
+     - 支持拖拽排序（捕获拖拽起始 `baseRev` 与候选集合防 SSE 并发覆盖，`pointercancel`/`Esc` 干净取消）、`↑`/`↓` 按钮与键盘方向键排序（聚焦保持与无障碍播报）、以及「按延迟排序」（存在未测速或 >120s 过期候选时先触发全池测速，统一使用后端 `effective_score_ms`）；
+     - 后台 `fastest` 评估按 5m 间隔 / 2m 冷却 / 15ms 防抖门槛运行，提交前在 `lifeMu` 内校验完整 DNS 配置快照，内核重载失败时自动恢复旧配置并重启旧内核。
+  3. **默认折叠与节点页一键折叠/持久化**：
+     - 设置页 `#dnsMainCard`、`#dnsAdvancedFold`、`#dnsCacheCard`、`#dnsHostsCard` 统一改为默认折叠（`<details>` 无 `open`，深链自动展开）；
+     - 节点页新增 `#nodesToggleAllGroupsBtn`（`全部折叠` / `全部展开`，同步 `aria-expanded`），并将 `collapsedNodeGroups` 持久化至 `localStorage`。
+  4. **UDP vs TCP/DoH 跨机器延迟差异根因定位与修复**：
+     - 严格 RFC 1035 回答区校验（拒绝 `ANCOUNT=0`、`TC=1` 与截断回答）；
+     - Wintun TUN 下在 `sniff`/`hijack-dns` 之前仅针对 `hs-prx` 宿主进程发往已配置直连 DNS 目标与端口的流量精准放行（杜绝 UDP/53 命中 1ms 本地缓存，且绝不绕过用户代理/拦截规则）；
+     - DoH 通过 `httptrace.ClientTrace`（`GotConnInfo.Reused`）真实区分长连接复用与重连，TCP/DoT 通过 OS 级错误码（Windows `WSAECONNRESET` 10054 / `WSAECONNABORTED` 10053，Unix `ECONNRESET`/`ECONNABORTED`/`EPIPE`）识别单次连接服务端，不再吞掉后续真实错误，三态 `conn_reused`（`true`/`false`/`nil`）消除预算不足时的误标，统一预热与采样域名、移除对正常 TLS 握手的激进惩罚并缩短 Happy Eyeballs 延迟至 100ms。
+  5. **安全与一致性加固**：拒绝带查询参数/片段的 DNS URL 且校验/运行错误脱敏，补齐探测代际防旧结果回写、Context 取消即刻中断 Socket 阻塞读、`ProbeRemoteDNS` `active` 一致性与 `409` `current_revision`。
+- **没做 / 待实机复测**：
+  - 真实 Windows 10/11 机器上的 WebView2 UI 与 Wintun TUN 进程路径匹配（`process_path`）需待 Windows 实机验证（已在 macOS 隔离 Playwright 模拟 Windows 桌面状态及 GitHub Windows CI 验证编译与单测）。
 
 ### 2026-12-16 · v1.16.0 Windows 全形态版本（V1 + V2）、系统代理自动接管与 Wintun TUN 模式（Antigravity CLI + Codex 交叉评审）
 

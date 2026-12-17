@@ -46,8 +46,10 @@ const (
 	GroupStrategyOrder   = "order"
 	GroupStrategyFastest = "fastest"
 
-	DefaultRemoteDNS = "1.1.1.1"
-	DefaultDirectDNS = "local"
+	DefaultRemoteDNS   = "1.1.1.1"
+	DefaultDirectDNS   = "local"
+	DNSStrategyOrder   = "order"
+	DNSStrategyFastest = "fastest"
 
 	TUNStackMixed  = "mixed"
 	TUNStackSystem = "system"
@@ -260,9 +262,11 @@ type RoutingConfig struct {
 
 type DNSConfig struct {
 	RemoteDNS         string      `json:"remote_dns"`                // Active/preferred remote DNS (UDP/DoH/DoH3/DoT) routed via proxy pool
-	RemoteDNSList     []string    `json:"remote_dns_list"`           // Multi-vendor backup remote DNS pool for failover & fastest selection
+	RemoteDNSList     []string    `json:"remote_dns_list"`           // Ordered multi-vendor remote DNS pool for failover & fastest selection
+	RemoteStrategy    string      `json:"remote_strategy,omitempty"` // order (default, follow list priority) | fastest (auto-select lowest latency)
 	DirectDNS         string      `json:"direct_dns"`                // Primary direct DNS ("local", IP, udp://, https://...) for CN/LAN/bootstrap
 	DirectDNSList     []string    `json:"direct_dns_list,omitempty"` // Ordered redundant direct DNS pool for automatic failover & speed testing
+	DirectStrategy    string      `json:"direct_strategy,omitempty"` // order (default, follow list priority) | fastest (auto-select lowest latency)
 	Strategy          string      `json:"strategy"`                  // "" | prefer_ipv4 | ipv4_only | prefer_ipv6 | ipv6_only
 	SplitMode         string      `json:"split_mode,omitempty"`      // direct_proxy (default) | strict | cn_whitelist
 	HijackDNS         bool        `json:"hijack_dns"`                // Intercept raw DNS traffic sent through proxy ports
@@ -460,8 +464,10 @@ func DefaultConfig() Config {
 		DNS: DNSConfig{
 			RemoteDNS:         DefaultRemoteDNS,
 			RemoteDNSList:     append([]string(nil), DefaultRemoteDNSList...),
+			RemoteStrategy:    DNSStrategyOrder,
 			DirectDNS:         DefaultDirectDNS,
 			DirectDNSList:     append([]string(nil), DefaultDirectDNSList...),
+			DirectStrategy:    DNSStrategyOrder,
 			Strategy:          "prefer_ipv4",
 			SplitMode:         DNSSplitDirectProxy,
 			HijackDNS:         true,
@@ -733,6 +739,14 @@ func (c *Config) Normalize() {
 		c.DNS.DirectDNSList = append([]string{c.DNS.DirectDNS}, c.DNS.DirectDNSList...)
 	}
 	c.DNS.DirectDNSList = dedupeStrings(c.DNS.DirectDNSList)
+	c.DNS.RemoteStrategy = strings.ToLower(strings.TrimSpace(c.DNS.RemoteStrategy))
+	if c.DNS.RemoteStrategy == "" {
+		c.DNS.RemoteStrategy = DNSStrategyOrder
+	}
+	c.DNS.DirectStrategy = strings.ToLower(strings.TrimSpace(c.DNS.DirectStrategy))
+	if c.DNS.DirectStrategy == "" {
+		c.DNS.DirectStrategy = DNSStrategyOrder
+	}
 	c.DNS.Strategy = strings.TrimSpace(c.DNS.Strategy)
 	c.DNS.SplitMode = strings.ToLower(strings.TrimSpace(c.DNS.SplitMode))
 	if c.DNS.SplitMode == "" {
@@ -976,7 +990,7 @@ func (c Config) Validate() error {
 	}
 	for _, r := range c.DNS.RemoteDNSList {
 		if err := validateDNSAddress(r, false); err != nil {
-			return fmt.Errorf("备选远端加密 DNS %q 无效：%w", r, err)
+			return fmt.Errorf("备选远端加密 DNS %q 无效：%w", redactDNSAddress(r), err)
 		}
 	}
 	if c.DNS.CacheCapacity < 0 || c.DNS.CacheCapacity > 65536 {
@@ -990,8 +1004,18 @@ func (c Config) Validate() error {
 	}
 	for _, d := range c.DNS.DirectDNSList {
 		if err := validateDNSAddress(d, true); err != nil {
-			return fmt.Errorf("备选直连 DNS %q 无效：%w", d, err)
+			return fmt.Errorf("备选直连 DNS %q 无效：%w", redactDNSAddress(d), err)
 		}
+	}
+	switch c.DNS.RemoteStrategy {
+	case "", DNSStrategyOrder, DNSStrategyFastest:
+	default:
+		return fmt.Errorf("不支持的远端 DNS 选路策略 %q（仅支持 order 或 fastest）", c.DNS.RemoteStrategy)
+	}
+	switch c.DNS.DirectStrategy {
+	case "", DNSStrategyOrder, DNSStrategyFastest:
+	default:
+		return fmt.Errorf("不支持的直连 DNS 选路策略 %q（仅支持 order 或 fastest）", c.DNS.DirectStrategy)
 	}
 	switch c.DNS.Strategy {
 	case "", "prefer_ipv4", "ipv4_only", "prefer_ipv6", "ipv6_only":
@@ -1077,13 +1101,31 @@ func (c Config) Validate() error {
 	return nil
 }
 
+func redactDNSAddress(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !strings.Contains(s, "://") {
+		return s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		if idx := strings.IndexAny(s, "?#"); idx >= 0 {
+			s = s[:idx]
+		}
+		return s
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
 func validateDNSAddress(raw string, allowLocal bool) error {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return errors.New("不能为空")
 	}
 	if strings.ContainsAny(s, " \t\r\n") {
-		return fmt.Errorf("地址不能包含空白字符 %q", raw)
+		return fmt.Errorf("地址不能包含空白字符")
 	}
 	if allowLocal && s == "local" {
 		return nil
@@ -1093,15 +1135,18 @@ func validateDNSAddress(raw string, allowLocal bool) error {
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" || u.Hostname() == "" {
-		return fmt.Errorf("地址格式无效 %q", raw)
+		return fmt.Errorf("地址格式无效 %q", redactDNSAddress(raw))
 	}
 	if u.User != nil {
-		return fmt.Errorf("DNS 地址不支持凭据段 %q", raw)
+		return errors.New("DNS 地址不支持凭据段（user:pass@）")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("DNS 地址不支持查询参数或片段（仅支持路径）")
 	}
 	if pStr := u.Port(); pStr != "" {
 		p, pErr := strconv.Atoi(pStr)
 		if pErr != nil || p < 1 || p > 65535 {
-			return fmt.Errorf("DNS 端口无效（需在 1-65535 之间）%q", raw)
+			return fmt.Errorf("DNS 端口无效（需在 1-65535 之间）%q", redactDNSAddress(raw))
 		}
 	}
 	switch strings.ToLower(u.Scheme) {

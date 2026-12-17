@@ -254,6 +254,10 @@ func TestIsolatedRealSingboxDNSSplitHostsCacheAndReload(t *testing.T) {
 		"foreign-site.hsprx-unit.net": {93, 184, 216, 34},   // authoritative remote answer
 		"strict-cn.hsprx-unit.net":    {114, 114, 114, 114}, // CN IP -> triggers direct re-resolve in strict mode
 		"proxied-fast.hsprx-unit.net": {93, 184, 216, 35},
+		"www.gstatic.com":             {142, 250, 190, 67},  // remote DNS probe warmup domain
+		"cloudflare.com":              {104, 16, 132, 229},  // remote DNS probe warm sample #1
+		"github.com":                  {140, 82, 121, 4},    // remote DNS probe warm sample #2
+		"www.google.com":              {142, 250, 190, 68},  // remote DNS probe warm sample #3
 	})
 
 	// 1. Validate `sing-box check` across all 3 split modes + OpenDNS + Custom Hosts.

@@ -932,13 +932,13 @@ static LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ofn.lpstrFile = fileBuf;
             ofn.nMaxFile = (DWORD)(sizeof(fileBuf) / sizeof(fileBuf[0]));
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-            const wchar_t *saveStatus = L"cancelled";
+            const wchar_t *saveStatus = L"canceled";
             if (GetSaveFileNameW(&ofn) && p->content) {
                 HANDLE hf = CreateFileW(fileBuf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
                 if (hf != INVALID_HANDLE_VALUE) {
                     DWORD written = 0;
                     if (WriteFile(hf, p->content, (DWORD)strlen(p->content), &written, NULL)) {
-                        saveStatus = L"saved";
+                        saveStatus = L"ok";
                     } else {
                         saveStatus = L"error";
                     }

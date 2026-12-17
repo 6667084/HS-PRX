@@ -2422,15 +2422,17 @@ func cmdDNS(ctx *cliContext, args []string) int {
 	case "set":
 		// handled below
 	default:
-		fmt.Fprintln(os.Stderr, "用法：hs-prx dns <get|set|probe|fastest|cache|query|hosts> [--remote ...] [--fallbacks 逗号分隔] [--direct ...] [--direct-fallbacks 逗号分隔] [--split-mode direct_proxy|strict|cn_whitelist] [--strategy ...] [--optimistic true|false] [--auto-failover true|false] [--cache-capacity 8192] [--hijack true|false] [--resolve-ip true|false]")
+		fmt.Fprintln(os.Stderr, "用法：hs-prx dns <get|set|probe|fastest|cache|query|hosts> [--remote ...] [--fallbacks 逗号分隔] [--remote-strategy order|fastest] [--direct ...] [--direct-fallbacks 逗号分隔] [--direct-strategy order|fastest] [--split-mode direct_proxy|strict|cn_whitelist] [--strategy ...] [--optimistic true|false] [--auto-failover true|false] [--cache-capacity 8192] [--hijack true|false] [--resolve-ip true|false]")
 		return 2
 	}
 
 	fs := flag.NewFlagSet("dns set", flag.ContinueOnError)
 	remote := fs.String("remote", "", "当前主远端 DNS（经代理出口）")
-	fallbacks := fs.String("fallbacks", "", "逗号分隔的多厂商远端 DNS 候选列表")
+	fallbacks := fs.String("fallbacks", "", "逗号分隔的按优先级排序远端 DNS 候选列表")
+	remoteStrategy := fs.String("remote-strategy", "", "远端 DNS 选路策略：order（顺序优先）| fastest（自动选优最快）")
 	direct := fs.String("direct", "", "主直连 DNS（local 或国内 IP/DoH）")
-	directFallbacks := fs.String("direct-fallbacks", "", "逗号分隔的直连 DNS 冗余候选列表（主用失败自动兜底）")
+	directFallbacks := fs.String("direct-fallbacks", "", "逗号分隔的按优先级排序直连 DNS 候选列表")
+	directStrategy := fs.String("direct-strategy", "", "直连 DNS 选路策略：order（顺序优先）| fastest（自动选优最快）")
 	splitMode := fs.String("split-mode", "", "国内外分流模式：direct_proxy | strict | cn_whitelist")
 	strategy := fs.String("strategy", "", "解析策略：prefer_ipv4 | ipv4_only | prefer_ipv6 | ipv6_only | 空字符串(自动)")
 	hijack := fs.String("hijack", "", "true | false")
@@ -2460,6 +2462,10 @@ func cmdDNS(ctx *cliContext, args []string) int {
 			d.RemoteDNSList = list
 			patch["remote_dns_list"] = list
 		}
+		if visited["remote-strategy"] {
+			d.RemoteStrategy = *remoteStrategy
+			patch["remote_strategy"] = *remoteStrategy
+		}
 		if visited["direct"] {
 			d.DirectDNS = *direct
 			patch["direct_dns"] = *direct
@@ -2473,6 +2479,10 @@ func cmdDNS(ctx *cliContext, args []string) int {
 			}
 			d.DirectDNSList = list
 			patch["direct_dns_list"] = list
+		}
+		if visited["direct-strategy"] {
+			d.DirectStrategy = *directStrategy
+			patch["direct_strategy"] = *directStrategy
 		}
 		if visited["split-mode"] {
 			d.SplitMode = *splitMode

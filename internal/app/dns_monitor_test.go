@@ -15,10 +15,19 @@ import (
 )
 
 func buildMockDNSAnswer(query []byte) []byte {
-	resp := make([]byte, len(query))
-	copy(resp, query)
-	// Set QR=1 (response), RD=1, RA=1, RCODE=0
+	resp := make([]byte, 0, len(query)+16)
+	resp = append(resp, query...)
+	// Set QR=1 (response), RD=1, RA=1, RCODE=0, ANCOUNT=1
 	binary.BigEndian.PutUint16(resp[2:4], 0x8180)
+	binary.BigEndian.PutUint16(resp[6:8], 1)
+	resp = append(resp,
+		0xc0, 0x0c, // compression pointer to QNAME at offset 12
+		0x00, 0x01, // TYPE A
+		0x00, 0x01, // CLASS IN
+		0x00, 0x00, 0x00, 0x3c, // TTL 60s
+		0x00, 0x04, // RDLENGTH 4
+		93, 184, 216, 34, // example IP
+	)
 	return resp
 }
 
@@ -371,4 +380,371 @@ func TestDirectDNSProbeSelectFastestAndRuntimeFailover(t *testing.T) {
 	if st2 := eng.DNSCacheStatus(); st2.ActiveDirectBackupDNS != "" {
 		t.Fatalf("expected empty ActiveDirectBackupDNS when auto_failover=false, got %q", st2.ActiveDirectBackupDNS)
 	}
+}
+
+func startMockTCPDNS(t *testing.T, closeAfterOne bool, delay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				for {
+					var lenBuf [2]byte
+					if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint16(lenBuf[:]))
+					if n < 12 || n > 4096 {
+						return
+					}
+					q := make([]byte, n)
+					if _, err := io.ReadFull(c, q); err != nil {
+						return
+					}
+					if delay > 0 {
+						time.Sleep(delay)
+					}
+					ans := buildMockDNSAnswer(q)
+					frame := make([]byte, 2+len(ans))
+					binary.BigEndian.PutUint16(frame[:2], uint16(len(ans)))
+					copy(frame[2:], ans)
+					if _, err := c.Write(frame); err != nil {
+						return
+					}
+					if closeAfterOne {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	return "tcp://" + ln.Addr().String()
+}
+
+func TestPickFailoverDNSOrderVsFastest(t *testing.T) {
+	servers := []DNSServerStatus{
+		{Address: "1.1.1.1", Status: "down"},
+		{Address: "8.8.8.8", Status: "healthy", LatencyMS: 85, JitterMS: 4},
+		{Address: "9.9.9.9", Status: "healthy", LatencyMS: 18, JitterMS: 2},
+	}
+
+	gotOrder := pickFailoverDNS(servers, "1.1.1.1", config.DNSStrategyOrder)
+	if gotOrder == nil || gotOrder.Address != "8.8.8.8" {
+		t.Fatalf("order strategy must pick first healthy backup (8.8.8.8), got %+v", gotOrder)
+	}
+
+	gotFastest := pickFailoverDNS(servers, "1.1.1.1", config.DNSStrategyFastest)
+	if gotFastest == nil || gotFastest.Address != "9.9.9.9" {
+		t.Fatalf("fastest strategy must pick lowest-score backup (9.9.9.9), got %+v", gotFastest)
+	}
+}
+
+func TestDoHAndTCPConnReusedDetection(t *testing.T) {
+	// 1. DoH with HTTP keep-alive must report ConnReused=true and exclude cold warmup latency.
+	var kaHits int
+	dohKeepAlive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kaHits++
+		q, _ := io.ReadAll(r.Body)
+		if kaHits == 1 {
+			time.Sleep(80 * time.Millisecond)
+		} else {
+			time.Sleep(3 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildMockDNSAnswer(q))
+	}))
+	defer dohKeepAlive.Close()
+
+	pkt := buildDNSQueryPacket(0x5678, dnsDirectWarmupDomain)
+	mKA, err := probeDoHViaProxyMetrics(context.Background(), dohKeepAlive.URL+"/dns-query", nil, 4*time.Second, pkt, 0x5678, dnsDirectWarmProbeDomains)
+	if err != nil {
+		t.Fatalf("DoH keep-alive probe failed: %v", err)
+	}
+	if mKA.ConnReused == nil || !*mKA.ConnReused {
+		t.Fatalf("expected ConnReused=true for keep-alive DoH, got %+v", mKA)
+	}
+	if mKA.ColdMS < 60 || mKA.LatencyMS >= 60 {
+		t.Fatalf("expected cold>=60ms and warm<60ms, got %+v", mKA)
+	}
+
+	// 2. DoH sending Connection: close must report ConnReused=false (honest single-shot reconnect measurement).
+	dohClose := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q, _ := io.ReadAll(r.Body)
+		w.Header().Set("Connection", "close")
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildMockDNSAnswer(q))
+	}))
+	defer dohClose.Close()
+
+	mClose, err := probeDoHViaProxyMetrics(context.Background(), dohClose.URL+"/dns-query", nil, 4*time.Second, pkt, 0x5678, dnsDirectWarmProbeDomains)
+	if err != nil {
+		t.Fatalf("DoH Connection:close probe failed: %v", err)
+	}
+	if mClose.ConnReused == nil || *mClose.ConnReused {
+		t.Fatalf("expected ConnReused=false for Connection:close DoH, got %+v", mClose)
+	}
+
+	// 3. Persistent RFC 7766 TCP DNS reports ConnReused=true; single-query TCP DNS succeeds with ConnReused=false.
+	tcpPersist := startMockTCPDNS(t, false, 2*time.Millisecond)
+	mTCPKeep, err := probeSingleDirectDNSMetrics(context.Background(), tcpPersist, 4*time.Second)
+	if err != nil {
+		t.Fatalf("persistent TCP DNS probe failed: %v", err)
+	}
+	if mTCPKeep.ConnReused == nil || !*mTCPKeep.ConnReused {
+		t.Fatalf("expected ConnReused=true for persistent TCP DNS, got %+v", mTCPKeep)
+	}
+
+	tcpOnce := startMockTCPDNS(t, true, 2*time.Millisecond)
+	mTCPOnce, err := probeSingleDirectDNSMetrics(context.Background(), tcpOnce, 4*time.Second)
+	if err != nil {
+		t.Fatalf("single-query TCP DNS probe should still succeed, got err=%v", err)
+	}
+	if mTCPOnce.ConnReused == nil || *mTCPOnce.ConnReused {
+		t.Fatalf("expected ConnReused=false for single-query TCP DNS, got %+v", mTCPOnce)
+	}
+}
+
+func TestWindowsSocketErrorsAndChineseFormatting(t *testing.T) {
+	for _, msg := range []string{
+		"wsarecv: An existing connection was forcibly closed by the remote host.",
+		"wsasend: An established connection was aborted by the software in your host machine.",
+		"read tcp 127.0.0.1:53: connection reset by peer",
+		"write tcp: broken pipe",
+	} {
+		if !isConnClosedErr(errors.New(msg)) {
+			t.Fatalf("isConnClosedErr(%q) = false, want true", msg)
+		}
+	}
+	if got := formatDNSErrorZH(errors.New("lookup www.taobao.com: no such host")); got != "域名解析失败（本机 DNS 暂不可用）" {
+		t.Fatalf("unexpected Chinese format for no such host: %q", got)
+	}
+	if got := formatDNSErrorZH(errors.New("wsarecv: An existing connection was forcibly closed by the remote host.")); got != "连接被中断" {
+		t.Fatalf("unexpected Chinese format for Windows WSAECONNRESET: %q", got)
+	}
+	if got := formatDNSErrorZH(errors.New("wsasend: An established connection was aborted by the software in your host machine.")); got != "连接被中断" {
+		t.Fatalf("unexpected Chinese format for Windows WSAECONNABORTED: %q", got)
+	}
+}
+
+func TestDNSStrategyConfigAndRuntimeOverrideClearing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HS_PRX_BUNDLED_DIR", dir)
+	paths := config.PathsFromDirs(dir+"/cfg", dir+"/data")
+	eng, err := NewEngine(paths)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Shutdown() })
+
+	// Invalid strategy must be rejected by Validate().
+	if _, err := eng.UpdateConfig(context.Background(), func(c *config.Config) error {
+		c.DNS.RemoteStrategy = "invalid_mode"
+		return nil
+	}, false); err == nil {
+		t.Fatal("expected error for invalid remote_strategy")
+	}
+
+	// Switch to fastest, simulate runtime override, then switch back to order -> override clears.
+	if _, err := eng.UpdateConfig(context.Background(), func(c *config.Config) error {
+		c.DNS.RemoteStrategy = config.DNSStrategyFastest
+		c.DNS.DirectStrategy = config.DNSStrategyFastest
+		return nil
+	}, false); err != nil {
+		t.Fatalf("switch to fastest failed: %v", err)
+	}
+	st := eng.DNSCacheStatus()
+	if st.RemoteStrategy != config.DNSStrategyFastest || st.DirectStrategy != config.DNSStrategyFastest {
+		t.Fatalf("expected fastest strategies in DNSCacheStatus, got %+v", st)
+	}
+
+	eng.mu.Lock()
+	eng.runtimeRemoteDNS = "8.8.8.8"
+	eng.runtimeDirectDNS = "223.5.5.5"
+	eng.mu.Unlock()
+
+	if _, err := eng.UpdateConfig(context.Background(), func(c *config.Config) error {
+		c.DNS.RemoteStrategy = config.DNSStrategyOrder
+		c.DNS.DirectStrategy = config.DNSStrategyOrder
+		return nil
+	}, false); err != nil {
+		t.Fatalf("switch back to order failed: %v", err)
+	}
+	st2 := eng.DNSCacheStatus()
+	if st2.RuntimeFailover || st2.DirectRuntimeFailover {
+		t.Fatalf("switching fastest->order should clear runtime overrides, got %+v", st2)
+	}
+}
+
+func TestValidateDNSResponsePacketRejectsEmptyTruncatedAndCorrupt(t *testing.T) {
+	q := buildDNSQueryPacket(0x2233, "www.gstatic.com")
+
+	// Valid A record answer passes.
+	valid := buildMockDNSAnswer(q)
+	if err := validateDNSResponsePacket(valid, 0x2233); err != nil {
+		t.Fatalf("expected valid DNS answer to pass, got %v", err)
+	}
+
+	// Zero answers (ANCOUNT=0) must be rejected so broken resolvers aren't marked healthy 1ms.
+	empty := append([]byte(nil), q...)
+	binary.BigEndian.PutUint16(empty[2:4], 0x8180)
+	if err := validateDNSResponsePacket(empty, 0x2233); err == nil {
+		t.Fatal("expected ANCOUNT=0 response to be rejected")
+	}
+
+	// Truncated response (TC=1) must be rejected.
+	truncFlag := append([]byte(nil), valid...)
+	binary.BigEndian.PutUint16(truncFlag[2:4], 0x8380) // TC=1
+	if err := validateDNSResponsePacket(truncFlag, 0x2233); err == nil {
+		t.Fatal("expected TC=1 truncated response to be rejected")
+	}
+
+	// Truncated RDATA payload must be rejected.
+	if err := validateDNSResponsePacket(valid[:len(valid)-2], 0x2233); err == nil {
+		t.Fatal("expected truncated RDATA response to be rejected")
+	}
+
+	// io.ErrUnexpectedEOF must NOT be classified as a normal single-query server close.
+	if isConnClosedErr(io.ErrUnexpectedEOF) {
+		t.Fatal("io.ErrUnexpectedEOF must not be treated as normal server close")
+	}
+}
+
+func TestDoHAndTCPPropagateErrorsAfterWarmSampleAndNilConnReusedOnTightBudget(t *testing.T) {
+	// 1. DoH succeeding on warmup + 1st warm query then failing with HTTP 500 on 2nd warm query MUST fail.
+	var hits int
+	flakyDoH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		q, _ := io.ReadAll(r.Body)
+		if hits == 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if hits == 1 {
+			time.Sleep(5 * time.Millisecond)
+		} else if hits == 2 {
+			// Ensure diff > threshold so the 3rd query actually runs!
+			time.Sleep(40 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildMockDNSAnswer(q))
+	}))
+	defer flakyDoH.Close()
+
+	pkt := buildDNSQueryPacket(0x7711, dnsDirectWarmupDomain)
+	// Force warm #1 vs warm #2 (hits 2 vs 3): hits 2 succeeds, hits 3 fails 500 -> must fail!
+	if _, err := probeDoHViaProxyMetrics(context.Background(), flakyDoH.URL+"/dns-query", nil, 4*time.Second, pkt, 0x7711, dnsDirectWarmProbeDomains); err == nil {
+		t.Fatal("expected HTTP 500 on 2nd warm DoH query to fail probe instead of being swallowed")
+	}
+
+	// 2. When warmup consumes nearly all budget (<300ms remaining), follow-up never runs -> ConnReused MUST be nil (unknown), NOT false!
+	slowWarmDoH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q, _ := io.ReadAll(r.Body)
+		time.Sleep(350 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(buildMockDNSAnswer(q))
+	}))
+	defer slowWarmDoH.Close()
+
+	tightCtx, cancel := context.WithTimeout(context.Background(), 550*time.Millisecond)
+	defer cancel()
+	mTight, err := probeDoHViaProxyMetrics(tightCtx, slowWarmDoH.URL+"/dns-query", nil, 550*time.Millisecond, pkt, 0x7711, dnsDirectWarmProbeDomains)
+	if err != nil {
+		t.Fatalf("expected warmup-only tight-budget DoH probe to succeed, got %v", err)
+	}
+	if mTight.ConnReused != nil {
+		t.Fatalf("expected ConnReused=nil when budget skipped follow-up queries, got %v", *mTight.ConnReused)
+	}
+}
+
+func TestProbeGenerationPreventsStaleOverwriteAndSingleCandidateReverify(t *testing.T) {
+	fastAddr := startDelayedMockUDPDNS(t, 2*time.Millisecond)
+
+	dir := t.TempDir()
+	t.Setenv("HS_PRX_BUNDLED_DIR", dir)
+	paths := config.PathsFromDirs(dir+"/cfg", dir+"/data")
+	eng, err := NewEngine(paths)
+	if err != nil {
+		t.Fatalf("NewEngine failed: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Shutdown() })
+
+	// 1. Stale generation cannot overwrite a newer healthy result.
+	oldGen := eng.nextDirectProbeGen()
+	newGen := eng.nextDirectProbeGen()
+	eng.mu.Lock()
+	eng.storeDirectDNSStateLocked(newGen, DNSServerStatus{
+		Address:   fastAddr,
+		Status:    "healthy",
+		LatencyMS: 5,
+	})
+	if ok := eng.storeDirectDNSStateLocked(oldGen, DNSServerStatus{
+		Address:   fastAddr,
+		Status:    "down",
+		LastError: "stale timeout",
+	}); ok {
+		eng.mu.Unlock()
+		t.Fatal("stale probe generation must not overwrite newer state")
+	}
+	got := eng.directDNSStates[fastAddr]
+	eng.mu.Unlock()
+	if got.Status != "healthy" || got.LatencyMS != 5 || got.EffectiveScoreMS != 5 {
+		t.Fatalf("unexpected state after rejected stale overwrite: %+v", got)
+	}
+
+	// 2. Single-candidate direct DNS marked down heals via reverifyDownDNSCandidates even when AutoFailover=false.
+	if _, err := eng.UpdateConfig(context.Background(), func(c *config.Config) error {
+		c.DNS.DirectDNS = fastAddr
+		c.DNS.DirectDNSList = []string{fastAddr}
+		c.DNS.AutoFailover = false
+		c.DNS.DirectStrategy = config.DNSStrategyOrder
+		return nil
+	}, false); err != nil {
+		t.Fatalf("UpdateConfig single direct candidate failed: %v", err)
+	}
+	eng.mu.Lock()
+	eng.storeDirectDNSStateLocked(eng.directDNSProbeSeq+1, DNSServerStatus{
+		Address:   fastAddr,
+		Status:    "down",
+		LastError: "域名解析失败（本机 DNS 暂不可用）",
+	})
+	eng.directDNSProbeSeq++
+	eng.mu.Unlock()
+
+	eng.reverifyDownDNSCandidates(context.Background())
+
+	eng.mu.RLock()
+	healed := eng.directDNSStates[fastAddr]
+	eng.mu.RUnlock()
+	if healed.Status != "healthy" || healed.LatencyMS < 1 {
+		t.Fatalf("expected single-candidate down direct DNS to heal on reverify, got %+v", healed)
+	}
+
+	// 3. Config rejects DNS URL query params and never echoes secret tokens in validation error.
+	badCfg := config.DefaultConfig()
+	badCfg.DNS.RemoteDNS = "https://dns.example.com/dns-query?token=super-secret-value"
+	err = badCfg.Validate()
+	if err == nil {
+		t.Fatal("expected DNS URL with query params to fail validation")
+	}
+	if errText := err.Error(); len(errText) == 0 || (len(errText) > 0 && containsSubstr(errText, "super-secret-value")) {
+		t.Fatalf("validation error must not leak query token: %q", errText)
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }

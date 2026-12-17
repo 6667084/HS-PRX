@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,14 +41,15 @@ const (
 )
 
 type CompileOptions struct {
-	Config        config.Config
-	RulesDir      string
-	ClashAddr     string
-	ClashSecret   string
-	ProbeAddr     string
-	ProbeSecret   string
-	LogLevel      string
-	InitialActive map[string]string // endpointID -> nodeID
+	Config           config.Config
+	RulesDir         string
+	ClashAddr        string
+	ClashSecret      string
+	ProbeAddr        string
+	ProbeSecret      string
+	LogLevel         string
+	InitialActive    map[string]string // endpointID -> nodeID
+	SelfProcessPaths []string          // optional absolute paths of HS-PRX host binaries that bypass TUN hijack-dns & proxy routing for direct probes
 }
 
 type CompiledMeta struct {
@@ -940,6 +942,30 @@ func Compile(opts CompileOptions) ([]byte, *CompiledMeta, error) {
 		})
 	}
 
+	// 3.8. When TUN virtual adapter is active, exempt ONLY the HS-PRX host process's own direct
+	//      DNS probe traffic (to configured direct DNS server IPs/domains and exact DNS ports) from
+	//      TUN hijack-dns and proxy catch-all rules so UDP/53 & DoH/DoT probes hit the real direct
+	//      upstream instead of sing-box's in-memory cache (1ms false low latency), while keeping
+	//      all other host traffic (subscriptions, webhooks, updates) strictly under user routing/block rules.
+	if tunActive && len(opts.SelfProcessPaths) > 0 {
+		cleanSelf := make([]string, 0, len(opts.SelfProcessPaths))
+		seenSelf := make(map[string]struct{}, len(opts.SelfProcessPaths))
+		for _, p := range opts.SelfProcessPaths {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if _, dup := seenSelf[p]; dup {
+				continue
+			}
+			seenSelf[p] = struct{}{}
+			cleanSelf = append(cleanSelf, p)
+		}
+		if len(cleanSelf) > 0 {
+			routeRules = append(routeRules, buildTUNSelfDirectDNSProbeRules(cleanSelf, cfg)...)
+		}
+	}
+
 	// 4. Scoped protocol sniffing (avoids 300ms stalls on HTTP CONNECT / SOCKS5h domain connections
 	//    and server-first protocols like SSH/SMTP while keeping DNS hijack and IP-target sniffing intact).
 	if len(boundInboundTags) > 0 {
@@ -1377,6 +1403,119 @@ func buildDNSServer(tag, rawAddr, detour, domainResolver string) (map[string]any
 		srv["domain_resolver"] = domainResolver
 	}
 	return srv, nil
+}
+
+// buildTUNSelfDirectDNSProbeRules builds narrow TUN route rules exempting ONLY HS-PRX's own direct
+// DNS probe connections (matching process_path + configured direct DNS server IP/domain + exact port)
+// from hijack-dns and proxy catch-all rules, without exempting unrelated host traffic.
+func buildTUNSelfDirectDNSProbeRules(selfPaths []string, cfg config.Config) []map[string]any {
+	candidates := make([]string, 0, len(cfg.DNS.DirectDNSList)+1)
+	if cfg.DNS.DirectDNS != "" {
+		candidates = append(candidates, cfg.DNS.DirectDNS)
+	}
+	candidates = append(candidates, cfg.DNS.DirectDNSList...)
+
+	ipsByPort := map[int][]string{}
+	seenIP := map[int]map[string]struct{}{}
+	domsByPort := map[int][]string{}
+	seenDom := map[int]map[string]struct{}{}
+	portSet := map[int]struct{}{}
+
+	addTarget := func(host string, port int) {
+		host = strings.TrimSpace(strings.TrimSuffix(host, "."))
+		if host == "" || port < 1 || port > 65535 {
+			return
+		}
+		portSet[port] = struct{}{}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			addr = addr.Unmap()
+			cidr := addr.String() + "/32"
+			if addr.Is6() {
+				cidr = addr.String() + "/128"
+			}
+			if seenIP[port] == nil {
+				seenIP[port] = map[string]struct{}{}
+			}
+			if _, dup := seenIP[port][cidr]; !dup {
+				seenIP[port][cidr] = struct{}{}
+				ipsByPort[port] = append(ipsByPort[port], cidr)
+			}
+			return
+		}
+		dom := strings.ToLower(host)
+		if seenDom[port] == nil {
+			seenDom[port] = map[string]struct{}{}
+		}
+		if _, dup := seenDom[port][dom]; !dup {
+			seenDom[port][dom] = struct{}{}
+			domsByPort[port] = append(domsByPort[port], dom)
+		}
+	}
+
+	for _, raw := range candidates {
+		s := strings.TrimSpace(raw)
+		if s == "" || strings.EqualFold(s, "local") {
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addTarget(addr.String(), 53)
+			continue
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		port := 0
+		if pStr := u.Port(); pStr != "" {
+			if p, pErr := strconv.Atoi(pStr); pErr == nil && p >= 1 && p <= 65535 {
+				port = p
+			}
+		}
+		if port == 0 {
+			switch strings.ToLower(u.Scheme) {
+			case "https", "h3":
+				port = 443
+			case "tls", "quic":
+				port = 853
+			case "udp", "tcp":
+				port = 53
+			default:
+				continue
+			}
+		}
+		addTarget(u.Hostname(), port)
+	}
+
+	ports := make([]int, 0, len(portSet))
+	for p := range portSet {
+		ports = append(ports, p)
+	}
+	slices.Sort(ports)
+
+	rules := make([]map[string]any, 0, len(ports)*2)
+	for _, port := range ports {
+		if ips := ipsByPort[port]; len(ips) > 0 {
+			rules = append(rules, map[string]any{
+				"inbound":      []string{TagTunIn},
+				"process_path": selfPaths,
+				"ip_cidr":      ips,
+				"port":         []int{port},
+				"action":       "route",
+				"outbound":     TagDirect,
+			})
+		}
+		if doms := domsByPort[port]; len(doms) > 0 {
+			rules = append(rules, map[string]any{
+				"inbound":      []string{TagTunIn},
+				"process_path": selfPaths,
+				"domain":       doms,
+				"port":         []int{port},
+				"action":       "route",
+				"outbound":     TagDirect,
+			})
+		}
+	}
+	return rules
 }
 
 func buildDNSRejectRules(p config.ParsedRules) []map[string]any {

@@ -369,6 +369,7 @@
             <span class="kicker-sub">长按节点可拖动排序或跨分组归类 · 点击国旗图标可选择或搜索国家代码</span>
           </div>
           <div class="section-tools">
+            <button type="button" class="ghost-text hidden" id="nodesToggleAllGroupsBtn" aria-expanded="true" title="一键折叠或展开全部节点分组">全部折叠</button>
             <button type="button" class="ghost-text" id="nodesSelectModeBtn" title="开启多选模式以批量拖动排序、移动分组或删除">多选</button>
             <button class="ghost-text" id="addGroupBtn">+ 新建分组</button>
             <button class="ghost-text" id="importNodeBtn">导入链接 / 订阅</button>
@@ -1216,288 +1217,315 @@
           </div>
         </div>
 
-        <div class="surface pad top-gap" id="dnsMainCard">
-          <div class="card-head-row dns-card-head">
-            <div class="card-head-meta">
-              <div class="card-head-group">
-                <span class="card-head">远端 DNS 候选池</span>
-                <button type="button" class="pill-badge dns-split-link-pill" id="dnsSplitLinkBtn" title="前往「分流」页调整国内外 DNS 分流解析策略">分流解析：极速直交 ›</button>
-                <span class="dirty-pill hidden" id="dnsDirtyBadge" role="status" aria-live="polite">参数未保存</span>
+        <details class="surface sys-card-fold top-gap" id="dnsMainCard">
+          <summary class="sys-fold-summary sys-card-fold-summary">
+            <span class="sys-fold-label">DNS 解析与候选池</span>
+            <span class="pill-badge mono" id="dnsMainSummaryBadge">—</span>
+            <span class="dirty-pill hidden" id="dnsDirtyBadge" role="status" aria-live="polite">参数未保存</span>
+          </summary>
+          <div class="sys-card-fold-body">
+            <div class="card-head-row dns-card-head">
+              <div class="card-head-meta">
+                <div class="card-head-group">
+                  <span class="card-head">远端 DNS 候选池</span>
+                  <button type="button" class="pill-badge dns-split-link-pill" id="dnsSplitLinkBtn" title="前往「分流」页调整国内外 DNS 分流解析策略">分流解析：极速直交 ›</button>
+                </div>
+                <div class="card-head-sub">经加密代理隧道直通解析；支持拖拽或 ↑↓ 调整优先级顺序，或切换「自动选优最快」</div>
               </div>
-              <div class="card-head-sub">经加密代理隧道直通解析，支持多厂商测速与故障自动兜底</div>
+              <div class="card-head-toolbar" role="toolbar" aria-label="远端 DNS 操作">
+                <div class="route-seg dns-strategy-seg" id="dnsRemoteStrategySeg" role="radiogroup" aria-label="远端 DNS 选择策略">
+                  <button type="button" class="route-seg-btn active" data-dns-strategy="order" role="radio" aria-checked="true" title="按列表顺序优先使用，故障时依次切换下一顺位">顺序优先</button>
+                  <button type="button" class="route-seg-btn" data-dns-strategy="fastest" role="radio" aria-checked="false" title="后台定期测速并自动实时选用延迟最低的健康远端 DNS">自动选优最快</button>
+                </div>
+                <select id="dnsPresetSelect" class="btn-select sm" aria-label="切换远端 DNS 预设">
+                  <option value="">切换预设…</option>
+                  <option value="udp">极速 UDP（5 家含 OpenDNS）</option>
+                  <option value="doh">加密 DoH（5 家含 OpenDNS）</option>
+                </select>
+                <button type="button" class="btn sm btn-with-icon" id="sortDnsByLatBtn" title="按当前测速延迟从快到慢自动重排列表并保存顺序">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 4.2h7M3 8h5M3 11.8h3M12 3.5v9M9.8 10.3 12 12.5l2.2-2.2"/>
+                  </svg>
+                  <span>按延迟排序</span>
+                </button>
+                <button type="button" class="btn sm btn-with-icon" id="probeDnsBtn" title="测试全部远端 DNS 经代理的稳态解析耗时">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.8"/>
+                    <path d="M8 8l3-2.5M8 4.4v.8"/>
+                  </svg>
+                  <span>测速全部</span>
+                </button>
+                <button type="button" class="btn sm primary btn-with-icon" id="fastestDnsBtn" title="测速并立即将最快的远端 DNS 设为主用">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 1.8 3.6 9h4.2l-.8 5.2L12.4 7H8.2L9 1.8Z"/>
+                  </svg>
+                  <span>优选最快</span>
+                </button>
+                <button type="button" class="btn sm btn-with-icon" id="saveDnsBtn" title="保存下方高级 DNS 与缓存参数修改">
+                  <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.2 8.4 6.5 11.6 12.8 4.8"/>
+                  </svg>
+                  <span>保存参数</span>
+                </button>
+              </div>
             </div>
-            <div class="card-head-toolbar" role="toolbar" aria-label="远端 DNS 操作">
-              <select id="dnsPresetSelect" class="btn-select sm" aria-label="切换远端 DNS 预设">
-                <option value="">切换预设…</option>
-                <option value="udp">极速 UDP（5 家含 OpenDNS）</option>
-                <option value="doh">加密 DoH（5 家含 OpenDNS）</option>
-              </select>
-              <button type="button" class="btn sm btn-with-icon" id="probeDnsBtn" title="测试全部远端 DNS 经代理的稳态解析耗时">
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="8" cy="8" r="5.8"/>
-                  <path d="M8 8l3-2.5M8 4.4v.8"/>
-                </svg>
-                <span>测速全部</span>
-              </button>
-              <button type="button" class="btn sm primary btn-with-icon" id="fastestDnsBtn" title="测速并自动启用最快的远端 DNS">
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M9 1.8 3.6 9h4.2l-.8 5.2L12.4 7H8.2L9 1.8Z"/>
-                </svg>
-                <span>优选最快</span>
-              </button>
-              <button type="button" class="btn sm btn-with-icon" id="saveDnsBtn" title="保存下方高级 DNS 与缓存参数修改">
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3.2 8.4 6.5 11.6 12.8 4.8"/>
-                </svg>
-                <span>保存参数</span>
-              </button>
+
+            <div class="dns-tip-banner is-warn hidden top-gap-sm" id="dnsRuntimeFailoverBanner" role="status" aria-live="polite">
+              <div class="dns-tip-main">
+                <div class="dns-tip-title" id="dnsRuntimeFailoverTitle">当前处于运行时备用远端 DNS 兜底状态</div>
+                <div class="dns-tip-sub" id="dnsRuntimeFailoverSub">—</div>
+              </div>
             </div>
-          </div>
 
-          <div class="dns-tip-banner is-warn hidden top-gap-sm" id="dnsRuntimeFailoverBanner" role="status" aria-live="polite">
-            <div class="dns-tip-main">
-              <div class="dns-tip-title">当前处于运行时备用远端 DNS 兜底状态</div>
-              <div class="dns-tip-sub" id="dnsRuntimeFailoverSub">—</div>
+            <div class="dns-pool top-gap-sm" id="dnsProvidersList"></div>
+            <div id="dnsReorderLiveRegion" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+            <div class="dns-add-bar top-gap-sm">
+              <label class="sr-only" for="dnsAddInput">添加候选远端 DNS 地址</label>
+              <input type="text" id="dnsAddInput" list="dnsRemoteSuggestions" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="添加候选远端 DNS，例如 1.1.1.1、208.67.222.222、https://146.112.41.2/dns-query" />
+              <datalist id="dnsRemoteSuggestions">
+                <option value="1.1.1.1">Cloudflare UDP</option>
+                <option value="8.8.8.8">Google UDP</option>
+                <option value="9.9.9.9">Quad9 UDP</option>
+                <option value="94.140.14.14">AdGuard UDP</option>
+                <option value="208.67.222.222">OpenDNS UDP</option>
+                <option value="https://1.1.1.1/dns-query">Cloudflare DoH</option>
+                <option value="https://8.8.8.8/dns-query">Google DoH</option>
+                <option value="https://9.9.9.9/dns-query">Quad9 DoH</option>
+                <option value="https://94.140.14.14/dns-query">AdGuard DoH</option>
+                <option value="https://146.112.41.2/dns-query">OpenDNS DoH</option>
+              </datalist>
+              <button type="button" class="btn sm" id="dnsAddBtn">添加候选</button>
             </div>
-          </div>
 
-          <div class="dns-pool top-gap-sm" id="dnsProvidersList"></div>
-
-          <div class="dns-add-bar top-gap-sm">
-            <label class="sr-only" for="dnsAddInput">添加候选远端 DNS 地址</label>
-            <input type="text" id="dnsAddInput" list="dnsRemoteSuggestions" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="添加候选远端 DNS，例如 1.1.1.1、208.67.222.222、https://146.112.41.2/dns-query" />
-            <datalist id="dnsRemoteSuggestions">
-              <option value="1.1.1.1">Cloudflare UDP</option>
-              <option value="8.8.8.8">Google UDP</option>
-              <option value="9.9.9.9">Quad9 UDP</option>
-              <option value="94.140.14.14">AdGuard UDP</option>
-              <option value="208.67.222.222">OpenDNS UDP</option>
-              <option value="https://1.1.1.1/dns-query">Cloudflare DoH</option>
-              <option value="https://8.8.8.8/dns-query">Google DoH</option>
-              <option value="https://9.9.9.9/dns-query">Quad9 DoH</option>
-              <option value="https://94.140.14.14/dns-query">AdGuard DoH</option>
-              <option value="https://146.112.41.2/dns-query">OpenDNS DoH</option>
-            </datalist>
-            <button type="button" class="btn sm" id="dnsAddBtn">添加候选</button>
-          </div>
-
-          <details class="sys-fold sys-fold-inset top-gap-sm" id="dnsAdvancedFold">
-            <summary class="sys-fold-summary">
-              <span class="sys-fold-label">高级 DNS、直连冗余测速与缓存参数</span>
-              <span class="pill-badge mono" id="dnsAdvSummaryBadge">优先 IPv4 · 乐观缓存</span>
-            </summary>
-            <div class="sys-fold-body sys-fold-pad">
-              <div class="dns-direct-section">
-                <div class="card-head-row dns-subhead-row">
-                  <div class="card-head-meta">
-                    <div class="card-head-group">
-                      <span class="row-title">直连 DNS 候选池（主用与兜底）</span>
-                      <span class="pill-badge mono" id="dnsDirectCountBadge">5 家</span>
+            <details class="sys-fold sys-fold-inset top-gap-sm" id="dnsAdvancedFold">
+              <summary class="sys-fold-summary">
+                <span class="sys-fold-label">高级 DNS、直连冗余测速与缓存参数</span>
+                <span class="pill-badge mono" id="dnsAdvSummaryBadge">优先 IPv4 · 乐观缓存</span>
+              </summary>
+              <div class="sys-fold-body sys-fold-pad">
+                <div class="dns-direct-section">
+                  <div class="card-head-row dns-subhead-row">
+                    <div class="card-head-meta">
+                      <div class="card-head-group">
+                        <span class="row-title">直连 DNS 候选池（国内与本机）</span>
+                        <span class="pill-badge mono" id="dnsDirectCountBadge">5 家</span>
+                      </div>
+                      <div class="card-head-sub">中国大陆、局域网与节点引导解析；支持拖拽或 ↑↓ 排序，或开启「自动选优最快」</div>
                     </div>
-                    <div class="card-head-sub">中国大陆、局域网与节点引导解析；主用超时或故障时自动切换备用兜底</div>
+                    <div class="card-head-toolbar" role="toolbar" aria-label="直连 DNS 操作">
+                      <div class="route-seg dns-strategy-seg" id="dnsDirectStrategySeg" role="radiogroup" aria-label="直连 DNS 选择策略">
+                        <button type="button" class="route-seg-btn active" data-direct-dns-strategy="order" role="radio" aria-checked="true" title="按列表顺序优先使用，故障时依次切换下一顺位">顺序优先</button>
+                        <button type="button" class="route-seg-btn" data-direct-dns-strategy="fastest" role="radio" aria-checked="false" title="后台定期测速并自动实时选用延迟最低的健康直连 DNS">自动选优最快</button>
+                      </div>
+                      <select id="dnsDirectPresetSelect" class="btn-select sm" aria-label="切换直连 DNS 预设">
+                        <option value="">直连预设…</option>
+                        <option value="doh">防劫持 DoH（阿里 / 腾讯 / 系统）</option>
+                        <option value="udp">极速 UDP（阿里 / 腾讯 / 系统）</option>
+                      </select>
+                      <button type="button" class="btn sm btn-with-icon" id="sortDirectDnsByLatBtn" title="按当前直连测速延迟从快到慢自动重排列表并保存顺序">
+                        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M3 4.2h7M3 8h5M3 11.8h3M12 3.5v9M9.8 10.3 12 12.5l2.2-2.2"/>
+                        </svg>
+                        <span>按延迟排序</span>
+                      </button>
+                      <button type="button" class="btn sm btn-with-icon" id="probeDirectDnsBtn" title="本机直连测速全部候选直连 DNS">
+                        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <circle cx="8" cy="8" r="5.8"/>
+                          <path d="M8 8l3-2.5M8 4.4v.8"/>
+                        </svg>
+                        <span>测速全部</span>
+                      </button>
+                      <button type="button" class="btn sm primary btn-with-icon" id="fastestDirectDnsBtn" title="测速并立即将最快的直连 DNS 设为主用">
+                        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M9 1.8 3.6 9h4.2l-.8 5.2L12.4 7H8.2L9 1.8Z"/>
+                        </svg>
+                        <span>优选最快</span>
+                      </button>
+                    </div>
                   </div>
-                  <div class="card-head-toolbar" role="toolbar" aria-label="直连 DNS 操作">
-                    <select id="dnsDirectPresetSelect" class="btn-select sm" aria-label="切换直连 DNS 预设">
-                      <option value="">直连预设…</option>
-                      <option value="doh">防劫持 DoH（阿里 / 腾讯 / 系统）</option>
-                      <option value="udp">极速 UDP（阿里 / 腾讯 / 系统）</option>
+
+                  <div class="dns-tip-banner is-warn hidden top-gap-xs" id="dnsDirectRuntimeFailoverBanner" role="status" aria-live="polite">
+                    <div class="dns-tip-main">
+                      <div class="dns-tip-title" id="dnsDirectRuntimeFailoverTitle">当前处于运行时备用直连 DNS 兜底状态</div>
+                      <div class="dns-tip-sub" id="dnsDirectRuntimeFailoverSub">—</div>
+                    </div>
+                  </div>
+
+                  <div class="dns-pool top-gap-xs" id="dnsDirectList"></div>
+
+                  <div class="dns-add-bar top-gap-xs">
+                    <label class="sr-only" for="dnsDirectAddInput">添加候选直连 DNS 地址</label>
+                    <input type="text" id="dnsDirectAddInput" list="dnsDirectSuggestions" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="添加直连 DNS，例如 https://223.5.5.5/dns-query、119.29.29.29、192.168.1.1 或 local" />
+                    <datalist id="dnsDirectSuggestions">
+                      <option value="https://223.5.5.5/dns-query">阿里 DNS DoH</option>
+                      <option value="https://1.12.12.12/dns-query">腾讯 DNSPod DoH</option>
+                      <option value="223.5.5.5">阿里 DNS UDP</option>
+                      <option value="119.29.29.29">腾讯 DNSPod UDP</option>
+                      <option value="local">系统默认 DNS</option>
+                      <option value="114.114.114.114">114 DNS UDP</option>
+                    </datalist>
+                    <button type="button" class="btn sm" id="dnsDirectAddBtn">添加候选</button>
+                  </div>
+                </div>
+
+                <div class="dns-adv-divider"></div>
+
+                <div class="form-grid">
+                  <label>
+                    <span>IP 解析策略</span>
+                    <select id="dnsStrategy">
+                      <option value="prefer_ipv4">优先 IPv4</option>
+                      <option value="ipv4_only">仅 IPv4</option>
+                      <option value="prefer_ipv6">优先 IPv6</option>
+                      <option value="ipv6_only">仅 IPv6</option>
+                      <option value="">自动</option>
                     </select>
-                    <button type="button" class="btn sm btn-with-icon" id="probeDirectDnsBtn" title="本机直连测速全部候选直连 DNS">
-                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <circle cx="8" cy="8" r="5.8"/>
-                        <path d="M8 8l3-2.5M8 4.4v.8"/>
-                      </svg>
-                      <span>测速全部</span>
-                    </button>
-                    <button type="button" class="btn sm primary btn-with-icon" id="fastestDirectDnsBtn" title="测速并自动将最快的直连 DNS 设为主用">
-                      <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M9 1.8 3.6 9h4.2l-.8 5.2L12.4 7H8.2L9 1.8Z"/>
-                      </svg>
-                      <span>优选最快</span>
-                    </button>
+                  </label>
+                  <label>
+                    <span>DNS 缓存容量（条）</span>
+                    <input type="number" id="dnsCacheCapNum" min="512" max="65536" step="512" class="mono" />
+                  </label>
+                </div>
+
+                <div class="grid-2 top-gap-sm">
+                  <div class="switch-row">
+                    <span>多厂商故障自动切换（远端与直连均仅运行时兜底）</span>
+                    <label class="switch">
+                      <input type="checkbox" id="dnsAutoFailoverChk" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="switch-row">
+                    <span>RFC 8767 乐观缓存（0ms 命中 · 异步刷新）</span>
+                    <label class="switch">
+                      <input type="checkbox" id="dnsOptimisticChk" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="switch-row">
+                    <span>劫持代理端口 DNS 请求</span>
+                    <label class="switch">
+                      <input type="checkbox" id="dnsHijackChk" />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                  <div class="switch-row">
+                    <span>IP / GeoIP 规则前先走远端解析（默认关闭）</span>
+                    <label class="switch">
+                      <input type="checkbox" id="dnsResolveIPChk" />
+                      <span class="switch-track"></span>
+                    </label>
                   </div>
                 </div>
-
-                <div class="dns-tip-banner is-warn hidden top-gap-xs" id="dnsDirectRuntimeFailoverBanner" role="status" aria-live="polite">
-                  <div class="dns-tip-main">
-                    <div class="dns-tip-title">当前处于运行时备用直连 DNS 兜底状态</div>
-                    <div class="dns-tip-sub" id="dnsDirectRuntimeFailoverSub">—</div>
-                  </div>
-                </div>
-
-                <div class="dns-pool top-gap-xs" id="dnsDirectList"></div>
-
-                <div class="dns-add-bar top-gap-xs">
-                  <label class="sr-only" for="dnsDirectAddInput">添加候选直连 DNS 地址</label>
-                  <input type="text" id="dnsDirectAddInput" list="dnsDirectSuggestions" class="mono" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" placeholder="添加直连 DNS，例如 https://223.5.5.5/dns-query、119.29.29.29、192.168.1.1 或 local" />
-                  <datalist id="dnsDirectSuggestions">
-                    <option value="https://223.5.5.5/dns-query">阿里 DNS DoH</option>
-                    <option value="https://1.12.12.12/dns-query">腾讯 DNSPod DoH</option>
-                    <option value="223.5.5.5">阿里 DNS UDP</option>
-                    <option value="119.29.29.29">腾讯 DNSPod UDP</option>
-                    <option value="local">系统默认 DNS</option>
-                    <option value="114.114.114.114">114 DNS UDP</option>
-                  </datalist>
-                  <button type="button" class="btn sm" id="dnsDirectAddBtn">添加候选</button>
-                </div>
               </div>
+            </details>
+          </div>
+        </details>
 
-              <div class="dns-adv-divider"></div>
-
-              <div class="form-grid">
-                <label>
-                  <span>IP 解析策略</span>
-                  <select id="dnsStrategy">
-                    <option value="prefer_ipv4">优先 IPv4</option>
-                    <option value="ipv4_only">仅 IPv4</option>
-                    <option value="prefer_ipv6">优先 IPv6</option>
-                    <option value="ipv6_only">仅 IPv6</option>
-                    <option value="">自动</option>
-                  </select>
-                </label>
-                <label>
-                  <span>DNS 缓存容量（条）</span>
-                  <input type="number" id="dnsCacheCapNum" min="512" max="65536" step="512" class="mono" />
-                </label>
-              </div>
-
-              <div class="grid-2 top-gap-sm">
-                <div class="switch-row">
-                  <span>多厂商故障自动切换（远端与直连均仅运行时兜底）</span>
-                  <label class="switch">
-                    <input type="checkbox" id="dnsAutoFailoverChk" />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
-                <div class="switch-row">
-                  <span>RFC 8767 乐观缓存（0ms 命中 · 异步刷新）</span>
-                  <label class="switch">
-                    <input type="checkbox" id="dnsOptimisticChk" />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
-                <div class="switch-row">
-                  <span>劫持代理端口 DNS 请求</span>
-                  <label class="switch">
-                    <input type="checkbox" id="dnsHijackChk" />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
-                <div class="switch-row">
-                  <span>IP / GeoIP 规则前先走远端解析（默认关闭）</span>
-                  <label class="switch">
-                    <input type="checkbox" id="dnsResolveIPChk" />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
+        <details class="surface sys-card-fold top-gap" id="dnsCacheCard">
+          <summary class="sys-fold-summary sys-card-fold-summary">
+            <span class="sys-fold-label">DNS 缓存管理与实时解析测试</span>
+            <span class="pill-badge mono" id="dnsCacheCapBadge">容量 8192 条</span>
+            <span class="pill-badge ok" id="dnsCacheOptBadge">乐观缓存</span>
+            <span class="pill-badge mono" id="dnsCacheFlushBadge">未手动清空</span>
+          </summary>
+          <div class="sys-card-fold-body">
+            <div class="card-head-row">
+              <div class="small muted" id="dnsCacheScopeNote">用于加速直连域名、国内 IP 白名单评估与本地 DNS 查询；支持免重启一键清空内核内存缓存</div>
+              <div class="row-actions">
+                <button type="button" class="btn sm primary" id="flushDnsCacheBtn">清空缓存（免重启）</button>
               </div>
             </div>
-          </details>
-        </div>
 
-        <div class="surface pad top-gap" id="dnsCacheCard">
-          <div class="card-head-row">
-            <div>
-              <div class="card-head-group">
-                <span class="card-head">DNS 缓存管理与实时解析测试</span>
-                <span class="pill-badge mono" id="dnsCacheCapBadge">容量 8192 条</span>
-                <span class="pill-badge ok" id="dnsCacheOptBadge">乐观缓存</span>
-                <span class="pill-badge mono" id="dnsCacheFlushBadge">未手动清空</span>
+            <div class="dns-info-note top-gap-sm" id="dnsCacheEnumNote">
+              上游 sing-box Clash API 当前不提供内核内存 DNS 缓存实时条数与全量条目枚举接口；下方展示经由本界面或命令行触发的最近解析记录，支持随时免重启清空缓存。
+            </div>
+
+            <form id="dnsQueryForm" class="dns-query-form top-gap-sm">
+              <label class="sr-only" for="dnsQueryDomain">待解析域名</label>
+              <input type="text" id="dnsQueryDomain" class="mono" placeholder="输入域名实时测试当前内核解析，例如 example.com" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" required />
+              <label class="sr-only" for="dnsQueryType">记录类型</label>
+              <select id="dnsQueryType" aria-label="DNS 记录类型">
+                <option value="A">A (IPv4)</option>
+                <option value="AAAA">AAAA (IPv6)</option>
+                <option value="HTTPS">HTTPS</option>
+                <option value="CNAME">CNAME</option>
+                <option value="TXT">TXT</option>
+              </select>
+              <button type="submit" class="btn sm primary" id="dnsQueryBtn">立即解析</button>
+            </form>
+            <div class="small muted dns-inline-status" id="dnsQueryStatus" role="status" aria-live="polite"></div>
+
+            <div class="table-wrapper top-gap-sm" role="region" aria-label="最近手动解析记录" tabindex="0">
+              <table class="data-table" id="dnsRecentQueriesTable">
+                <thead>
+                  <tr>
+                    <th scope="col">域名</th>
+                    <th scope="col">类型</th>
+                    <th scope="col">解析结果</th>
+                    <th scope="col">TTL</th>
+                    <th scope="col">耗时</th>
+                    <th scope="col">时间</th>
+                  </tr>
+                </thead>
+                <tbody id="dnsRecentQueriesBody">
+                  <tr><td colspan="6" class="table-empty">暂无手动解析记录，可在上方输入域名测试</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+
+        <details class="surface sys-card-fold top-gap" id="dnsHostsCard">
+          <summary class="sys-fold-summary sys-card-fold-summary">
+            <span class="sys-fold-label">手动解析（自定义 Hosts）</span>
+            <span class="pill-badge mono" id="dnsHostsCountBadge">0 条</span>
+          </summary>
+          <div class="sys-card-fold-body">
+            <div class="card-head-row">
+              <div class="small muted">将精确域名固定映射至指定 IPv4 / IPv6，同时对直连与代理流量生效，且保留原始域名供分流与 TLS SNI 使用</div>
+              <div class="row-actions">
+                <button type="button" class="btn sm" id="dnsHostsBulkBtn">批量导入 Hosts</button>
               </div>
-              <div class="small muted" id="dnsCacheScopeNote" style="margin-top:2px;">用于加速直连域名、国内 IP 白名单评估与本地 DNS 查询；支持免重启一键清空内核内存缓存</div>
             </div>
-            <div class="row-actions">
-              <button type="button" class="btn sm primary" id="flushDnsCacheBtn">清空缓存（免重启）</button>
-            </div>
-          </div>
 
-          <div class="dns-info-note top-gap-sm" id="dnsCacheEnumNote">
-            上游 sing-box Clash API 当前不提供内核内存 DNS 缓存实时条数与全量条目枚举接口；下方展示经由本界面或命令行触发的最近解析记录，支持随时免重启清空缓存。
-          </div>
-
-          <form id="dnsQueryForm" class="dns-query-form top-gap-sm">
-            <label class="sr-only" for="dnsQueryDomain">待解析域名</label>
-            <input type="text" id="dnsQueryDomain" class="mono" placeholder="输入域名实时测试当前内核解析，例如 example.com" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" required />
-            <label class="sr-only" for="dnsQueryType">记录类型</label>
-            <select id="dnsQueryType" aria-label="DNS 记录类型">
-              <option value="A">A (IPv4)</option>
-              <option value="AAAA">AAAA (IPv6)</option>
-              <option value="HTTPS">HTTPS</option>
-              <option value="CNAME">CNAME</option>
-              <option value="TXT">TXT</option>
-            </select>
-            <button type="submit" class="btn sm primary" id="dnsQueryBtn">立即解析</button>
-          </form>
-          <div class="small muted dns-inline-status" id="dnsQueryStatus" role="status" aria-live="polite"></div>
-
-          <div class="table-wrapper top-gap-sm" role="region" aria-label="最近手动解析记录" tabindex="0">
-            <table class="data-table" id="dnsRecentQueriesTable">
-              <thead>
-                <tr>
-                  <th scope="col">域名</th>
-                  <th scope="col">类型</th>
-                  <th scope="col">解析结果</th>
-                  <th scope="col">TTL</th>
-                  <th scope="col">耗时</th>
-                  <th scope="col">时间</th>
-                </tr>
-              </thead>
-              <tbody id="dnsRecentQueriesBody">
-                <tr><td colspan="6" class="table-empty">暂无手动解析记录，可在上方输入域名测试</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="surface pad top-gap" id="dnsHostsCard">
-          <div class="card-head-row">
-            <div>
-              <div class="card-head-group">
-                <span class="card-head">手动解析（自定义 Hosts）</span>
-                <span class="pill-badge mono" id="dnsHostsCountBadge">0 条</span>
+            <form id="dnsHostAddForm" class="dns-host-form top-gap-sm">
+              <div class="dns-host-field">
+                <label for="dnsHostDomainInput">精确域名</label>
+                <input type="text" id="dnsHostDomainInput" class="mono" placeholder="api.example.internal" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" required />
               </div>
-              <div class="small muted" style="margin-top:2px;">将精确域名固定映射至指定 IPv4 / IPv6，同时对直连与代理流量生效，且保留原始域名供分流与 TLS SNI 使用</div>
-            </div>
-            <div class="row-actions">
-              <button type="button" class="btn sm" id="dnsHostsBulkBtn">批量导入 Hosts</button>
+              <div class="dns-host-field">
+                <label for="dnsHostIpsInput">目标 IP（多个用逗号或空格分隔）</label>
+                <input type="text" id="dnsHostIpsInput" class="mono" placeholder="10.0.0.8 或 10.0.0.8, 2001:db8::8" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" required />
+              </div>
+              <div class="dns-host-field dns-host-comment">
+                <label for="dnsHostCommentInput">备注（可选）</label>
+                <input type="text" id="dnsHostCommentInput" placeholder="如：测试环境" autocomplete="off" />
+              </div>
+              <div class="dns-host-submit">
+                <button type="submit" class="btn sm primary" id="dnsHostAddBtn">添加 / 更新</button>
+              </div>
+            </form>
+
+            <div class="table-wrapper top-gap-sm" role="region" aria-label="自定义 Hosts 列表" tabindex="0">
+              <table class="data-table" id="dnsHostsTable">
+                <thead>
+                  <tr>
+                    <th scope="col">域名</th>
+                    <th scope="col">映射 IP</th>
+                    <th scope="col">备注</th>
+                    <th scope="col">启用</th>
+                    <th scope="col">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="dnsHostsList">
+                  <tr><td colspan="5" class="table-empty">暂无手动解析条目，可在上方添加或批量导入标准 Hosts</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
-
-          <form id="dnsHostAddForm" class="dns-host-form top-gap-sm">
-            <div class="dns-host-field">
-              <label for="dnsHostDomainInput">精确域名</label>
-              <input type="text" id="dnsHostDomainInput" class="mono" placeholder="api.example.internal" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" required />
-            </div>
-            <div class="dns-host-field">
-              <label for="dnsHostIpsInput">目标 IP（多个用逗号或空格分隔）</label>
-              <input type="text" id="dnsHostIpsInput" class="mono" placeholder="10.0.0.8 或 10.0.0.8, 2001:db8::8" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" required />
-            </div>
-            <div class="dns-host-field dns-host-comment">
-              <label for="dnsHostCommentInput">备注（可选）</label>
-              <input type="text" id="dnsHostCommentInput" placeholder="如：测试环境" autocomplete="off" />
-            </div>
-            <div class="dns-host-submit">
-              <button type="submit" class="btn sm primary" id="dnsHostAddBtn">添加 / 更新</button>
-            </div>
-          </form>
-
-          <div class="table-wrapper top-gap-sm" role="region" aria-label="自定义 Hosts 列表" tabindex="0">
-            <table class="data-table" id="dnsHostsTable">
-              <thead>
-                <tr>
-                  <th scope="col">域名</th>
-                  <th scope="col">映射 IP</th>
-                  <th scope="col">备注</th>
-                  <th scope="col">启用</th>
-                  <th scope="col">操作</th>
-                </tr>
-              </thead>
-              <tbody id="dnsHostsList">
-                <tr><td colspan="5" class="table-empty">暂无手动解析条目，可在上方添加或批量导入标准 Hosts</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
+        </details>
 
         <details class="surface sys-card-fold top-gap" id="eventsFold" open>
           <summary class="sys-fold-summary sys-card-fold-summary">

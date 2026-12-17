@@ -700,11 +700,12 @@ body.ui-ready .switch-track::after {
   background: var(--surface-subtle);
 }
 .dns-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 9px 12px;
+  gap: 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--divider);
   background: var(--surface);
   transition: background-color 110ms ease;
@@ -713,10 +714,49 @@ body.ui-ready .switch-track::after {
 .dns-row.is-active {
   background: color-mix(in srgb, var(--ok-bg) 35%, var(--surface));
 }
+.dns-row.is-dragging {
+  opacity: 0.94;
+  background: var(--surface);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.14);
+  cursor: grabbing;
+  z-index: 4;
+}
+.dns-row.drop-before::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--ok);
+  pointer-events: none;
+}
+.dns-row.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--ok);
+  pointer-events: none;
+}
+.dns-drag-handle {
+  margin-left: -4px;
+}
+.dns-rank {
+  font-size: 11px;
+  color: var(--subtle);
+  min-width: 18px;
+  text-align: center;
+  flex-shrink: 0;
+}
 .dns-row-main {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
   flex: 1;
 }
@@ -733,11 +773,64 @@ body.ui-ready .switch-track::after {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.dns-noreuse-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  color: var(--warn);
+  background: var(--warn-bg);
+  border-color: color-mix(in srgb, var(--warn) 30%, transparent);
+}
 .dns-row-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   flex-shrink: 0;
+}
+.dns-move-btns {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--surface-subtle);
+}
+.dns-move-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+.dns-move-btn + .dns-move-btn {
+  border-left: 1px solid var(--divider);
+}
+.dns-move-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.dns-move-btn:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+.dns-move-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+.dns-strategy-seg {
+  padding: 2px;
+}
+.dns-strategy-seg .route-seg-btn {
+  padding: 4px 8px;
+  font-size: 11.5px;
 }
 .dns-add-bar {
   display: flex;
@@ -4799,9 +4892,14 @@ details[open] > .sys-fold-summary::before {
   padding: 12px 18px;
   font-size: 13.5px;
   font-weight: 600;
+  flex-wrap: wrap;
 }
 .sys-card-fold[open] > .sys-card-fold-summary {
   border-bottom: 1px solid var(--divider);
+}
+.sys-card-fold-body {
+  padding: 16px 18px 18px;
+  background: var(--surface);
 }
 .sys-fold-inset > .sys-fold-summary {
   padding: 9px 12px;
@@ -5165,8 +5263,22 @@ details.sys-card-fold:not([open])::details-content {
   }
 }
 
+@media (max-width: 720px) {
+  .dns-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .dns-row-right {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sys-fold-summary::before,
+  .dns-row,
+  .dns-move-btn,
   body.ui-ready .switch-track::after,
   body.ui-ready .pop-port-collapse,
   body.ui-ready .pop-port-collapse-inner,

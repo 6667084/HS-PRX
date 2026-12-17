@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -167,22 +168,29 @@ type Engine struct {
 	desiredRunning   bool
 	shuttingDown     bool
 	hadHealthyNodes  bool
-	dnsStates             map[string]DNSServerStatus
-	dnsFailStreak         int
-	dnsFailAddr           string
-	runtimeRemoteDNS      string
-	dnsLastSwitchAt       time.Time
-	directDNSStates       map[string]DNSServerStatus
-	directDNSFailStreak   int
-	directDNSFailAddr     string
-	runtimeDirectDNS      string
-	directDNSLastSwitchAt time.Time
-	dnsLastFlushAt        time.Time
-	dnsFlushCount         int
-	dnsRecentQueries      []DNSCacheQueryRecord
+	dnsStates                   map[string]DNSServerStatus
+	dnsProbeGen                 map[string]uint64
+	dnsProbeSeq                 uint64
+	dnsFailStreak               int
+	dnsFailAddr                 string
+	runtimeRemoteDNS            string
+	dnsLastSwitchAt             time.Time
+	dnsFastestLastCheckAt       time.Time
+	directDNSStates             map[string]DNSServerStatus
+	directDNSProbeGen           map[string]uint64
+	directDNSProbeSeq           uint64
+	directDNSFailStreak         int
+	directDNSFailAddr           string
+	runtimeDirectDNS            string
+	directDNSLastSwitchAt       time.Time
+	directDNSFastestLastCheckAt time.Time
+	dnsLastFlushAt              time.Time
+	dnsFlushCount               int
+	dnsRecentQueries            []DNSCacheQueryRecord
 
-	dnsMonMu     sync.Mutex
-	dnsMonCancel context.CancelFunc
+	dnsMonMu          sync.Mutex
+	dnsMonCancel      context.CancelFunc
+	dnsReverifyCancel context.CancelFunc
 
 	supMu       sync.Mutex
 	supCancel   context.CancelFunc
@@ -739,6 +747,12 @@ func (e *Engine) Shutdown() error {
 	e.cancel = nil
 	e.mu.Unlock()
 
+	e.dnsMonMu.Lock()
+	if e.dnsReverifyCancel != nil {
+		e.dnsReverifyCancel()
+		e.dnsReverifyCancel = nil
+	}
+	e.dnsMonMu.Unlock()
 	e.cancelSupervisor()
 	if cancel != nil {
 		cancel()
@@ -773,6 +787,12 @@ func (e *Engine) StartCore(_ context.Context) error {
 	e.mu.Lock()
 	e.desiredRunning = true
 	e.mu.Unlock()
+	e.dnsMonMu.Lock()
+	if e.dnsReverifyCancel != nil {
+		e.dnsReverifyCancel()
+		e.dnsReverifyCancel = nil
+	}
+	e.dnsMonMu.Unlock()
 	e.cancelSupervisor()
 
 	return e.startCoreLocked()
@@ -845,6 +865,12 @@ func (e *Engine) StopCore() error {
 	e.mu.Lock()
 	e.desiredRunning = false
 	e.mu.Unlock()
+	e.dnsMonMu.Lock()
+	if e.dnsReverifyCancel != nil {
+		e.dnsReverifyCancel()
+		e.dnsReverifyCancel = nil
+	}
+	e.dnsMonMu.Unlock()
 	e.cancelSupervisor()
 
 	e.monitor.SetPaused(true)
@@ -874,29 +900,70 @@ func (e *Engine) ConfigWithRevision() (config.Config, uint64) {
 	return e.cfg.Clone(), e.configRev
 }
 
+type dnsApplyConstraint struct {
+	expectedRev         uint64
+	expectedActive      string
+	expectedPreferred   string
+	expectedList        []string
+	expectedStrategy    string
+	requireAutoFailover bool
+	requireFastest      bool
+}
+
 // applyRuntimeRemoteDNSIfRunning updates the ephemeral runtime DNS override and hot-reloads the core
 // atomically under lifeMu ONLY while the user still wants the core running and it is actually running.
-// If reload fails, the previous runtime override is rolled back cleanly.
+// If reload fails, the previous runtime override is rolled back cleanly (and the core is restarted on
+// the previous config if the failed reload had already stopped the old process).
 func (e *Engine) applyRuntimeRemoteDNSIfRunning(_ context.Context, nextRuntimeDNS string, expectedActive string, requireAutoFailover bool) (applied bool, err error) {
+	applied, _, err = e.applyRuntimeRemoteDNSWithConstraint(nextRuntimeDNS, dnsApplyConstraint{
+		expectedActive:      expectedActive,
+		requireAutoFailover: requireAutoFailover,
+	})
+	return applied, err
+}
+
+func (e *Engine) applyRuntimeRemoteDNSWithConstraint(nextRuntimeDNS string, c dnsApplyConstraint) (applied bool, currentRev uint64, err error) {
 	e.lifeMu.Lock()
 	defer e.lifeMu.Unlock()
 
 	if e.isShuttingDown() || !e.isDesiredRunning() || !e.core.Status().Running {
-		return false, nil
+		_, curRev := e.ConfigWithRevision()
+		return false, curRev, nil
 	}
 	e.mu.Lock()
 	curCfg := e.cfg
-	if requireAutoFailover && !curCfg.DNS.AutoFailover {
+	curRev := e.configRev
+	if c.expectedRev > 0 && curRev != c.expectedRev {
 		e.mu.Unlock()
-		return false, nil
+		return false, curRev, &ConfigConflictError{Expected: c.expectedRev, Current: curRev}
 	}
-	if expectedActive != "" && e.effectiveRemoteDNSLocked(curCfg) != expectedActive {
+	if c.expectedPreferred != "" && curCfg.DNS.RemoteDNS != c.expectedPreferred {
 		e.mu.Unlock()
-		return false, nil
+		return false, curRev, ErrDNSConfigChanged
+	}
+	if len(c.expectedList) > 0 && !slices.Equal(curCfg.DNS.RemoteDNSList, c.expectedList) {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.expectedStrategy != "" && curCfg.DNS.RemoteStrategy != c.expectedStrategy {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.requireAutoFailover && !curCfg.DNS.AutoFailover {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.requireFastest && curCfg.DNS.RemoteStrategy != config.DNSStrategyFastest {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.expectedActive != "" && e.effectiveRemoteDNSLocked(curCfg) != c.expectedActive {
+		e.mu.Unlock()
+		return false, curRev, nil
 	}
 	if nextRuntimeDNS != "" && !containsDNSAddr(curCfg.DNS.RemoteDNSList, nextRuntimeDNS) {
 		e.mu.Unlock()
-		return false, nil
+		return false, curRev, nil
 	}
 	prevRuntime := e.runtimeRemoteDNS
 	prevLastSwitch := e.dnsLastSwitchAt
@@ -911,33 +978,70 @@ func (e *Engine) applyRuntimeRemoteDNSIfRunning(_ context.Context, nextRuntimeDN
 		e.runtimeRemoteDNS = prevRuntime
 		e.dnsLastSwitchAt = prevLastSwitch
 		e.mu.Unlock()
-		return false, reloadErr
+		// Full rollback: if the failed reload had already stopped the old core process, restart it
+		// on the restored previous runtime DNS so proxy traffic is not left down.
+		if !e.core.Status().Running && e.isDesiredRunning() && !e.isShuttingDown() {
+			if rbErr := e.reloadCoreLocked(nil); rbErr != nil {
+				return false, curRev, fmt.Errorf("%w（回滚重启内核也失败：%v）", reloadErr, rbErr)
+			}
+		}
+		return false, curRev, reloadErr
 	}
-	return true, nil
+	return true, curRev, nil
 }
 
 // applyRuntimeDirectDNSIfRunning updates the ephemeral runtime direct DNS override and hot-reloads
 // the core atomically under lifeMu ONLY while the user still wants the core running and it is running.
 func (e *Engine) applyRuntimeDirectDNSIfRunning(_ context.Context, nextRuntimeDNS string, expectedActive string, requireAutoFailover bool) (applied bool, err error) {
+	applied, _, err = e.applyRuntimeDirectDNSWithConstraint(nextRuntimeDNS, dnsApplyConstraint{
+		expectedActive:      expectedActive,
+		requireAutoFailover: requireAutoFailover,
+	})
+	return applied, err
+}
+
+func (e *Engine) applyRuntimeDirectDNSWithConstraint(nextRuntimeDNS string, c dnsApplyConstraint) (applied bool, currentRev uint64, err error) {
 	e.lifeMu.Lock()
 	defer e.lifeMu.Unlock()
 
 	if e.isShuttingDown() || !e.isDesiredRunning() || !e.core.Status().Running {
-		return false, nil
+		_, curRev := e.ConfigWithRevision()
+		return false, curRev, nil
 	}
 	e.mu.Lock()
 	curCfg := e.cfg
-	if requireAutoFailover && !curCfg.DNS.AutoFailover {
+	curRev := e.configRev
+	if c.expectedRev > 0 && curRev != c.expectedRev {
 		e.mu.Unlock()
-		return false, nil
+		return false, curRev, &ConfigConflictError{Expected: c.expectedRev, Current: curRev}
 	}
-	if expectedActive != "" && e.effectiveDirectDNSLocked(curCfg) != expectedActive {
+	if c.expectedPreferred != "" && curCfg.DNS.DirectDNS != c.expectedPreferred {
 		e.mu.Unlock()
-		return false, nil
+		return false, curRev, ErrDNSConfigChanged
+	}
+	if len(c.expectedList) > 0 && !slices.Equal(curCfg.DNS.DirectDNSList, c.expectedList) {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.expectedStrategy != "" && curCfg.DNS.DirectStrategy != c.expectedStrategy {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.requireAutoFailover && !curCfg.DNS.AutoFailover {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.requireFastest && curCfg.DNS.DirectStrategy != config.DNSStrategyFastest {
+		e.mu.Unlock()
+		return false, curRev, nil
+	}
+	if c.expectedActive != "" && e.effectiveDirectDNSLocked(curCfg) != c.expectedActive {
+		e.mu.Unlock()
+		return false, curRev, nil
 	}
 	if nextRuntimeDNS != "" && !containsDNSAddr(curCfg.DNS.DirectDNSList, nextRuntimeDNS) {
 		e.mu.Unlock()
-		return false, nil
+		return false, curRev, nil
 	}
 	prevRuntime := e.runtimeDirectDNS
 	prevLastSwitch := e.directDNSLastSwitchAt
@@ -952,9 +1056,14 @@ func (e *Engine) applyRuntimeDirectDNSIfRunning(_ context.Context, nextRuntimeDN
 		e.runtimeDirectDNS = prevRuntime
 		e.directDNSLastSwitchAt = prevLastSwitch
 		e.mu.Unlock()
-		return false, reloadErr
+		if !e.core.Status().Running && e.isDesiredRunning() && !e.isShuttingDown() {
+			if rbErr := e.reloadCoreLocked(nil); rbErr != nil {
+				return false, curRev, fmt.Errorf("%w（回滚重启内核也失败：%v）", reloadErr, rbErr)
+			}
+		}
+		return false, curRev, reloadErr
 	}
-	return true, nil
+	return true, curRev, nil
 }
 
 // ReloadCoreIfRunning reloads the core ONLY if the user still wants it running and it is currently
@@ -1069,14 +1178,21 @@ func (e *Engine) UpdateConfigSmartCheckedRev(_ context.Context, expectedRev uint
 		}
 	}
 
-	// Clear any temporary runtime DNS failover when the user explicitly changes RemoteDNS/DirectDNS,
-	// disables auto_failover, or removes the active runtime backup from the candidate list.
+	// Clear any temporary runtime DNS override when the user explicitly changes primary DNS,
+	// switches strategy (e.g. fastest -> order), disables both auto_failover and fastest strategy,
+	// or removes the active runtime candidate from the list.
 	nextRuntimeDNS := prevRuntimeDNS
-	if prev.DNS.RemoteDNS != next.DNS.RemoteDNS || !next.DNS.AutoFailover || (nextRuntimeDNS != "" && !containsDNSAddr(next.DNS.RemoteDNSList, nextRuntimeDNS)) {
+	if prev.DNS.RemoteDNS != next.DNS.RemoteDNS ||
+		prev.DNS.RemoteStrategy != next.DNS.RemoteStrategy ||
+		(!next.DNS.AutoFailover && next.DNS.RemoteStrategy != config.DNSStrategyFastest) ||
+		(nextRuntimeDNS != "" && !containsDNSAddr(next.DNS.RemoteDNSList, nextRuntimeDNS)) {
 		nextRuntimeDNS = ""
 	}
 	nextRuntimeDirectDNS := prevRuntimeDirectDNS
-	if prev.DNS.DirectDNS != next.DNS.DirectDNS || !next.DNS.AutoFailover || (nextRuntimeDirectDNS != "" && !containsDNSAddr(next.DNS.DirectDNSList, nextRuntimeDirectDNS)) {
+	if prev.DNS.DirectDNS != next.DNS.DirectDNS ||
+		prev.DNS.DirectStrategy != next.DNS.DirectStrategy ||
+		(!next.DNS.AutoFailover && next.DNS.DirectStrategy != config.DNSStrategyFastest) ||
+		(nextRuntimeDirectDNS != "" && !containsDNSAddr(next.DNS.DirectDNSList, nextRuntimeDirectDNS)) {
 		nextRuntimeDirectDNS = ""
 	}
 
@@ -1199,6 +1315,12 @@ func (e *Engine) UpdateConfigSmartCheckedRev(_ context.Context, expectedRev uint
 	} else if !wasRunning {
 		e.syncSystemProxyLocked(next, false)
 	}
+	if prev.DNS.RemoteStrategy != config.DNSStrategyFastest && next.DNS.RemoteStrategy == config.DNSStrategyFastest && wasRunning {
+		go e.evaluateFastestRemoteDNS(e.baseContext(), true)
+	}
+	if prev.DNS.DirectStrategy != config.DNSStrategyFastest && next.DNS.DirectStrategy == config.DNSStrategyFastest && wasRunning {
+		go e.evaluateFastestDirectDNS(e.baseContext(), true)
+	}
 	e.notifyChange()
 	return next, committedRev, nil
 }
@@ -1284,11 +1406,15 @@ func (e *Engine) HandleSystemSleep() {
 // HandleSystemWake notifies the health monitor that the host has woken from sleep and grants a grace window.
 func (e *Engine) HandleSystemWake() {
 	e.monitor.NotifySystemWake(15 * time.Second)
+	e.scheduleDNSReverify(16 * time.Second)
 }
 
 // HandleNetworkPathChanged propagates real-time OS network availability changes (e.g. macOS NWPathMonitor).
 func (e *Engine) HandleNetworkPathChanged(online bool) {
 	e.monitor.NotifyNetworkPathChanged(online)
+	if online {
+		e.scheduleDNSReverify(3 * time.Second)
+	}
 }
 
 func (e *Engine) handleCoreCrash(exitErr error) {

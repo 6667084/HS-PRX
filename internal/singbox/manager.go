@@ -281,15 +281,20 @@ func (m *Manager) PrepareConfig(ctx context.Context, cfg config.Config, initialA
 	clashSecret := config.RandomSecret(16)
 	probeSecret := config.RandomSecret(16)
 
+	var selfPaths []string
+	if cfg.TUN.Enabled {
+		selfPaths = currentSelfProcessPaths()
+	}
 	compiled, meta, err := Compile(CompileOptions{
-		Config:        cfg,
-		RulesDir:      m.paths.RulesDir,
-		ClashAddr:     clashAddr,
-		ClashSecret:   clashSecret,
-		ProbeAddr:     probeAddr,
-		ProbeSecret:   probeSecret,
-		LogLevel:      "warn",
-		InitialActive: initialActive,
+		Config:           cfg,
+		RulesDir:         m.paths.RulesDir,
+		ClashAddr:        clashAddr,
+		ClashSecret:      clashSecret,
+		ProbeAddr:        probeAddr,
+		ProbeSecret:      probeSecret,
+		LogLevel:         "warn",
+		InitialActive:    initialActive,
+		SelfProcessPaths: selfPaths,
 	})
 	if err != nil {
 		return nil, err
@@ -803,4 +808,23 @@ func allocTwoLoopbackAddrs() (string, string, error) {
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return fileutil.WriteFileAtomic(path, data, perm)
+}
+
+func currentSelfProcessPaths() []string {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+	exe = strings.TrimSpace(exe)
+	if exe == "" {
+		return nil
+	}
+	out := []string{exe}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		resolved = strings.TrimSpace(resolved)
+		if resolved != "" && resolved != exe {
+			out = append(out, resolved)
+		}
+	}
+	return out
 }

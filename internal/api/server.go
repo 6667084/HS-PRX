@@ -2776,8 +2776,10 @@ func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RemoteDNS         *string             `json:"remote_dns"`
 		RemoteDNSList     *[]string           `json:"remote_dns_list"`
+		RemoteStrategy    *string             `json:"remote_strategy"`
 		DirectDNS         *string             `json:"direct_dns"`
 		DirectDNSList     *[]string           `json:"direct_dns_list"`
+		DirectStrategy    *string             `json:"direct_strategy"`
 		Strategy          *string             `json:"strategy"`
 		SplitMode         *string             `json:"split_mode"`
 		HijackDNS         *bool               `json:"hijack_dns"`
@@ -2804,11 +2806,17 @@ func (s *Server) handlePutDNS(w http.ResponseWriter, r *http.Request) {
 		if req.RemoteDNSList != nil {
 			next.RemoteDNSList = append([]string(nil), (*req.RemoteDNSList)...)
 		}
+		if req.RemoteStrategy != nil {
+			next.RemoteStrategy = strings.TrimSpace(*req.RemoteStrategy)
+		}
 		if req.DirectDNS != nil {
 			next.DirectDNS = strings.TrimSpace(*req.DirectDNS)
 		}
 		if req.DirectDNSList != nil {
 			next.DirectDNSList = append([]string(nil), (*req.DirectDNSList)...)
+		}
+		if req.DirectStrategy != nil {
+			next.DirectStrategy = strings.TrimSpace(*req.DirectStrategy)
 		}
 		if req.Strategy != nil {
 			next.Strategy = strings.TrimSpace(*req.Strategy)
@@ -2908,8 +2916,11 @@ func (s *Server) handleSelectFastestDNS(w http.ResponseWriter, r *http.Request) 
 	}
 	sum, rev, err := s.engine.SelectFastestRemoteDNSChecked(r.Context(), expectedRev)
 	if err != nil {
-		if strings.Contains(err.Error(), "DNS 配置在测速期间已变更") {
-			writeError(w, http.StatusConflict, err.Error())
+		if errors.Is(err, app.ErrDNSConfigChanged) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":            err.Error(),
+				"current_revision": rev,
+			})
 			return
 		}
 		writeConfigUpdateError(w, err)
@@ -2936,8 +2947,11 @@ func (s *Server) handleSelectFastestDirectDNS(w http.ResponseWriter, r *http.Req
 	}
 	sum, rev, err := s.engine.SelectFastestDirectDNSChecked(r.Context(), expectedRev)
 	if err != nil {
-		if strings.Contains(err.Error(), "DNS 配置在测速期间已变更") {
-			writeError(w, http.StatusConflict, err.Error())
+		if errors.Is(err, app.ErrDNSConfigChanged) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":            err.Error(),
+				"current_revision": rev,
+			})
 			return
 		}
 		writeConfigUpdateError(w, err)

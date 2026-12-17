@@ -488,9 +488,18 @@ func startAPIMockUDPDNS(t *testing.T, delay time.Duration) string {
 				if delay > 0 {
 					time.Sleep(delay)
 				}
-				resp := make([]byte, len(q))
-				copy(resp, q)
+				resp := make([]byte, 0, len(q)+16)
+				resp = append(resp, q...)
 				binary.BigEndian.PutUint16(resp[2:4], 0x8180)
+				binary.BigEndian.PutUint16(resp[6:8], 1)
+				resp = append(resp,
+					0xc0, 0x0c,
+					0x00, 0x01,
+					0x00, 0x01,
+					0x00, 0x00, 0x00, 0x3c,
+					0x00, 0x04,
+					93, 184, 216, 34,
+				)
 				_, _ = pc.WriteTo(resp, to)
 			}(pkt, addr)
 		}
@@ -565,5 +574,33 @@ func TestDirectDNSAndFinalActionAPIEndpoints(t *testing.T) {
 	saved, _ = store.Load()
 	if saved.DNS.DirectDNS != fastAddr {
 		t.Fatalf("expected select-fastest to persist %s, got %s", fastAddr, saved.DNS.DirectDNS)
+	}
+
+	// 5. PATCH /api/dns supports remote_strategy, direct_strategy, and explicit order updates.
+	recStrat := sendGuardJSON(server, http.MethodPatch, "/api/dns", `{
+		"remote_strategy":"fastest",
+		"direct_strategy":"fastest",
+		"remote_dns":"9.9.9.9",
+		"remote_dns_list":["9.9.9.9","8.8.8.8","1.1.1.1"],
+		"direct_dns":"`+slowAddr+`",
+		"direct_dns_list":["`+slowAddr+`","`+fastAddr+`"]
+	}`)
+	if recStrat.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/dns strategy+order failed: %d (%s)", recStrat.Code, recStrat.Body.String())
+	}
+	saved, _ = store.Load()
+	if saved.DNS.RemoteStrategy != config.DNSStrategyFastest || saved.DNS.DirectStrategy != config.DNSStrategyFastest {
+		t.Fatalf("expected fastest strategies persisted, got %+v", saved.DNS)
+	}
+	if !slices.Equal(saved.DNS.RemoteDNSList, []string{"9.9.9.9", "8.8.8.8", "1.1.1.1"}) {
+		t.Fatalf("unexpected remote_dns_list order: %+v", saved.DNS.RemoteDNSList)
+	}
+	if !slices.Equal(saved.DNS.DirectDNSList, []string{slowAddr, fastAddr}) {
+		t.Fatalf("unexpected direct_dns_list order: %+v", saved.DNS.DirectDNSList)
+	}
+	// Reject invalid strategy with 400.
+	recBadStrat := sendGuardJSON(server, http.MethodPatch, "/api/dns", `{"remote_strategy":"bogus"}`)
+	if recBadStrat.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid remote_strategy, got %d (%s)", recBadStrat.Code, recBadStrat.Body.String())
 	}
 }

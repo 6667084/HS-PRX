@@ -220,7 +220,35 @@ const expandedFlowGroups = new Set(); // Status topology: group rows are collaps
 const collapsedFlowGroups = new Set(); // Status topology: auto-expanded (in-use) groups the user collapsed by hand
 const flowGroupKeyGid = new Map(); // expand / collapse key → group ID (IDs may contain ':', so keys are not parsed)
 const overviewGroupTargetEp = {}; // Multi-port shared group: chosen endpoint ID for manual node switching
-const collapsedNodeGroups = new Set(); // Nodes view: groups are expanded by default; tracks collapsed IDs
+const COLLAPSED_NODE_GROUPS_KEY = 'hs-prx-collapsed-node-groups';
+const collapsedNodeGroups = new Set((() => {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_NODE_GROUPS_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string' && x) : [];
+  } catch {
+    return [];
+  }
+})());
+function saveCollapsedNodeGroups() {
+  try {
+    localStorage.setItem(COLLAPSED_NODE_GROUPS_KEY, JSON.stringify(Array.from(collapsedNodeGroups)));
+  } catch {}
+}
+function syncNodesToggleAllBtn() {
+  const btn = document.getElementById('nodesToggleAllGroupsBtn');
+  if (!btn) return;
+  const groups = (status && Array.isArray(status.groups)) ? status.groups : [];
+  if (!groups.length) {
+    btn.classList.add('hidden');
+    return;
+  }
+  btn.classList.remove('hidden');
+  const allExpanded = groups.every(g => !collapsedNodeGroups.has(g.id));
+  btn.setAttribute('aria-expanded', String(allExpanded));
+  btn.textContent = allExpanded ? '全部折叠' : '全部展开';
+  btn.title = allExpanded ? '一键折叠全部节点分组' : '一键展开全部节点分组';
+}
 let nodesSelectMode = false;
 const selectedNodeIds = new Set();
 let lastSelectedNodeId = '';
@@ -610,6 +638,13 @@ async function api(method, path, body, { timeoutMs = 0, headers = null } = {}) {
   try {
     resp = await fetch(path, opts);
     text = await resp.text();
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      const te = new Error('请求超时，请检查网络连接或代理状态');
+      te.timeout = true;
+      throw te;
+    }
+    throw err;
   } finally {
     clearTimeout(abortTimer);
   }
@@ -1053,6 +1088,7 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
   let targetEl = null;
   let insertAfter = false;
   let pointerId = null;
+  let dragMeta = null;
   let lpTimer = null;
   let lpOrigin = null;
 
@@ -1075,7 +1111,42 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
   const detachWindowListeners = () => {
     window.removeEventListener('pointermove', onWindowMove, { passive: false });
     window.removeEventListener('pointerup', onWindowUp);
-    window.removeEventListener('pointercancel', onWindowUp);
+    window.removeEventListener('pointercancel', onWindowCancel);
+    window.removeEventListener('keydown', onWindowKeyDown);
+  };
+
+  const cleanupDragVisuals = () => {
+    const moved = draggingEl;
+    const movedList = batchEls.length ? [...batchEls] : (moved ? [moved] : []);
+    document.body.classList.remove('is-drag-sorting');
+    if (moved) {
+      moved.classList.remove('is-dragging');
+      delete moved.dataset.dragBadge;
+    }
+    movedList.forEach(el => el.classList.remove('is-dragging-batch'));
+    clearIndicators();
+
+    draggingEl = null;
+    batchEls = [];
+    batchSet = new Set();
+    targetEl = null;
+    pointerId = null;
+    dragMeta = null;
+    isDraggingUI = false;
+  };
+
+  const onWindowCancel = () => {
+    cancelLongPress();
+    detachWindowListeners();
+    if (!draggingEl) return;
+    cleanupDragVisuals();
+  };
+
+  const onWindowKeyDown = e => {
+    if (e.key === 'Escape' && (draggingEl || lpOrigin)) {
+      e.preventDefault();
+      onWindowCancel();
+    }
   };
 
   const beginDrag = (item, pid) => {
@@ -1093,6 +1164,10 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
     targetEl = null;
     insertAfter = false;
     pointerId = pid;
+    dragMeta = {
+      baseRev: typeof currentConfigRev === 'function' ? currentConfigRev() : 0,
+      origIds: items.map(el => el.dataset.sortId)
+    };
 
     batchEls = [item];
     batchSet = new Set([item]);
@@ -1169,34 +1244,31 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
     const movedList = batchEls.length ? [...batchEls] : [moved];
     const ref = targetEl;
     const after = insertAfter;
+    const meta = dragMeta;
 
-    document.body.classList.remove('is-drag-sorting');
-    moved.classList.remove('is-dragging');
-    delete moved.dataset.dragBadge;
-    movedList.forEach(el => el.classList.remove('is-dragging-batch'));
-    clearIndicators();
-
-    draggingEl = null;
-    batchEls = [];
-    batchSet = new Set();
-    targetEl = null;
-    pointerId = null;
-    isDraggingUI = false;
+    cleanupDragVisuals();
     suppressNextClickUntil = Date.now() + 380;
 
     if (ref && !movedList.includes(ref) && ref.parentElement === container) {
+      const canMoveBefore = typeof container.moveBefore === 'function';
+      const insertBeforeNode = (el, beforeNode) => {
+        if (canMoveBefore) {
+          try {
+            container.moveBefore(el, beforeNode);
+            return;
+          } catch {}
+        }
+        container.insertBefore(el, beforeNode);
+      };
       if (after) {
-        let anchor = ref;
-        movedList.forEach(el => {
-          anchor.after(el);
-          anchor = el;
-        });
+        const beforeNode = ref.nextSibling;
+        movedList.forEach(el => insertBeforeNode(el, beforeNode));
       } else {
-        movedList.forEach(el => ref.before(el));
+        movedList.forEach(el => insertBeforeNode(el, ref));
       }
       if (onReorder) {
         const ids = directItems().map(el => el.dataset.sortId);
-        onReorder(ids);
+        onReorder(ids, meta);
       }
     }
   };
@@ -1214,7 +1286,8 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
       beginDrag(item, e.pointerId);
       window.addEventListener('pointermove', onWindowMove, { passive: false });
       window.addEventListener('pointerup', onWindowUp);
-      window.addEventListener('pointercancel', onWindowUp);
+      window.addEventListener('pointercancel', onWindowCancel);
+      window.addEventListener('keydown', onWindowKeyDown);
       return;
     }
 
@@ -1229,7 +1302,8 @@ function attachVerticalDragSort(container, itemSelector, onReorder, handleSelect
       lpOrigin = { x: e.clientX, y: e.clientY, item, pid: e.pointerId };
       window.addEventListener('pointermove', onWindowMove, { passive: false });
       window.addEventListener('pointerup', onWindowUp);
-      window.addEventListener('pointercancel', onWindowUp);
+      window.addEventListener('pointercancel', onWindowCancel);
+      window.addEventListener('keydown', onWindowKeyDown);
       lpTimer = setTimeout(() => {
         if (!lpOrigin) return;
         const { item: targetItem, pid } = lpOrigin;
@@ -1366,6 +1440,21 @@ function focusTargetSection(focus) {
     row = document.getElementById('appUpdateRow') || document.getElementById('updatesSectionBar');
   } else if (focus === 'dns-split') {
     row = document.getElementById('dnsSplitRow');
+  } else if (focus === 'dns') {
+    row = document.getElementById('dnsMainCard');
+    if (row && row.tagName === 'DETAILS') row.open = true;
+  } else if (focus === 'dns-direct') {
+    const mainFold = document.getElementById('dnsMainCard');
+    const advFold = document.getElementById('dnsAdvancedFold');
+    if (mainFold && mainFold.tagName === 'DETAILS') mainFold.open = true;
+    if (advFold && advFold.tagName === 'DETAILS') advFold.open = true;
+    row = document.getElementById('dnsDirectList') || advFold;
+  } else if (focus === 'dns-cache') {
+    row = document.getElementById('dnsCacheCard');
+    if (row && row.tagName === 'DETAILS') row.open = true;
+  } else if (focus === 'dns-hosts') {
+    row = document.getElementById('dnsHostsCard');
+    if (row && row.tagName === 'DETAILS') row.open = true;
   }
   if (!row) return;
   requestAnimationFrame(() => {
@@ -2342,7 +2431,7 @@ function renderClientCapabilities() {
   const winMigBtn = document.getElementById('winMigrateSvcBtn');
   const winSvcRow = document.getElementById('winSvcAttachedRow');
   const isWin = status.os === 'windows';
-  const isWinSvc = !!(caps.deploy && caps.deploy.env === 'windows_service');
+  const isWinSvc = currentDeployEnv() === 'windows_service';
   if (winMigBtn) {
     winMigBtn.classList.toggle('hidden', !(isWin && deskClient && !isWinSvc));
   }
@@ -4217,7 +4306,11 @@ function attachNodesCrossGroupDrag(rootEl) {
         if (y >= r.top - 6 && y <= r.bottom + 6) {
           if (card.classList.contains('is-collapsed')) {
             collapsedNodeGroups.delete(card.dataset.groupId || '__ungrouped__');
+            saveCollapsedNodeGroups();
             card.classList.remove('is-collapsed');
+            const togBtn = card.querySelector('[data-toggle-group]');
+            if (togBtn) togBtn.setAttribute('aria-expanded', 'true');
+            syncNodesToggleAllBtn();
           }
           targetList = card.querySelector('.node-drop-list[data-drop-group]');
           break;
@@ -4505,6 +4598,7 @@ function renderNodes() {
 
   if (!list.length && !groups.length) {
     wrap.innerHTML = `<div class="surface empty">${esc(t('nodes.empty'))}</div>`;
+    syncNodesToggleAllBtn();
     syncNodesBatchUI();
     return;
   }
@@ -4519,11 +4613,20 @@ function renderNodes() {
         ${list.map(nr => renderNodeRowHtml(nr, eps, prog, -1, canDrag, nodeById)).join('')}
       </div>`;
     attachNodesCrossGroupDrag(wrap);
+    syncNodesToggleAllBtn();
     syncNodesBatchUI();
     return;
   }
 
   const groupIdSet = new Set(groups.map(g => g.id));
+  let prunedCollapsed = false;
+  Array.from(collapsedNodeGroups).forEach(gid => {
+    if (!groupIdSet.has(gid)) {
+      collapsedNodeGroups.delete(gid);
+      prunedCollapsed = true;
+    }
+  });
+  if (prunedCollapsed) saveCollapsedNodeGroups();
   const defaultGid = (groups.find(g => g.is_default || g.id === 'grp-default') || groups[0] || {}).id || '';
   const membersByGroup = {};
   groups.forEach(g => { membersByGroup[g.id] = []; });
@@ -4626,6 +4729,7 @@ function renderNodes() {
   }
 
   attachNodesCrossGroupDrag(wrap);
+  syncNodesToggleAllBtn();
   syncNodesBatchUI();
 }
 
@@ -5034,6 +5138,7 @@ function renderSystem() {
     const primaryDirect = guessDNSProviderName(dns.direct_dns || directList[0] || 'local');
     const backupCount = Math.max(0, directList.length - 1);
     const parts = [backupCount > 0 ? `${primaryDirect} +${backupCount}兜底` : primaryDirect];
+    if (dns.direct_strategy === 'fastest') parts.push('自动选优');
     parts.push(stratLabels[dns.strategy ?? 'prefer_ipv4'] || '自动');
     if (dns.optimistic_cache !== false) parts.push('乐观缓存');
     dnsAdvBadge.textContent = parts.join(' · ');
@@ -5289,25 +5394,97 @@ function dnsProtocolBadge(addr) {
   return '<span class="pill-badge ok mono">代理直通 UDP</span>';
 }
 
+function dnsRowEffectiveScore(srv) {
+  if (!srv || srv.status !== 'healthy' || !(srv.latency_ms > 0)) return Number.POSITIVE_INFINITY;
+  if (Number(srv.effective_score_ms) > 0) return Number(srv.effective_score_ms);
+  const jitter = Number(srv.jitter_ms) > 0 ? Number(srv.jitter_ms) : 0;
+  return Number(srv.latency_ms) + Math.min(Math.floor(jitter / 4), 20);
+}
+
+function captureDNSListFocus(wrap) {
+  const act = document.activeElement;
+  if (!wrap || !act || !wrap.contains(act)) return null;
+  const row = act.closest('.dns-row[data-sort-id]');
+  if (!row) return null;
+  const addr = row.dataset.sortId;
+  if (act.classList.contains('dns-drag-handle')) return { addr, kind: 'handle' };
+  if (act.dataset.dnsMove) return { addr, kind: 'move', dir: act.dataset.dnsMove };
+  if (act.dataset.directDnsMove) return { addr, kind: 'move', dir: act.dataset.directDnsMove };
+  if (act.hasAttribute('data-dns-select') || act.hasAttribute('data-direct-dns-select')) return { addr, kind: 'select' };
+  if (act.hasAttribute('data-dns-remove') || act.hasAttribute('data-direct-dns-remove')) return { addr, kind: 'remove' };
+  return null;
+}
+
+function restoreDNSListFocus(wrap, saved) {
+  if (!wrap || !saved || !saved.addr) return;
+  const row = Array.from(wrap.querySelectorAll('.dns-row[data-sort-id]')).find(r => r.dataset.sortId === saved.addr);
+  if (!row) return;
+  let target = null;
+  if (saved.kind === 'handle') {
+    target = row.querySelector('.dns-drag-handle');
+  } else if (saved.kind === 'move') {
+    target = row.querySelector(`[data-dns-move="${saved.dir}"]:not(:disabled), [data-direct-dns-move="${saved.dir}"]:not(:disabled)`)
+      || row.querySelector('.dns-move-btn:not(:disabled)')
+      || row.querySelector('.dns-drag-handle');
+  } else if (saved.kind === 'select') {
+    target = row.querySelector('[data-dns-select], [data-direct-dns-select]');
+  } else if (saved.kind === 'remove') {
+    target = row.querySelector('[data-dns-remove], [data-direct-dns-remove]');
+  }
+  if (target) {
+    try { target.focus({ preventScroll: true }); } catch { target.focus(); }
+  }
+}
+
+function dnsLatencyTooltip(srv, scopeLabel) {
+  const jitter = srv.jitter_ms > 0 ? `，抖动 ±${srv.jitter_ms} ms` : '';
+  if (srv.status === 'down') {
+    return srv.last_error ? `最近探测失败：${srv.last_error}` : '最近探测失败';
+  }
+  if (srv.status === 'healthy' && srv.latency_ms > 0) {
+    if (srv.conn_reused === true) {
+      const cold = srv.cold_ms > 0 ? `（首连握手 ${srv.cold_ms} ms${jitter}）` : (jitter ? `（${jitter.slice(1)}）` : '');
+      return `${scopeLabel}长连接复用稳态耗时 ${srv.latency_ms} ms${cold}`;
+    }
+    if (srv.conn_reused === false) {
+      return `${scopeLabel}单次建连耗时 ${srv.latency_ms} ms（服务端未复用长连接，每次查询均含握手耗时${jitter}）`;
+    }
+    return `${scopeLabel}多采样稳态 DNS 解析耗时 ${srv.latency_ms} ms${jitter ? `（${jitter.slice(1)}）` : ''}`;
+  }
+  return `${scopeLabel}多采样稳态 DNS 解析耗时`;
+}
+
+function announceDNSReorder(msg) {
+  const el = document.getElementById('dnsReorderLiveRegion');
+  if (!el) return;
+  el.textContent = '';
+  requestAnimationFrame(() => {
+    el.textContent = msg;
+  });
+}
+
+function syncDNSStrategySeg(segId, attrName, activeMode) {
+  const seg = document.getElementById(segId);
+  if (!seg) return;
+  seg.querySelectorAll('.route-seg-btn').forEach(btn => {
+    const isAct = btn.dataset[attrName] === activeMode;
+    btn.classList.toggle('active', isAct);
+    btn.setAttribute('aria-checked', String(isAct));
+  });
+}
+
 function renderDNSProviders() {
+  if (isDraggingUI) return;
   const wrap = document.getElementById('dnsProvidersList');
   if (!wrap || !status) return;
   const dns = status.dns || {};
   const cache = status.dns_cache || {};
   const preferredAddr = dns.remote_dns || FALLBACK_DNS_PRESETS.remote_udp[0].address;
   const activeAddr = cache.active_remote_dns || preferredAddr;
-  const isFailover = !!(cache.runtime_failover && activeAddr && activeAddr !== preferredAddr);
+  const remoteStrategy = dns.remote_strategy === 'fastest' ? 'fastest' : 'order';
+  const isOverride = !!(cache.runtime_failover && activeAddr && activeAddr !== preferredAddr);
 
-  const foBanner = document.getElementById('dnsRuntimeFailoverBanner');
-  const foSub = document.getElementById('dnsRuntimeFailoverSub');
-  if (foBanner && foSub) {
-    if (isFailover) {
-      foBanner.classList.remove('hidden');
-      foSub.textContent = `主选 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}）暂时异常，当前运行时已临时切至 ${guessDNSProviderName(activeAddr)}（${activeAddr}），未改写您的持久化配置，主选恢复后自动回切。`;
-    } else {
-      foBanner.classList.add('hidden');
-    }
-  }
+  syncDNSStrategySeg('dnsRemoteStrategySeg', 'dnsStrategy', remoteStrategy);
 
   let rows = Array.isArray(status.dns_status) && status.dns_status.length ? status.dns_status : null;
   if (!rows) {
@@ -5321,7 +5498,48 @@ function renderDNSProviders() {
     }));
   }
 
-  wrap.innerHTML = rows.map(srv => {
+  const prefRow = rows.find(r => r.address === preferredAddr);
+  const prefIsDown = !!(prefRow && prefRow.status === 'down');
+  const isFastestActive = isOverride && remoteStrategy === 'fastest' && !prefIsDown;
+
+  const mainBadge = document.getElementById('dnsMainSummaryBadge');
+  if (mainBadge) {
+    const actName = guessDNSProviderName(activeAddr);
+    const stratTxt = remoteStrategy === 'fastest' ? '自动选优' : '顺序优先';
+    if (isOverride && !isFastestActive) {
+      mainBadge.textContent = `兜底中 · ${actName} · ${rows.length} 家`;
+      mainBadge.className = 'pill-badge mono warn';
+    } else if (isFastestActive) {
+      mainBadge.textContent = `${actName} · 自动选优 · ${rows.length} 家`;
+      mainBadge.className = 'pill-badge mono ok';
+    } else {
+      mainBadge.textContent = `${actName} · ${stratTxt} · ${rows.length} 家`;
+      mainBadge.className = 'pill-badge mono';
+    }
+  }
+
+  const foBanner = document.getElementById('dnsRuntimeFailoverBanner');
+  const foTitle = document.getElementById('dnsRuntimeFailoverTitle');
+  const foSub = document.getElementById('dnsRuntimeFailoverSub');
+  if (foBanner && foSub) {
+    if (isOverride) {
+      foBanner.classList.remove('hidden');
+      foBanner.classList.toggle('is-warn', !isFastestActive);
+      if (isFastestActive) {
+        if (foTitle) foTitle.textContent = '自动选优最快实时生效中';
+        foSub.textContent = `当前由「自动选优最快」策略实时选用 ${guessDNSProviderName(activeAddr)}（${activeAddr}），配置顺位 #1 为 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}），未改写列表顺序。`;
+      } else {
+        if (foTitle) foTitle.textContent = '当前处于运行时备用远端 DNS 兜底状态';
+        foSub.textContent = `主选 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}）暂时异常，当前运行时已临时切至 ${guessDNSProviderName(activeAddr)}（${activeAddr}），未改写您的持久化配置，主选恢复后自动回切。`;
+      }
+    } else {
+      foBanner.classList.add('hidden');
+    }
+  }
+
+  const savedFocus = captureDNSListFocus(wrap);
+  const canReorder = rows.length > 1;
+  wrap.innerHTML = rows.map((srv, idx) => {
     const isActive = !!srv.active || srv.address === activeAddr;
     const isPreferred = srv.address === preferredAddr;
     const isDown = srv.status === 'down';
@@ -5338,29 +5556,53 @@ function renderDNSProviders() {
     }
     const canRemove = rows.length > 1;
     let stateTag = '';
-    if (isActive && isFailover) {
+    if (isActive && isFastestActive) {
+      stateTag = '<span class="pill-badge ok">自动选优中</span>';
+    } else if (isActive && isOverride) {
       stateTag = '<span class="pill-badge warn">临时兜底中</span>';
     } else if (isActive) {
       stateTag = '<span class="pill-badge ok">当前生效</span>';
-    } else if (isPreferred && isFailover) {
-      stateTag = '<span class="pill-badge">用户主选</span>';
+    } else if (isPreferred && isOverride) {
+      stateTag = `<span class="pill-badge">${isFastestActive ? '顺位 #1' : '用户主选'}</span>`;
     }
+    const noReuseTag = (isHealthy && srv.conn_reused === false)
+      ? '<span class="pill-badge dns-noreuse-tag" title="服务端未复用长连接，每次查询均需重新握手建连，延迟会高于支持长连接复用或 UDP 的服务">无复用</span>'
+      : '';
+    const provider = srv.provider || guessDNSProviderName(srv.address);
+    const moveBtns = canReorder
+      ? `<span class="dns-move-btns">
+          <button type="button" class="dns-move-btn" data-dns-move="up" data-dns-addr="${esc(srv.address)}" aria-label="上移 ${esc(provider)}" title="上移优先级（支持 ↑ 方向键）" ${idx === 0 ? 'disabled' : ''}>↑</button>
+          <button type="button" class="dns-move-btn" data-dns-move="down" data-dns-addr="${esc(srv.address)}" aria-label="下移 ${esc(provider)}" title="下移优先级（支持 ↓ 方向键）" ${idx === rows.length - 1 ? 'disabled' : ''}>↓</button>
+        </span>`
+      : '';
     return `
-      <div class="dns-row ${isActive ? 'is-active' : ''}">
+      <div class="dns-row ${isActive ? 'is-active' : ''}" data-sort-id="${esc(srv.address)}">
         <div class="dns-row-main">
+          ${canReorder ? `<span class="drag-handle dns-drag-handle" tabindex="0" role="button" aria-label="调整 ${esc(provider)} 顺序，可拖拽或按上下方向键移动" title="上下拖动或聚焦后按 ↑↓ 方向键调整顺序">${DRAG_HANDLE_SVG}</span>` : ''}
+          <span class="dns-rank mono" title="优先级顺位">#${idx + 1}</span>
           <span class="dot ${dCls}"></span>
-          <span class="dns-vendor">${esc(srv.provider || guessDNSProviderName(srv.address))}</span>
+          <span class="dns-vendor">${esc(provider)}</span>
           ${dnsProtocolBadge(srv.address)}
           <span class="dns-url mono" title="${esc(srv.address)}">${esc(srv.address)}</span>
           ${stateTag}
+          ${noReuseTag}
         </div>
         <div class="dns-row-right">
-          <span class="lat-pill mono ${latCls}" title="${esc('经代理出口预热多采样稳态 DNS 解析耗时' + (srv.jitter_ms > 0 ? '（抖动 ±' + srv.jitter_ms + 'ms）' : ''))}">${esc(latText)}</span>
+          <span class="lat-pill mono ${latCls}" title="${esc(dnsLatencyTooltip(srv, '经代理出口'))}">${esc(latText)}</span>
+          ${moveBtns}
           ${isPreferred ? '' : `<button type="button" class="ghost-text" data-dns-select="${esc(srv.address)}">设为主用</button>`}
           ${canRemove ? `<button type="button" class="ghost-text danger" data-dns-remove="${esc(srv.address)}">移除</button>` : ''}
         </div>
       </div>`;
   }).join('');
+
+  restoreDNSListFocus(wrap, savedFocus);
+  attachVerticalDragSort(wrap, '.dns-row[data-sort-id]', (ordered, dragMeta) => {
+    saveRemoteDNSOrder(ordered, null, dragMeta);
+  }, '.dns-drag-handle', {
+    longPressMs: 300,
+    longPressSelector: '.dns-row'
+  });
 }
 
 function directDnsProtocolBadge(addr) {
@@ -5375,24 +5617,17 @@ function directDnsProtocolBadge(addr) {
 }
 
 function renderDirectDNSProviders() {
+  if (isDraggingUI) return;
   const wrap = document.getElementById('dnsDirectList');
   if (!wrap || !status) return;
   const dns = status.dns || {};
   const cache = status.dns_cache || {};
   const preferredAddr = dns.direct_dns || 'local';
   const activeAddr = cache.active_direct_dns || preferredAddr;
-  const isFailover = !!(cache.direct_runtime_failover && activeAddr && activeAddr !== preferredAddr);
+  const directStrategy = dns.direct_strategy === 'fastest' ? 'fastest' : 'order';
+  const isOverride = !!(cache.direct_runtime_failover && activeAddr && activeAddr !== preferredAddr);
 
-  const foBanner = document.getElementById('dnsDirectRuntimeFailoverBanner');
-  const foSub = document.getElementById('dnsDirectRuntimeFailoverSub');
-  if (foBanner && foSub) {
-    if (isFailover) {
-      foBanner.classList.remove('hidden');
-      foSub.textContent = `主选直连 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}）暂时异常，运行时已临时切换至 ${guessDNSProviderName(activeAddr)}（${activeAddr}），未改写持久化配置，主选恢复后自动回切。`;
-    } else {
-      foBanner.classList.add('hidden');
-    }
-  }
+  syncDNSStrategySeg('dnsDirectStrategySeg', 'directDnsStrategy', directStrategy);
 
   let rows = Array.isArray(status.direct_dns_status) && status.direct_dns_status.length ? status.direct_dns_status : null;
   if (!rows) {
@@ -5406,6 +5641,29 @@ function renderDirectDNSProviders() {
     }));
   }
 
+  const prefRow = rows.find(r => r.address === preferredAddr);
+  const prefIsDown = !!(prefRow && prefRow.status === 'down');
+  const isFastestActive = isOverride && directStrategy === 'fastest' && !prefIsDown;
+
+  const foBanner = document.getElementById('dnsDirectRuntimeFailoverBanner');
+  const foTitle = document.getElementById('dnsDirectRuntimeFailoverTitle');
+  const foSub = document.getElementById('dnsDirectRuntimeFailoverSub');
+  if (foBanner && foSub) {
+    if (isOverride) {
+      foBanner.classList.remove('hidden');
+      foBanner.classList.toggle('is-warn', !isFastestActive);
+      if (isFastestActive) {
+        if (foTitle) foTitle.textContent = '直连自动选优最快实时生效中';
+        foSub.textContent = `当前由「自动选优最快」策略实时选用 ${guessDNSProviderName(activeAddr)}（${activeAddr}），配置顺位 #1 为 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}），未改写列表顺序。`;
+      } else {
+        if (foTitle) foTitle.textContent = '当前处于运行时备用直连 DNS 兜底状态';
+        foSub.textContent = `主选直连 ${guessDNSProviderName(preferredAddr)}（${preferredAddr}）暂时异常，运行时已临时切换至 ${guessDNSProviderName(activeAddr)}（${activeAddr}），未改写持久化配置，主选恢复后自动回切。`;
+      }
+    } else {
+      foBanner.classList.add('hidden');
+    }
+  }
+
   const cntBadge = document.getElementById('dnsDirectCountBadge');
   if (cntBadge) cntBadge.textContent = `${rows.length} 家`;
 
@@ -5416,14 +5674,16 @@ function renderDirectDNSProviders() {
       firstBackupAddr = cache.active_direct_backup_dns;
     } else {
       const nonActive = rows.filter(r => !r.active && r.address !== activeAddr);
-      const picked = isFailover
+      const picked = isOverride
         ? (nonActive.find(r => r.address !== preferredAddr) || nonActive[0])
         : nonActive[0];
       firstBackupAddr = picked ? picked.address : '';
     }
   }
 
-  wrap.innerHTML = rows.map(srv => {
+  const savedFocus = captureDNSListFocus(wrap);
+  const canReorder = rows.length > 1;
+  wrap.innerHTML = rows.map((srv, idx) => {
     const isActive = !!srv.active || srv.address === activeAddr;
     const isPreferred = srv.address === preferredAddr;
     const isFirstBackup = !isActive && srv.address === firstBackupAddr;
@@ -5441,31 +5701,55 @@ function renderDirectDNSProviders() {
     }
     const canRemove = rows.length > 1;
     let stateTag = '';
-    if (isActive && isFailover) {
+    if (isActive && isFastestActive) {
+      stateTag = '<span class="pill-badge ok">自动选优中</span>';
+    } else if (isActive && isOverride) {
       stateTag = '<span class="pill-badge warn">临时兜底中</span>';
     } else if (isActive) {
       stateTag = '<span class="pill-badge ok">主用生效</span>';
-    } else if (isPreferred && isFailover) {
-      stateTag = '<span class="pill-badge">用户主选</span>';
+    } else if (isPreferred && isOverride) {
+      stateTag = `<span class="pill-badge">${isFastestActive ? '顺位 #1' : '用户主选'}</span>`;
     } else if (isFirstBackup) {
       stateTag = '<span class="pill-badge" title="主用直连 DNS 超时或失败时，内核将在单次查询中即时回退到此备用地址">第一兜底</span>';
     }
+    const noReuseTag = (isHealthy && srv.conn_reused === false)
+      ? '<span class="pill-badge dns-noreuse-tag" title="服务端未复用长连接，每次查询均需重新握手建连，延迟会高于支持长连接复用或 UDP 的服务">无复用</span>'
+      : '';
+    const provider = srv.provider || guessDNSProviderName(srv.address);
+    const moveBtns = canReorder
+      ? `<span class="dns-move-btns">
+          <button type="button" class="dns-move-btn" data-direct-dns-move="up" data-dns-addr="${esc(srv.address)}" aria-label="上移 ${esc(provider)}" title="上移优先级（支持 ↑ 方向键）" ${idx === 0 ? 'disabled' : ''}>↑</button>
+          <button type="button" class="dns-move-btn" data-direct-dns-move="down" data-dns-addr="${esc(srv.address)}" aria-label="下移 ${esc(provider)}" title="下移优先级（支持 ↓ 方向键）" ${idx === rows.length - 1 ? 'disabled' : ''}>↓</button>
+        </span>`
+      : '';
     return `
-      <div class="dns-row ${isActive ? 'is-active' : ''}">
+      <div class="dns-row ${isActive ? 'is-active' : ''}" data-sort-id="${esc(srv.address)}">
         <div class="dns-row-main">
+          ${canReorder ? `<span class="drag-handle dns-drag-handle" tabindex="0" role="button" aria-label="调整 ${esc(provider)} 顺序，可拖拽或按上下方向键移动" title="上下拖动或聚焦后按 ↑↓ 方向键调整顺序">${DRAG_HANDLE_SVG}</span>` : ''}
+          <span class="dns-rank mono" title="优先级顺位">#${idx + 1}</span>
           <span class="dot ${dCls}"></span>
-          <span class="dns-vendor">${esc(srv.provider || guessDNSProviderName(srv.address))}</span>
+          <span class="dns-vendor">${esc(provider)}</span>
           ${directDnsProtocolBadge(srv.address)}
           <span class="dns-url mono" title="${esc(srv.address)}">${esc(srv.address)}</span>
           ${stateTag}
+          ${noReuseTag}
         </div>
         <div class="dns-row-right">
-          <span class="lat-pill mono ${latCls}" title="${esc('本机直连多采样稳态 DNS 解析耗时' + (srv.jitter_ms > 0 ? '（抖动 ±' + srv.jitter_ms + 'ms）' : ''))}">${esc(latText)}</span>
+          <span class="lat-pill mono ${latCls}" title="${esc(dnsLatencyTooltip(srv, '本机直连'))}">${esc(latText)}</span>
+          ${moveBtns}
           ${isPreferred ? '' : `<button type="button" class="ghost-text" data-direct-dns-select="${esc(srv.address)}">设为主用</button>`}
           ${canRemove ? `<button type="button" class="ghost-text danger" data-direct-dns-remove="${esc(srv.address)}">移除</button>` : ''}
         </div>
       </div>`;
   }).join('');
+
+  restoreDNSListFocus(wrap, savedFocus);
+  attachVerticalDragSort(wrap, '.dns-row[data-sort-id]', (ordered, dragMeta) => {
+    saveDirectDNSOrder(ordered, null, dragMeta);
+  }, '.dns-drag-handle', {
+    longPressMs: 300,
+    longPressSelector: '.dns-row'
+  });
 }
 
 function renderDNSCache() {
@@ -6392,7 +6676,9 @@ function confirmDeleteGroup(groupId) {
 
 function jumpToGroup(groupId) {
   collapsedNodeGroups.delete(groupId);
+  saveCollapsedNodeGroups();
   switchTab('nodes');
+  syncNodesToggleAllBtn();
   requestAnimationFrame(() => {
     const card = document.querySelector(`.node-group-card[data-group-id="${CSS.escape(groupId)}"]`);
     if (card) {
@@ -7811,6 +8097,27 @@ function setNodesSelectMode(enabled) {
   renderNodes();
 }
 
+document.getElementById('nodesToggleAllGroupsBtn')?.addEventListener('click', () => {
+  const btn = document.getElementById('nodesToggleAllGroupsBtn');
+  const groups = (status && Array.isArray(status.groups)) ? status.groups : [];
+  if (!btn || !groups.length) return;
+  const allExpanded = btn.getAttribute('aria-expanded') === 'true';
+  if (allExpanded) {
+    groups.forEach(g => collapsedNodeGroups.add(g.id));
+  } else {
+    groups.forEach(g => collapsedNodeGroups.delete(g.id));
+  }
+  saveCollapsedNodeGroups();
+  document.querySelectorAll('#nodesList .node-group-card[data-group-id]').forEach(card => {
+    const gid = card.dataset.groupId;
+    const isCollapsed = collapsedNodeGroups.has(gid);
+    card.classList.toggle('is-collapsed', isCollapsed);
+    const tog = card.querySelector('[data-toggle-group]');
+    if (tog) tog.setAttribute('aria-expanded', String(!isCollapsed));
+  });
+  syncNodesToggleAllBtn();
+});
+
 document.getElementById('nodesSelectModeBtn').addEventListener('click', () => setNodesSelectMode(!nodesSelectMode));
 document.getElementById('nodesSelectDoneBtn').addEventListener('click', () => setNodesSelectMode(false));
 
@@ -8130,6 +8437,8 @@ document.getElementById('nodesList').addEventListener('click', async e => {
       if (card) card.classList.add('is-collapsed');
       togGrpBtn.setAttribute('aria-expanded', 'false');
     }
+    saveCollapsedNodeGroups();
+    syncNodesToggleAllBtn();
     return;
   }
 
@@ -8468,6 +8777,7 @@ async function patchDNSFields(fieldIds, payload, successMsg = t('msg.saved'), { 
     await refresh();
   } catch (err) {
     release();
+    if (err && typeof err === 'object') err._toasted = true;
     toast(err.message);
     await refresh({ allowRevReset: !!(err && err.conflict) });
     throw err;
@@ -8529,12 +8839,327 @@ document.getElementById('dnsLegacySpeedupBtn')?.addEventListener('click', async 
   });
 });
 
+let remoteDNSReorderBusy = false;
+let directDNSReorderBusy = false;
+
+function sameSetOfStrings(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const setA = new Set(a);
+  if (setA.size !== b.length) return false;
+  return b.every(x => setA.has(x));
+}
+
+async function saveRemoteDNSOrder(ordered, focusInfo = null, dragMeta = null) {
+  const list = Array.isArray(ordered) ? ordered.filter(Boolean) : [];
+  if (list.length < 2) return;
+  if (remoteDNSReorderBusy) {
+    renderDNSProviders();
+    return;
+  }
+  if (dragMeta && Array.isArray(dragMeta.origIds)) {
+    const liveList = (status && status.dns && Array.isArray(status.dns.remote_dns_list)) ? status.dns.remote_dns_list : [];
+    if (liveList.length && !sameSetOfStrings(dragMeta.origIds, liveList)) {
+      toast('远端 DNS 候选列表在拖拽期间已变更，已刷新最新列表');
+      renderDNSProviders();
+      return;
+    }
+  }
+  const expectedRev = (dragMeta && dragMeta.baseRev > 0) ? dragMeta.baseRev : currentConfigRev();
+  remoteDNSReorderBusy = true;
+  try {
+    const primaryName = guessDNSProviderName(list[0]);
+    await patchDNSFields([], {
+      remote_dns: list[0],
+      remote_dns_list: list
+    }, `已更新远端 DNS 顺序，顺位 #1：${primaryName}`, { expectedRev });
+    if (focusInfo && focusInfo.addr) {
+      const idx = list.indexOf(focusInfo.addr);
+      if (idx >= 0) {
+        announceDNSReorder(`${guessDNSProviderName(focusInfo.addr)} 已移至远端 DNS 第 ${idx + 1} 位`);
+        if (focusInfo.kind === 'handle') {
+          const row = Array.from(document.querySelectorAll('#dnsProvidersList .dns-row[data-sort-id]'))
+            .find(r => r.dataset.sortId === focusInfo.addr);
+          const h = row && row.querySelector('.dns-drag-handle');
+          if (h) h.focus();
+        } else {
+          const preferredDir = (focusInfo.dir === 'up' && idx === 0) ? 'down'
+            : ((focusInfo.dir === 'down' && idx === list.length - 1) ? 'up' : focusInfo.dir);
+          const targetBtn = Array.from(document.querySelectorAll('#dnsProvidersList [data-dns-move]'))
+            .find(b => b.dataset.dnsAddr === focusInfo.addr && b.dataset.dnsMove === preferredDir);
+          if (targetBtn) targetBtn.focus();
+        }
+      }
+    } else {
+      announceDNSReorder(`已更新远端 DNS 顺序，主选 ${primaryName}`);
+    }
+  } catch {} finally {
+    remoteDNSReorderBusy = false;
+  }
+}
+
+async function saveDirectDNSOrder(ordered, focusInfo = null, dragMeta = null) {
+  const list = Array.isArray(ordered) ? ordered.filter(Boolean) : [];
+  if (list.length < 2) return;
+  if (directDNSReorderBusy) {
+    renderDirectDNSProviders();
+    return;
+  }
+  if (dragMeta && Array.isArray(dragMeta.origIds)) {
+    const liveList = (status && status.dns && Array.isArray(status.dns.direct_dns_list)) ? status.dns.direct_dns_list : [];
+    if (liveList.length && !sameSetOfStrings(dragMeta.origIds, liveList)) {
+      toast('直连 DNS 候选列表在拖拽期间已变更，已刷新最新列表');
+      renderDirectDNSProviders();
+      return;
+    }
+  }
+  const expectedRev = (dragMeta && dragMeta.baseRev > 0) ? dragMeta.baseRev : currentConfigRev();
+  directDNSReorderBusy = true;
+  try {
+    const primaryName = guessDNSProviderName(list[0]);
+    await patchDNSFields([], {
+      direct_dns: list[0],
+      direct_dns_list: list
+    }, `已更新直连 DNS 顺序，顺位 #1：${primaryName}`, { expectedRev });
+    if (focusInfo && focusInfo.addr) {
+      const idx = list.indexOf(focusInfo.addr);
+      if (idx >= 0) {
+        announceDNSReorder(`${guessDNSProviderName(focusInfo.addr)} 已移至直连 DNS 第 ${idx + 1} 位`);
+        if (focusInfo.kind === 'handle') {
+          const row = Array.from(document.querySelectorAll('#dnsDirectList .dns-row[data-sort-id]'))
+            .find(r => r.dataset.sortId === focusInfo.addr);
+          const h = row && row.querySelector('.dns-drag-handle');
+          if (h) h.focus();
+        } else {
+          const preferredDir = (focusInfo.dir === 'up' && idx === 0) ? 'down'
+            : ((focusInfo.dir === 'down' && idx === list.length - 1) ? 'up' : focusInfo.dir);
+          const targetBtn = Array.from(document.querySelectorAll('#dnsDirectList [data-direct-dns-move]'))
+            .find(b => b.dataset.dnsAddr === focusInfo.addr && b.dataset.directDnsMove === preferredDir);
+          if (targetBtn) targetBtn.focus();
+        }
+      }
+    } else {
+      announceDNSReorder(`已更新直连 DNS 顺序，主选 ${primaryName}`);
+    }
+  } catch {} finally {
+    directDNSReorderBusy = false;
+  }
+}
+
+async function sortDNSListByLatency(kind, btn) {
+  const isDirect = kind === 'direct';
+  const lbl = btn.querySelector('span') || btn;
+  const orig = lbl.textContent;
+  btn.disabled = true;
+  lbl.textContent = '排序中…';
+  try {
+    const cur = (status && status.dns) || {};
+    const currentList = isDirect
+      ? ((Array.isArray(cur.direct_dns_list) && cur.direct_dns_list.length) ? [...cur.direct_dns_list] : [cur.direct_dns || 'local'])
+      : ((Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length) ? [...cur.remote_dns_list] : [cur.remote_dns || getDNSPresetCatalog().remote_udp[0].address]);
+    if (currentList.length < 2) {
+      toast('当前仅有一个候选 DNS，无需排序');
+      return;
+    }
+
+    let servers = isDirect ? (status && status.direct_dns_status) : (status && status.dns_status);
+    let probed = false;
+    const staleThresholdMs = 120 * 1000;
+    const nowMs = Date.now();
+    const byAddrPre = Object.create(null);
+    (Array.isArray(servers) ? servers : []).forEach(s => {
+      if (s && s.address) byAddrPre[s.address] = s;
+    });
+    const allFresh = currentList.every(addr => {
+      const s = byAddrPre[addr];
+      if (!s || (s.status !== 'healthy' && s.status !== 'down') || !s.last_checked_at) return false;
+      const ts = Date.parse(s.last_checked_at);
+      return Number.isFinite(ts) && (nowMs - ts) <= staleThresholdMs;
+    });
+    if (!allFresh) {
+      lbl.textContent = '测速中…';
+      const probePath = isDirect ? '/api/dns/direct/probe' : '/api/dns/probe';
+      const res = await api('POST', probePath, {}, { timeoutMs: 55000 });
+      servers = (res && Array.isArray(res.servers)) ? res.servers : [];
+      probed = true;
+    }
+
+    const byAddr = Object.create(null);
+    (servers || []).forEach(s => {
+      if (s && s.address) byAddr[s.address] = s;
+    });
+    const healthyCount = currentList.filter(addr => {
+      const s = byAddr[addr];
+      return s && s.status === 'healthy' && s.latency_ms > 0;
+    }).length;
+    if (healthyCount === 0) {
+      toast(isDirect ? '所有候选直连 DNS 测速失败，无法按延迟排序' : '所有候选远端 DNS 测速失败，无法按延迟排序');
+      if (probed) await refresh();
+      return;
+    }
+
+    const bucketOf = addr => {
+      const s = byAddr[addr];
+      if (s && s.status === 'healthy' && s.latency_ms > 0) return 0;
+      if (s && s.status === 'down') return 2;
+      return 1;
+    };
+    const sorted = currentList
+      .map((addr, idx) => ({ addr, idx, bucket: bucketOf(addr), srv: byAddr[addr] }))
+      .sort((a, b) => {
+        if (a.bucket !== b.bucket) return a.bucket - b.bucket;
+        if (a.bucket === 0) {
+          const sa = dnsRowEffectiveScore(a.srv);
+          const sb = dnsRowEffectiveScore(b.srv);
+          if (sa !== sb) return sa - sb;
+          if (a.srv.latency_ms !== b.srv.latency_ms) return a.srv.latency_ms - b.srv.latency_ms;
+        }
+        return a.idx - b.idx;
+      })
+      .map(x => x.addr);
+
+    const unchanged = sorted.every((addr, i) => addr === currentList[i]);
+    if (unchanged) {
+      const topSrv = byAddr[sorted[0]];
+      const latNote = topSrv && topSrv.status === 'healthy' && topSrv.latency_ms > 0
+        ? `（当前顺位 #1：${guessDNSProviderName(sorted[0])} ${topSrv.latency_ms} ms）`
+        : '';
+      toast(`当前候选列表已按综合延迟从快到慢排序${latNote}`);
+      if (probed) await refresh();
+      return;
+    }
+    const topSrv = byAddr[sorted[0]];
+    const topLat = topSrv && topSrv.status === 'healthy' && topSrv.latency_ms > 0 ? `（${topSrv.latency_ms} ms）` : '';
+    const payload = isDirect
+      ? { direct_dns: sorted[0], direct_dns_list: sorted }
+      : { remote_dns: sorted[0], remote_dns_list: sorted };
+    const scopeText = isDirect ? '直连 DNS' : '远端 DNS';
+    await patchDNSFields([], payload, `已按综合延迟排序${scopeText}，顺位 #1：${guessDNSProviderName(sorted[0])}${topLat}`, { expectedRev: currentConfigRev() });
+    announceDNSReorder(`已按综合延迟重排${scopeText}，顺位第一为 ${guessDNSProviderName(sorted[0])}`);
+  } catch (err) {
+    if (err && err.message && !err._toasted) toast(err.message);
+  } finally {
+    btn.disabled = false;
+    lbl.textContent = orig;
+  }
+}
+
+function wireRadioGroupKeyboard(segId) {
+  const seg = document.getElementById(segId);
+  if (!seg) return;
+  seg.addEventListener('keydown', e => {
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+    const btns = Array.from(seg.querySelectorAll('[role="radio"]:not(:disabled)'));
+    if (btns.length < 2) return;
+    const idx = btns.indexOf(document.activeElement);
+    if (idx < 0) return;
+    e.preventDefault();
+    const delta = (e.key === 'ArrowRight' || e.key === 'ArrowDown') ? 1 : -1;
+    const next = btns[(idx + delta + btns.length) % btns.length];
+    next.focus();
+    next.click();
+  });
+}
+wireRadioGroupKeyboard('dnsRemoteStrategySeg');
+wireRadioGroupKeyboard('dnsDirectStrategySeg');
+
+function handleDNSListKeydown(e, isDirect) {
+  if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+  const target = e.target;
+  const onHandle = !!target.closest('.dns-drag-handle');
+  const onMoveBtn = !!target.closest('.dns-move-btn');
+  if (!onHandle && !onMoveBtn && !e.altKey) return;
+  const row = target.closest('.dns-row[data-sort-id]');
+  if (!row) return;
+  const addr = row.dataset.sortId;
+  const dir = e.key === 'ArrowUp' ? 'up' : 'down';
+  const cur = (status && status.dns) || {};
+  const list = isDirect
+    ? ((Array.isArray(cur.direct_dns_list) && cur.direct_dns_list.length) ? [...cur.direct_dns_list] : [cur.direct_dns || 'local'])
+    : ((Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length) ? [...cur.remote_dns_list] : [cur.remote_dns || getDNSPresetCatalog().remote_udp[0].address]);
+  const idx = list.indexOf(addr);
+  const nextIdx = dir === 'up' ? idx - 1 : idx + 1;
+  if (idx < 0 || nextIdx < 0 || nextIdx >= list.length) return;
+  e.preventDefault();
+  [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
+  const focusInfo = { addr, dir, kind: onHandle ? 'handle' : 'move' };
+  if (isDirect) {
+    saveDirectDNSOrder(list, focusInfo);
+  } else {
+    saveRemoteDNSOrder(list, focusInfo);
+  }
+}
+document.getElementById('dnsProvidersList')?.addEventListener('keydown', e => handleDNSListKeydown(e, false));
+document.getElementById('dnsDirectList')?.addEventListener('keydown', e => handleDNSListKeydown(e, true));
+
+let dnsStrategyBusy = false;
+
+document.getElementById('dnsRemoteStrategySeg')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-dns-strategy]');
+  if (!btn || btn.disabled || dnsStrategyBusy) return;
+  const mode = btn.dataset.dnsStrategy === 'fastest' ? 'fastest' : 'order';
+  const curMode = (status && status.dns && status.dns.remote_strategy === 'fastest') ? 'fastest' : 'order';
+  if (mode === curMode) return;
+  dnsStrategyBusy = true;
+  const seg = document.getElementById('dnsRemoteStrategySeg');
+  seg?.querySelectorAll('button').forEach(b => { b.disabled = true; });
+  syncDNSStrategySeg('dnsRemoteStrategySeg', 'dnsStrategy', mode);
+  const label = mode === 'fastest' ? '自动选优最快（后台定期择优）' : '顺序优先（按列表顺位与故障兜底）';
+  try {
+    await patchDNSFields([], { remote_strategy: mode }, `远端 DNS 策略已切换为「${label}」`, { expectedRev: currentConfigRev() });
+  } catch {} finally {
+    dnsStrategyBusy = false;
+    seg?.querySelectorAll('button').forEach(b => { b.disabled = false; });
+  }
+});
+
+document.getElementById('dnsDirectStrategySeg')?.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-direct-dns-strategy]');
+  if (!btn || btn.disabled || dnsStrategyBusy) return;
+  const mode = btn.dataset.directDnsStrategy === 'fastest' ? 'fastest' : 'order';
+  const curMode = (status && status.dns && status.dns.direct_strategy === 'fastest') ? 'fastest' : 'order';
+  if (mode === curMode) return;
+  dnsStrategyBusy = true;
+  const seg = document.getElementById('dnsDirectStrategySeg');
+  seg?.querySelectorAll('button').forEach(b => { b.disabled = true; });
+  syncDNSStrategySeg('dnsDirectStrategySeg', 'directDnsStrategy', mode);
+  const label = mode === 'fastest' ? '自动选优最快（后台定期择优）' : '顺序优先（按列表顺位与故障兜底）';
+  try {
+    await patchDNSFields([], { direct_strategy: mode }, `直连 DNS 策略已切换为「${label}」`, { expectedRev: currentConfigRev() });
+  } catch {} finally {
+    dnsStrategyBusy = false;
+    seg?.querySelectorAll('button').forEach(b => { b.disabled = false; });
+  }
+});
+
+document.getElementById('sortDnsByLatBtn')?.addEventListener('click', e => {
+  sortDNSListByLatency('remote', e.currentTarget);
+});
+
+document.getElementById('sortDirectDnsByLatBtn')?.addEventListener('click', e => {
+  sortDNSListByLatency('direct', e.currentTarget);
+});
+
 document.getElementById('dnsProvidersList').addEventListener('click', async e => {
+  const moveBtn = e.target.closest('[data-dns-move]');
+  if (moveBtn) {
+    const dir = moveBtn.dataset.dnsMove;
+    const addr = moveBtn.dataset.dnsAddr;
+    const cur = (status && status.dns) || {};
+    const list = (Array.isArray(cur.remote_dns_list) && cur.remote_dns_list.length)
+      ? [...cur.remote_dns_list]
+      : [cur.remote_dns || getDNSPresetCatalog().remote_udp[0].address];
+    const idx = list.indexOf(addr);
+    const nextIdx = dir === 'up' ? idx - 1 : idx + 1;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= list.length) return;
+    [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
+    await saveRemoteDNSOrder(list, { addr, dir });
+    return;
+  }
   const selBtn = e.target.closest('[data-dns-select]');
   if (selBtn) {
     const addr = selBtn.dataset.dnsSelect;
     try {
-      await patchDNSFields([], { remote_dns: addr }, `已切换主远端 DNS 至 ${guessDNSProviderName(addr)}`);
+      await patchDNSFields([], { remote_dns: addr }, `已切换主远端 DNS 至 ${guessDNSProviderName(addr)}`, { expectedRev: currentConfigRev() });
     } catch {}
     return;
   }
@@ -8606,8 +9231,23 @@ document.getElementById('dnsPresetSelect')?.addEventListener('change', async e =
   }
 });
 
-// 直连 DNS 候选池交互（主用切换、移除、添加、预设、本机直连测速与优选最快）
+// 直连 DNS 候选池交互（拖拽/按钮排序、主用切换、移除、添加、预设、本机直连测速与优选最快）
 document.getElementById('dnsDirectList')?.addEventListener('click', async e => {
+  const moveBtn = e.target.closest('[data-direct-dns-move]');
+  if (moveBtn) {
+    const dir = moveBtn.dataset.directDnsMove;
+    const addr = moveBtn.dataset.dnsAddr;
+    const cur = (status && status.dns) || {};
+    const list = (Array.isArray(cur.direct_dns_list) && cur.direct_dns_list.length)
+      ? [...cur.direct_dns_list]
+      : [cur.direct_dns || 'local'];
+    const idx = list.indexOf(addr);
+    const nextIdx = dir === 'up' ? idx - 1 : idx + 1;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= list.length) return;
+    [list[idx], list[nextIdx]] = [list[nextIdx], list[idx]];
+    await saveDirectDNSOrder(list, { addr, dir });
+    return;
+  }
   const selBtn = e.target.closest('[data-direct-dns-select]');
   if (selBtn) {
     const addr = selBtn.dataset.directDnsSelect;
@@ -8692,8 +9332,8 @@ document.getElementById('probeDirectDnsBtn')?.addEventListener('click', async e 
   const orig = lbl.textContent;
   lbl.textContent = '测速中…';
   try {
-    const res = await api('POST', '/api/dns/direct/probe', {});
-    const healthy = (res.servers || []).filter(s => s.status === 'healthy' && s.latency_ms > 0).sort((a, b) => a.latency_ms - b.latency_ms);
+    const res = await api('POST', '/api/dns/direct/probe', {}, { timeoutMs: 55000 });
+    const healthy = (res.servers || []).filter(s => s.status === 'healthy' && s.latency_ms > 0).sort((a, b) => dnsRowEffectiveScore(a) - dnsRowEffectiveScore(b));
     if (healthy.length) {
       toast(`直连 DNS 测速完成：最快 ${healthy[0].provider}（${healthy[0].latency_ms} ms），${healthy.length}/${(res.servers || []).length} 家可用`);
     } else {
@@ -8715,7 +9355,7 @@ document.getElementById('fastestDirectDnsBtn')?.addEventListener('click', async 
   const orig = lbl.textContent;
   lbl.textContent = '优选中…';
   try {
-    const res = await api('POST', '/api/dns/direct/select-fastest', {}, { headers: ifMatchHeaders(currentConfigRev()) });
+    const res = await api('POST', '/api/dns/direct/select-fastest', {}, { timeoutMs: 55000, headers: ifMatchHeaders(currentConfigRev()) });
     const vendor = guessDNSProviderName(res.active);
     const msg = res.changed
       ? `已自动切换至最快直连 DNS：${vendor}（${res.latency_ms} ms）`
@@ -8973,8 +9613,8 @@ document.getElementById('probeDnsBtn').addEventListener('click', async e => {
   const orig = lbl.textContent;
   lbl.textContent = '测速中…';
   try {
-    const res = await api('POST', '/api/dns/probe', {});
-    const healthy = (res.servers || []).filter(s => s.status === 'healthy' && s.latency_ms > 0).sort((a, b) => a.latency_ms - b.latency_ms);
+    const res = await api('POST', '/api/dns/probe', {}, { timeoutMs: 55000 });
+    const healthy = (res.servers || []).filter(s => s.status === 'healthy' && s.latency_ms > 0).sort((a, b) => dnsRowEffectiveScore(a) - dnsRowEffectiveScore(b));
     if (healthy.length) {
       toast(`远端 DNS 测速完成：最快 ${healthy[0].provider}（${healthy[0].latency_ms} ms），${healthy.length}/${(res.servers || []).length} 家可用`);
     } else {
@@ -8996,7 +9636,7 @@ document.getElementById('fastestDnsBtn').addEventListener('click', async e => {
   const orig = lbl.textContent;
   lbl.textContent = '优选中…';
   try {
-    const res = await api('POST', '/api/dns/select-fastest', {}, { headers: ifMatchHeaders(currentConfigRev()) });
+    const res = await api('POST', '/api/dns/select-fastest', {}, { timeoutMs: 55000, headers: ifMatchHeaders(currentConfigRev()) });
     const vendor = guessDNSProviderName(res.active);
     const msg = res.changed
       ? `已自动切换至最快远端 DNS：${vendor}（${res.latency_ms} ms）`
@@ -9758,7 +10398,7 @@ function renderWindowsTakeoverCard() {
     const opts = ['<option value="">自动选择首个可用端口</option>'];
     eps.forEach(ep => {
       if (onlyHTTP && ep.protocol === 'socks5') return;
-      opts.push(`<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (:${ep.port} · ${escapeHtml(ep.protocol)})</option>`);
+      opts.push(`<option value="${esc(ep.id)}">${esc(ep.name || ep.id)} (:${ep.port} · ${esc(ep.protocol)})</option>`);
     });
     sel.innerHTML = opts.join('');
     sel.value = currentId || '';

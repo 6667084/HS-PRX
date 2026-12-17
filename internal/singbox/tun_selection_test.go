@@ -101,3 +101,82 @@ func TestCoreSelectionCommitAndQuarantine(t *testing.T) {
 		t.Fatalf("expected active version to fall back to 1.14.6, got %q", sel.ActiveVersion)
 	}
 }
+
+func TestCompileTUNSelfProcessBypassBeforeHijackDNS(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Nodes = []config.Node{
+		{
+			ID:       "n1",
+			Name:     "HK-1",
+			GroupID:  config.DefaultGroupID,
+			Server:   "prx.example.com",
+			Port:     443,
+			Password: "demo-password",
+			Enabled:  true,
+		},
+	}
+	cfg.DNS.DirectDNS = "local"
+	cfg.DNS.DirectDNSList = []string{"local", "223.5.5.5", "https://223.5.5.5/dns-query", "tls://dns.alidns.com"}
+	cfg.TUN.Enabled = true
+	cfg.Normalize()
+
+	raw, _, err := Compile(CompileOptions{
+		Config:           cfg,
+		ClashAddr:        "127.0.0.1:19090",
+		ClashSecret:      "sec",
+		SelfProcessPaths: []string{`/usr/local/bin/hs-prx`, `/usr/local/bin/hs-prx`},
+	})
+	if err != nil {
+		t.Fatalf("Compile with SelfProcessPaths failed: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal compiled json: %v", err)
+	}
+	routeObj, _ := doc["route"].(map[string]any)
+	rules, _ := routeObj["rules"].([]any)
+	firstSelfIdx := -1
+	lastSelfIdx := -1
+	hijackIdx := -1
+	sniffIdx := -1
+	seenPorts := map[int]bool{}
+	for i, r := range rules {
+		m, _ := r.(map[string]any)
+		if pp, ok := m["process_path"].([]any); ok && len(pp) > 0 && m["outbound"] == TagDirect {
+			if len(pp) != 1 || pp[0] != "/usr/local/bin/hs-prx" {
+				t.Fatalf("expected deduplicated self process_path, got %+v", pp)
+			}
+			// P1-01 guard: every self-process direct rule MUST be narrowly scoped by port AND (ip_cidr or domain).
+			ports, hasPort := m["port"].([]any)
+			_, hasCIDR := m["ip_cidr"].([]any)
+			_, hasDom := m["domain"].([]any)
+			if !hasPort || len(ports) == 0 || (!hasCIDR && !hasDom) {
+				t.Fatalf("unscoped self-process bypass rule is forbidden (would bypass user proxy/block rules): %+v", m)
+			}
+			for _, p := range ports {
+				seenPorts[int(p.(float64))] = true
+			}
+			if firstSelfIdx == -1 {
+				firstSelfIdx = i
+			}
+			lastSelfIdx = i
+		}
+		if m["action"] == "sniff" && sniffIdx == -1 {
+			sniffIdx = i
+		}
+		if m["action"] == "hijack-dns" && hijackIdx == -1 {
+			hijackIdx = i
+		}
+	}
+	if firstSelfIdx == -1 || hijackIdx == -1 || sniffIdx == -1 {
+		t.Fatalf("expected scoped self bypass (%d), sniff (%d), and hijack-dns (%d) rules", firstSelfIdx, sniffIdx, hijackIdx)
+	}
+	if !(lastSelfIdx < sniffIdx && lastSelfIdx < hijackIdx) {
+		t.Fatalf("scoped self direct-DNS bypass (%d) must come before sniff (%d) and hijack-dns (%d)", lastSelfIdx, sniffIdx, hijackIdx)
+	}
+	for _, wantPort := range []int{53, 443, 853} {
+		if !seenPorts[wantPort] {
+			t.Fatalf("expected scoped self direct-DNS rule for port %d, got ports=%+v", wantPort, seenPorts)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"sort"
@@ -27,6 +28,9 @@ import (
 const (
 	maxRecentDNSQueries      = 50
 	dnsFailoverRestoreWindow = 5 * time.Minute
+	dnsAutoFastestInterval   = 5 * time.Minute
+	dnsAutoFastestCooldown   = 2 * time.Minute
+	dnsAutoFastestMarginMS   = int64(15)
 )
 
 type DNSCacheQueryRecord struct {
@@ -47,9 +51,11 @@ type DNSCacheStatus struct {
 	HijackDNS             bool                    `json:"hijack_dns"`
 	ActiveRemoteDNS       string                  `json:"active_remote_dns"`
 	PreferredRemoteDNS    string                  `json:"preferred_remote_dns"`
+	RemoteStrategy        string                  `json:"remote_strategy,omitempty"`
 	RuntimeFailover       bool                    `json:"runtime_failover,omitempty"`
 	ActiveDirectDNS       string                  `json:"active_direct_dns"`
 	PreferredDirectDNS    string                  `json:"preferred_direct_dns"`
+	DirectStrategy        string                  `json:"direct_strategy,omitempty"`
 	ActiveDirectBackupDNS string                  `json:"active_direct_backup_dns,omitempty"`
 	DirectRuntimeFailover bool                    `json:"direct_runtime_failover,omitempty"`
 	EnumerationSupported  bool                    `json:"enumeration_supported"`
@@ -62,15 +68,27 @@ type DNSCacheStatus struct {
 }
 
 type DNSServerStatus struct {
-	Address       string    `json:"address"`
-	Provider      string    `json:"provider"`
-	Active        bool      `json:"active"`
-	Status        string    `json:"status"` // unknown | healthy | down
-	LatencyMS     int64     `json:"latency_ms"`
-	JitterMS      int64     `json:"jitter_ms,omitempty"`
-	LastError     string    `json:"last_error,omitempty"`
-	LastCheckedAt time.Time `json:"last_checked_at,omitempty"`
+	Address          string    `json:"address"`
+	Provider         string    `json:"provider"`
+	Active           bool      `json:"active"`
+	Status           string    `json:"status"` // unknown | healthy | down
+	LatencyMS        int64     `json:"latency_ms"`
+	JitterMS         int64     `json:"jitter_ms,omitempty"`
+	EffectiveScoreMS int64     `json:"effective_score_ms,omitempty"`
+	ColdMS           int64     `json:"cold_ms,omitempty"`
+	ConnReused       *bool     `json:"conn_reused,omitempty"`
+	LastError        string    `json:"last_error,omitempty"`
+	LastCheckedAt    time.Time `json:"last_checked_at,omitempty"`
 }
+
+type dnsProbeMetrics struct {
+	LatencyMS  int64
+	JitterMS   int64
+	ColdMS     int64
+	ConnReused *bool
+}
+
+func dnsBoolPtr(v bool) *bool { return &v }
 
 const (
 	dnsProbeConcurrency      = 4
@@ -84,6 +102,11 @@ func isHTTP3DNSAddr(raw string) bool {
 	return err == nil && strings.EqualFold(u.Scheme, "h3")
 }
 
+const (
+	dnsRemoteWarmupDomain = "www.gstatic.com"
+	dnsDirectWarmupDomain = "www.baidu.com"
+)
+
 var dnsWarmProbeDomains = []string{
 	"cloudflare.com",
 	"github.com",
@@ -91,6 +114,12 @@ var dnsWarmProbeDomains = []string{
 }
 
 var dnsDirectWarmProbeDomains = []string{
+	"www.qq.com",
+	"www.taobao.com",
+	"www.jd.com",
+}
+
+var dnsLocalSystemProbeDomains = []string{
 	"www.baidu.com",
 	"www.qq.com",
 	"www.taobao.com",
@@ -106,7 +135,9 @@ type DNSProbeSummary struct {
 	Servers        []DNSServerStatus `json:"servers"`
 }
 
-var errDNSConfigChanged = errors.New("测速期间 DNS 配置已被修改，已取消自动覆盖，请重新测速")
+var ErrDNSConfigChanged = errors.New("测速期间 DNS 配置已被修改，已取消自动覆盖，请重新测速")
+
+var errDNSConfigChanged = ErrDNSConfigChanged
 
 func extractDNSHost(rawAddr string) string {
 	s := strings.TrimSpace(rawAddr)
@@ -229,6 +260,7 @@ func (e *Engine) pruneDNSStatesLocked(cfg config.Config) {
 		for k := range e.dnsStates {
 			if _, ok := keepRemote[k]; !ok {
 				delete(e.dnsStates, k)
+				delete(e.dnsProbeGen, k)
 			}
 		}
 	}
@@ -243,9 +275,72 @@ func (e *Engine) pruneDNSStatesLocked(cfg config.Config) {
 		for k := range e.directDNSStates {
 			if _, ok := keepDirect[k]; !ok {
 				delete(e.directDNSStates, k)
+				delete(e.directDNSProbeGen, k)
 			}
 		}
 	}
+}
+
+func (e *Engine) nextRemoteProbeGen() uint64 {
+	e.mu.Lock()
+	e.dnsProbeSeq++
+	gen := e.dnsProbeSeq
+	e.mu.Unlock()
+	return gen
+}
+
+func (e *Engine) nextDirectProbeGen() uint64 {
+	e.mu.Lock()
+	e.directDNSProbeSeq++
+	gen := e.directDNSProbeSeq
+	e.mu.Unlock()
+	return gen
+}
+
+func (e *Engine) storeRemoteDNSStateLocked(gen uint64, st DNSServerStatus) bool {
+	if st.Address == "" {
+		return false
+	}
+	if e.dnsStates == nil {
+		e.dnsStates = map[string]DNSServerStatus{}
+	}
+	if e.dnsProbeGen == nil {
+		e.dnsProbeGen = map[string]uint64{}
+	}
+	if prev := e.dnsProbeGen[st.Address]; prev > gen {
+		return false
+	}
+	if st.Status == "healthy" && st.LatencyMS > 0 {
+		st.EffectiveScoreMS = dnsEffectiveScore(st)
+	} else {
+		st.EffectiveScoreMS = 0
+	}
+	e.dnsProbeGen[st.Address] = gen
+	e.dnsStates[st.Address] = st
+	return true
+}
+
+func (e *Engine) storeDirectDNSStateLocked(gen uint64, st DNSServerStatus) bool {
+	if st.Address == "" {
+		return false
+	}
+	if e.directDNSStates == nil {
+		e.directDNSStates = map[string]DNSServerStatus{}
+	}
+	if e.directDNSProbeGen == nil {
+		e.directDNSProbeGen = map[string]uint64{}
+	}
+	if prev := e.directDNSProbeGen[st.Address]; prev > gen {
+		return false
+	}
+	if st.Status == "healthy" && st.LatencyMS > 0 {
+		st.EffectiveScoreMS = dnsEffectiveScore(st)
+	} else {
+		st.EffectiveScoreMS = 0
+	}
+	e.directDNSProbeGen[st.Address] = gen
+	e.directDNSStates[st.Address] = st
+	return true
 }
 
 func (e *Engine) dnsStatusesLocked(cfg config.Config) []DNSServerStatus {
@@ -267,6 +362,11 @@ func (e *Engine) dnsStatusesLocked(cfg config.Config) []DNSServerStatus {
 		st.Address = addr
 		st.Provider = DNSProviderName(addr)
 		st.Active = addr == activeAddr
+		if st.Status == "healthy" && st.LatencyMS > 0 {
+			st.EffectiveScoreMS = dnsEffectiveScore(st)
+		} else {
+			st.EffectiveScoreMS = 0
+		}
 		out = append(out, st)
 	}
 	return out
@@ -291,6 +391,11 @@ func (e *Engine) directDNSStatusesLocked(cfg config.Config) []DNSServerStatus {
 		st.Address = addr
 		st.Provider = DNSProviderName(addr)
 		st.Active = addr == activeAddr
+		if st.Status == "healthy" && st.LatencyMS > 0 {
+			st.EffectiveScoreMS = dnsEffectiveScore(st)
+		} else {
+			st.EffectiveScoreMS = 0
+		}
 		out = append(out, st)
 	}
 	return out
@@ -345,6 +450,188 @@ func (e *Engine) notifyDNSProxyReady(ctx context.Context) {
 	}()
 }
 
+// scheduleDNSReverify runs a coalesced delayed non-blocking re-check after OS wake or network
+// recovery so transient pre-sleep/DHCP errors (such as macOS "no such host" even on a single local
+// candidate or non-primary entry) self-heal automatically.
+func (e *Engine) scheduleDNSReverify(delay time.Duration) {
+	baseCtx := e.baseContext()
+	e.dnsMonMu.Lock()
+	if e.dnsReverifyCancel != nil {
+		e.dnsReverifyCancel()
+	}
+	runCtx, cancel := context.WithCancel(baseCtx)
+	e.dnsReverifyCancel = cancel
+	e.dnsMonMu.Unlock()
+
+	go func() {
+		defer cancel()
+		if !sleepWithContext(runCtx, delay) {
+			return
+		}
+		// Bounded retries if host network state hasn't settled online yet after wake/interface switch.
+		for retry := 0; retry < 3; retry++ {
+			if e.isShuttingDown() || runCtx.Err() != nil {
+				return
+			}
+			if e.monitor.NetworkState().Online {
+				break
+			}
+			if retry == 2 {
+				return
+			}
+			if !sleepWithContext(runCtx, time.Duration(4*(retry+1))*time.Second) {
+				return
+			}
+		}
+		e.reverifyDownDNSCandidates(runCtx)
+	}()
+}
+
+// reverifyDownDNSCandidates re-probes any remote/direct DNS candidate currently marked "down"
+// (including single-candidate "local" or non-primary entries) so stale transient errors clear once
+// connectivity returns, independent of auto_failover settings.
+func (e *Engine) reverifyDownDNSCandidates(ctx context.Context) {
+	if e.isShuttingDown() || !e.monitor.NetworkState().Online {
+		return
+	}
+	cfg := e.Config()
+	e.mu.RLock()
+	var downDirect []string
+	for addr, st := range e.directDNSStates {
+		if st.Status == "down" && (addr == cfg.DNS.DirectDNS || containsDNSAddr(cfg.DNS.DirectDNSList, addr)) {
+			downDirect = append(downDirect, addr)
+		}
+	}
+	needDirectActive := e.runtimeDirectDNS != ""
+	var downRemote []string
+	for addr, st := range e.dnsStates {
+		if st.Status == "down" && (addr == cfg.DNS.RemoteDNS || containsDNSAddr(cfg.DNS.RemoteDNSList, addr)) {
+			downRemote = append(downRemote, addr)
+		}
+	}
+	needRemoteActive := e.runtimeRemoteDNS != ""
+	e.mu.RUnlock()
+
+	if len(downDirect) > 0 {
+		gen := e.nextDirectProbeGen()
+		changed := false
+		for _, addr := range downDirect {
+			if ctx.Err() != nil || isHTTP3DNSAddr(addr) {
+				continue
+			}
+			m, err := probeSingleDirectDNSMetrics(ctx, addr, 5*time.Second)
+			if err != nil || ctx.Err() != nil {
+				continue
+			}
+			e.mu.Lock()
+			if e.storeDirectDNSStateLocked(gen, DNSServerStatus{
+				Address:       addr,
+				Provider:      DNSProviderName(addr),
+				Status:        "healthy",
+				LatencyMS:     m.LatencyMS,
+				JitterMS:      m.JitterMS,
+				ColdMS:        m.ColdMS,
+				ConnReused:    m.ConnReused,
+				LastCheckedAt: time.Now(),
+			}) {
+				if e.directDNSFailAddr == addr {
+					e.directDNSFailStreak = 0
+					e.directDNSFailAddr = ""
+				}
+				changed = true
+			}
+			e.mu.Unlock()
+		}
+		if changed {
+			e.notifyChange()
+		}
+	}
+	if needDirectActive || len(downDirect) > 0 {
+		e.checkActiveDirectDNS(ctx)
+	}
+
+	if len(downRemote) > 0 && e.core.RemoteDNSActive() {
+		if proxyURL, ok := e.updaterProxyURL(); ok {
+			gen := e.nextRemoteProbeGen()
+			changed := false
+			for _, addr := range downRemote {
+				if ctx.Err() != nil || isHTTP3DNSAddr(addr) {
+					continue
+				}
+				m, err := probeSingleRemoteDNSMetrics(ctx, addr, proxyURL, 6*time.Second)
+				if err != nil || ctx.Err() != nil {
+					continue
+				}
+				e.mu.Lock()
+				if e.storeRemoteDNSStateLocked(gen, DNSServerStatus{
+					Address:       addr,
+					Provider:      DNSProviderName(addr),
+					Status:        "healthy",
+					LatencyMS:     m.LatencyMS,
+					JitterMS:      m.JitterMS,
+					ColdMS:        m.ColdMS,
+					ConnReused:    m.ConnReused,
+					LastCheckedAt: time.Now(),
+				}) {
+					if e.dnsFailAddr == addr {
+						e.dnsFailStreak = 0
+						e.dnsFailAddr = ""
+					}
+					changed = true
+				}
+				e.mu.Unlock()
+			}
+			if changed {
+				e.notifyChange()
+			}
+		}
+	}
+	if needRemoteActive || len(downRemote) > 0 {
+		e.checkActiveRemoteDNS(ctx)
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// pickFailoverDNS selects the next healthy fallback DNS server according to strategy:
+// - order: strictly follows the user-configured candidate priority order (#1, #2, #3...)
+// - fastest: selects the healthy candidate with the lowest effective latency score
+func pickFailoverDNS(servers []DNSServerStatus, activeAddr, strategy string) *DNSServerStatus {
+	if strategy == config.DNSStrategyFastest {
+		var best *DNSServerStatus
+		for i := range servers {
+			s := &servers[i]
+			if s.Address == activeAddr || s.Status != "healthy" || s.LatencyMS <= 0 {
+				continue
+			}
+			if best == nil || dnsEffectiveScore(*s) < dnsEffectiveScore(*best) {
+				best = s
+			}
+		}
+		return best
+	}
+	for i := range servers {
+		s := &servers[i]
+		if s.Address == activeAddr || s.Status != "healthy" || s.LatencyMS <= 0 {
+			continue
+		}
+		return s
+	}
+	return nil
+}
+
 func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	if e.isShuttingDown() {
 		return
@@ -358,7 +645,8 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 		return
 	}
 	cfg := e.Config()
-	if !cfg.DNS.AutoFailover {
+	isFastestStrategy := cfg.DNS.RemoteStrategy == config.DNSStrategyFastest
+	if !cfg.DNS.AutoFailover && !isFastestStrategy {
 		return
 	}
 	proxyURL, ok := e.updaterProxyURL()
@@ -372,32 +660,37 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	lastSwitchAt := e.dnsLastSwitchAt
 	e.mu.RUnlock()
 
-	// If currently failed over to a runtime backup, periodically check if the user's preferred DNS recovered.
-	if inRuntimeFailover && time.Since(lastSwitchAt) >= dnsFailoverRestoreWindow && !isHTTP3DNSAddr(cfg.DNS.RemoteDNS) {
-		if prefMS, prefJitter, prefErr := probeSingleRemoteDNSDetailed(ctx, cfg.DNS.RemoteDNS, proxyURL, 6*time.Second); prefErr == nil {
+	// In priority-order mode, periodically check if the user's preferred (#1) DNS recovered and restore it.
+	if !isFastestStrategy && inRuntimeFailover && time.Since(lastSwitchAt) >= dnsFailoverRestoreWindow && !isHTTP3DNSAddr(cfg.DNS.RemoteDNS) {
+		prefGen := e.nextRemoteProbeGen()
+		if m, prefErr := probeSingleRemoteDNSMetrics(ctx, cfg.DNS.RemoteDNS, proxyURL, 6*time.Second); prefErr == nil {
 			now := time.Now()
 			e.mu.Lock()
-			if e.dnsStates == nil {
-				e.dnsStates = map[string]DNSServerStatus{}
-			}
-			e.dnsStates[cfg.DNS.RemoteDNS] = DNSServerStatus{
+			e.storeRemoteDNSStateLocked(prefGen, DNSServerStatus{
 				Address:       cfg.DNS.RemoteDNS,
 				Provider:      DNSProviderName(cfg.DNS.RemoteDNS),
 				Active:        false,
 				Status:        "healthy",
-				LatencyMS:     prefMS,
-				JitterMS:      prefJitter,
+				LatencyMS:     m.LatencyMS,
+				JitterMS:      m.JitterMS,
+				ColdMS:        m.ColdMS,
+				ConnReused:    m.ConnReused,
 				LastCheckedAt: now,
-			}
+			})
 			e.mu.Unlock()
-			applied, reloadErr := e.applyRuntimeRemoteDNSIfRunning(ctx, "", activeAddr, true)
+			applied, _, reloadErr := e.applyRuntimeRemoteDNSWithConstraint("", dnsApplyConstraint{
+				expectedActive:      activeAddr,
+				expectedPreferred:   cfg.DNS.RemoteDNS,
+				expectedStrategy:    cfg.DNS.RemoteStrategy,
+				requireAutoFailover: true,
+			})
 			if reloadErr == nil && applied {
 				c := e.Config()
 				e.notifier.Emit(notify.Event{
 					Type:     notify.TypeDNSSwitch,
 					Severity: notify.SeverityInfo,
 					Title:    "HS-PRX 远端 DNS 已恢复首选",
-					Message:  fmt.Sprintf("首选远端 DNS %s 已恢复正常（%d ms），已自动切回", DNSProviderName(c.DNS.RemoteDNS), prefMS),
+					Message:  fmt.Sprintf("首选远端 DNS %s 已恢复正常（%d ms），已自动切回", DNSProviderName(c.DNS.RemoteDNS), m.LatencyMS),
 				}, c.Alerts)
 				e.notifyChange()
 			}
@@ -406,40 +699,57 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	}
 
 	if isHTTP3DNSAddr(activeAddr) {
+		if isFastestStrategy && len(cfg.DNS.RemoteDNSList) > 1 {
+			e.evaluateFastestRemoteDNS(ctx, false)
+		}
 		return
 	}
-	ms, jitter, err := probeSingleRemoteDNSDetailed(ctx, activeAddr, proxyURL, 6*time.Second)
+	probeGen := e.nextRemoteProbeGen()
+	m, err := probeSingleRemoteDNSMetrics(ctx, activeAddr, proxyURL, 6*time.Second)
+	if err != nil {
+		if ctx.Err() != nil || !e.monitor.NetworkState().Online {
+			return
+		}
+		// Quick confirmation retry to suppress transient single-blip failures.
+		if !sleepWithContext(ctx, 300*time.Millisecond) || !e.monitor.NetworkState().Online {
+			return
+		}
+		if retryM, retryErr := probeSingleRemoteDNSMetrics(ctx, activeAddr, proxyURL, 5*time.Second); retryErr == nil {
+			m, err = retryM, nil
+		} else {
+			err = retryErr
+		}
+		if err != nil && (ctx.Err() != nil || !e.monitor.NetworkState().Online) {
+			return
+		}
+	}
 	now := time.Now()
 
 	e.mu.Lock()
-	if e.dnsStates == nil {
-		e.dnsStates = map[string]DNSServerStatus{}
-	}
 	if err == nil {
-		e.dnsFailStreak = 0
-		e.dnsFailAddr = ""
-		e.dnsStates[activeAddr] = DNSServerStatus{
+		if e.storeRemoteDNSStateLocked(probeGen, DNSServerStatus{
 			Address:       activeAddr,
 			Provider:      DNSProviderName(activeAddr),
 			Active:        true,
 			Status:        "healthy",
-			LatencyMS:     ms,
-			JitterMS:      jitter,
+			LatencyMS:     m.LatencyMS,
+			JitterMS:      m.JitterMS,
+			ColdMS:        m.ColdMS,
+			ConnReused:    m.ConnReused,
 			LastCheckedAt: now,
+		}) {
+			e.dnsFailStreak = 0
+			e.dnsFailAddr = ""
 		}
 		e.mu.Unlock()
 		e.notifyChange()
+		if isFastestStrategy && len(cfg.DNS.RemoteDNSList) > 1 {
+			e.evaluateFastestRemoteDNS(ctx, false)
+		}
 		return
 	}
 
-	if e.dnsFailAddr != activeAddr {
-		e.dnsFailAddr = activeAddr
-		e.dnsFailStreak = 1
-	} else {
-		e.dnsFailStreak++
-	}
-	streak := e.dnsFailStreak
-	e.dnsStates[activeAddr] = DNSServerStatus{
+	stored := e.storeRemoteDNSStateLocked(probeGen, DNSServerStatus{
 		Address:       activeAddr,
 		Provider:      DNSProviderName(activeAddr),
 		Active:        true,
@@ -447,7 +757,18 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 		LatencyMS:     0,
 		LastError:     formatDNSErrorZH(err),
 		LastCheckedAt: now,
+	})
+	if !stored {
+		e.mu.Unlock()
+		return
 	}
+	if e.dnsFailAddr != activeAddr {
+		e.dnsFailAddr = activeAddr
+		e.dnsFailStreak = 1
+	} else {
+		e.dnsFailStreak++
+	}
+	streak := e.dnsFailStreak
 	e.mu.Unlock()
 	e.notifyChange()
 
@@ -472,16 +793,7 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 		}
 	}
 
-	var best *DNSServerStatus
-	for i := range servers {
-		s := &servers[i]
-		if s.Address == activeAddr || s.Status != "healthy" || s.LatencyMS <= 0 {
-			continue
-		}
-		if best == nil || dnsEffectiveScore(*s) < dnsEffectiveScore(*best) {
-			best = s
-		}
-	}
+	best := pickFailoverDNS(servers, activeAddr, cfg.DNS.RemoteStrategy)
 	if best == nil {
 		return
 	}
@@ -492,18 +804,115 @@ func (e *Engine) checkActiveRemoteDNS(ctx context.Context) {
 	nextMS := best.LatencyMS
 
 	// Runtime failover ONLY: never permanently overwrite the user's preferred cfg.DNS.RemoteDNS on disk,
-	// and never restart a core the user explicitly stopped.
-	applied, reloadErr := e.applyRuntimeRemoteDNSIfRunning(ctx, nextAddr, activeAddr, true)
+	// and never commit a stale decision if the user changed strategy/order while probing.
+	nextRuntime := nextAddr
+	if nextAddr == cfg.DNS.RemoteDNS {
+		nextRuntime = ""
+	}
+	constraint := dnsApplyConstraint{
+		expectedActive:    activeAddr,
+		expectedPreferred: cfg.DNS.RemoteDNS,
+		expectedList:      cfg.DNS.RemoteDNSList,
+		expectedStrategy:  cfg.DNS.RemoteStrategy,
+	}
+	if isFastestStrategy && !cfg.DNS.AutoFailover {
+		constraint.requireFastest = true
+	} else {
+		constraint.requireAutoFailover = true
+	}
+	applied, _, reloadErr := e.applyRuntimeRemoteDNSWithConstraint(nextRuntime, constraint)
 	if reloadErr != nil || !applied {
 		return
 	}
 
 	c := e.Config()
+	title := "HS-PRX 远端 DNS 已临时故障转移"
+	msg := fmt.Sprintf("远端 DNS %s 异常，已按优先级临时切换至 %s（%d ms），首选恢复后将自动切回", prevProvider, nextProvider, nextMS)
+	if isFastestStrategy {
+		msg = fmt.Sprintf("远端 DNS %s 异常，已自动选优切换至 %s（%d ms）", prevProvider, nextProvider, nextMS)
+	}
 	e.notifier.Emit(notify.Event{
 		Type:     notify.TypeDNSSwitch,
 		Severity: notify.SeverityWarning,
-		Title:    "HS-PRX 远端 DNS 已临时故障转移",
-		Message:  fmt.Sprintf("远端 DNS %s 异常，已临时切换至 %s（%d ms），恢复后将自动切回首选", prevProvider, nextProvider, nextMS),
+		Title:    title,
+		Message:  msg,
+	}, c.Alerts)
+	e.notifyChange()
+}
+
+func (e *Engine) evaluateFastestRemoteDNS(ctx context.Context, force bool) {
+	if e.isShuttingDown() || !e.monitor.NetworkState().Online || !e.core.RemoteDNSActive() {
+		return
+	}
+	cfg := e.Config()
+	if cfg.DNS.RemoteStrategy != config.DNSStrategyFastest || len(cfg.DNS.RemoteDNSList) <= 1 {
+		return
+	}
+	now := time.Now()
+	e.mu.Lock()
+	if !force {
+		if !e.dnsFastestLastCheckAt.IsZero() && now.Sub(e.dnsFastestLastCheckAt) < dnsAutoFastestInterval {
+			e.mu.Unlock()
+			return
+		}
+		if !e.dnsLastSwitchAt.IsZero() && now.Sub(e.dnsLastSwitchAt) < dnsAutoFastestCooldown {
+			e.mu.Unlock()
+			return
+		}
+	}
+	e.dnsFastestLastCheckAt = now
+	activeAddr := e.effectiveRemoteDNSLocked(cfg)
+	e.mu.Unlock()
+
+	proxyURL, ok := e.updaterProxyURL()
+	if !ok {
+		return
+	}
+	servers, err := e.probeRemoteDNSWithProxy(ctx, cfg, proxyURL)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+
+	var best, current *DNSServerStatus
+	for i := range servers {
+		s := &servers[i]
+		if s.Address == activeAddr {
+			current = s
+		}
+		if s.Status == "healthy" && s.LatencyMS > 0 {
+			if best == nil || dnsEffectiveScore(*s) < dnsEffectiveScore(*best) {
+				best = s
+			}
+		}
+	}
+	if best == nil || best.Address == activeAddr {
+		return
+	}
+	if current != nil && current.Status == "healthy" && current.LatencyMS > 0 {
+		if dnsEffectiveScore(*current)-dnsEffectiveScore(*best) < dnsAutoFastestMarginMS {
+			return
+		}
+	}
+	nextRuntime := best.Address
+	if best.Address == cfg.DNS.RemoteDNS {
+		nextRuntime = ""
+	}
+	applied, _, reloadErr := e.applyRuntimeRemoteDNSWithConstraint(nextRuntime, dnsApplyConstraint{
+		expectedActive:    activeAddr,
+		expectedPreferred: cfg.DNS.RemoteDNS,
+		expectedList:      cfg.DNS.RemoteDNSList,
+		expectedStrategy:  config.DNSStrategyFastest,
+		requireFastest:    true,
+	})
+	if reloadErr != nil || !applied {
+		return
+	}
+	c := e.Config()
+	e.notifier.Emit(notify.Event{
+		Type:     notify.TypeDNSSwitch,
+		Severity: notify.SeverityInfo,
+		Title:    "HS-PRX 远端 DNS 已自动选优",
+		Message:  fmt.Sprintf("已自动切换至当前最快的远端 DNS：%s（%d ms）", best.Provider, best.LatencyMS),
 	}, c.Alerts)
 	e.notifyChange()
 }
@@ -519,7 +928,8 @@ func (e *Engine) checkActiveDirectDNS(ctx context.Context) {
 		return
 	}
 	cfg := e.Config()
-	if !cfg.DNS.AutoFailover || len(cfg.DNS.DirectDNSList) <= 1 {
+	isFastestStrategy := cfg.DNS.DirectStrategy == config.DNSStrategyFastest
+	if (!cfg.DNS.AutoFailover && !isFastestStrategy) || len(cfg.DNS.DirectDNSList) <= 1 {
 		return
 	}
 
@@ -529,32 +939,37 @@ func (e *Engine) checkActiveDirectDNS(ctx context.Context) {
 	lastSwitchAt := e.directDNSLastSwitchAt
 	e.mu.RUnlock()
 
-	// Periodically verify if preferred DirectDNS recovered and restore it automatically.
-	if inRuntimeFailover && time.Since(lastSwitchAt) >= dnsFailoverRestoreWindow && !isHTTP3DNSAddr(cfg.DNS.DirectDNS) {
-		if prefMS, prefJitter, prefErr := probeSingleDirectDNSDetailed(ctx, cfg.DNS.DirectDNS, 5*time.Second); prefErr == nil {
+	// In priority-order mode, periodically verify if preferred DirectDNS recovered and restore it automatically.
+	if !isFastestStrategy && inRuntimeFailover && time.Since(lastSwitchAt) >= dnsFailoverRestoreWindow && !isHTTP3DNSAddr(cfg.DNS.DirectDNS) {
+		prefGen := e.nextDirectProbeGen()
+		if m, prefErr := probeSingleDirectDNSMetrics(ctx, cfg.DNS.DirectDNS, 5*time.Second); prefErr == nil {
 			now := time.Now()
 			e.mu.Lock()
-			if e.directDNSStates == nil {
-				e.directDNSStates = map[string]DNSServerStatus{}
-			}
-			e.directDNSStates[cfg.DNS.DirectDNS] = DNSServerStatus{
+			e.storeDirectDNSStateLocked(prefGen, DNSServerStatus{
 				Address:       cfg.DNS.DirectDNS,
 				Provider:      DNSProviderName(cfg.DNS.DirectDNS),
 				Active:        false,
 				Status:        "healthy",
-				LatencyMS:     prefMS,
-				JitterMS:      prefJitter,
+				LatencyMS:     m.LatencyMS,
+				JitterMS:      m.JitterMS,
+				ColdMS:        m.ColdMS,
+				ConnReused:    m.ConnReused,
 				LastCheckedAt: now,
-			}
+			})
 			e.mu.Unlock()
-			applied, reloadErr := e.applyRuntimeDirectDNSIfRunning(ctx, "", activeAddr, true)
+			applied, _, reloadErr := e.applyRuntimeDirectDNSWithConstraint("", dnsApplyConstraint{
+				expectedActive:      activeAddr,
+				expectedPreferred:   cfg.DNS.DirectDNS,
+				expectedStrategy:    cfg.DNS.DirectStrategy,
+				requireAutoFailover: true,
+			})
 			if reloadErr == nil && applied {
 				c := e.Config()
 				e.notifier.Emit(notify.Event{
 					Type:     notify.TypeDNSSwitch,
 					Severity: notify.SeverityInfo,
 					Title:    "HS-PRX 直连 DNS 已恢复首选",
-					Message:  fmt.Sprintf("首选直连 DNS %s 已恢复正常（%d ms），已自动切回", DNSProviderName(c.DNS.DirectDNS), prefMS),
+					Message:  fmt.Sprintf("首选直连 DNS %s 已恢复正常（%d ms），已自动切回", DNSProviderName(c.DNS.DirectDNS), m.LatencyMS),
 				}, c.Alerts)
 				e.notifyChange()
 			}
@@ -563,40 +978,57 @@ func (e *Engine) checkActiveDirectDNS(ctx context.Context) {
 	}
 
 	if isHTTP3DNSAddr(activeAddr) {
+		if isFastestStrategy {
+			e.evaluateFastestDirectDNS(ctx, false)
+		}
 		return
 	}
-	ms, jitter, err := probeSingleDirectDNSDetailed(ctx, activeAddr, 5*time.Second)
+	probeGen := e.nextDirectProbeGen()
+	m, err := probeSingleDirectDNSMetrics(ctx, activeAddr, 5*time.Second)
+	if err != nil {
+		if ctx.Err() != nil || !e.monitor.NetworkState().Online {
+			return
+		}
+		// Quick confirmation retry prevents transient sleep/wake or DHCP "no such host" false alarms.
+		if !sleepWithContext(ctx, 300*time.Millisecond) || !e.monitor.NetworkState().Online {
+			return
+		}
+		if retryM, retryErr := probeSingleDirectDNSMetrics(ctx, activeAddr, 4*time.Second); retryErr == nil {
+			m, err = retryM, nil
+		} else {
+			err = retryErr
+		}
+		if err != nil && (ctx.Err() != nil || !e.monitor.NetworkState().Online) {
+			return
+		}
+	}
 	now := time.Now()
 
 	e.mu.Lock()
-	if e.directDNSStates == nil {
-		e.directDNSStates = map[string]DNSServerStatus{}
-	}
 	if err == nil {
-		e.directDNSFailStreak = 0
-		e.directDNSFailAddr = ""
-		e.directDNSStates[activeAddr] = DNSServerStatus{
+		if e.storeDirectDNSStateLocked(probeGen, DNSServerStatus{
 			Address:       activeAddr,
 			Provider:      DNSProviderName(activeAddr),
 			Active:        true,
 			Status:        "healthy",
-			LatencyMS:     ms,
-			JitterMS:      jitter,
+			LatencyMS:     m.LatencyMS,
+			JitterMS:      m.JitterMS,
+			ColdMS:        m.ColdMS,
+			ConnReused:    m.ConnReused,
 			LastCheckedAt: now,
+		}) {
+			e.directDNSFailStreak = 0
+			e.directDNSFailAddr = ""
 		}
 		e.mu.Unlock()
 		e.notifyChange()
+		if isFastestStrategy {
+			e.evaluateFastestDirectDNS(ctx, false)
+		}
 		return
 	}
 
-	if e.directDNSFailAddr != activeAddr {
-		e.directDNSFailAddr = activeAddr
-		e.directDNSFailStreak = 1
-	} else {
-		e.directDNSFailStreak++
-	}
-	streak := e.directDNSFailStreak
-	e.directDNSStates[activeAddr] = DNSServerStatus{
+	stored := e.storeDirectDNSStateLocked(probeGen, DNSServerStatus{
 		Address:       activeAddr,
 		Provider:      DNSProviderName(activeAddr),
 		Active:        true,
@@ -604,7 +1036,18 @@ func (e *Engine) checkActiveDirectDNS(ctx context.Context) {
 		LatencyMS:     0,
 		LastError:     formatDNSErrorZH(err),
 		LastCheckedAt: now,
+	})
+	if !stored {
+		e.mu.Unlock()
+		return
 	}
+	if e.directDNSFailAddr != activeAddr {
+		e.directDNSFailAddr = activeAddr
+		e.directDNSFailStreak = 1
+	} else {
+		e.directDNSFailStreak++
+	}
+	streak := e.directDNSFailStreak
 	e.mu.Unlock()
 	e.notifyChange()
 
@@ -627,16 +1070,7 @@ func (e *Engine) checkActiveDirectDNS(ctx context.Context) {
 		}
 	}
 
-	var best *DNSServerStatus
-	for i := range servers {
-		s := &servers[i]
-		if s.Address == activeAddr || s.Status != "healthy" || s.LatencyMS <= 0 {
-			continue
-		}
-		if best == nil || dnsEffectiveScore(*s) < dnsEffectiveScore(*best) {
-			best = s
-		}
-	}
+	best := pickFailoverDNS(servers, activeAddr, cfg.DNS.DirectStrategy)
 	if best == nil {
 		return
 	}
@@ -646,17 +1080,109 @@ func (e *Engine) checkActiveDirectDNS(ctx context.Context) {
 	nextProvider := best.Provider
 	nextMS := best.LatencyMS
 
-	applied, reloadErr := e.applyRuntimeDirectDNSIfRunning(ctx, nextAddr, activeAddr, true)
+	nextRuntime := nextAddr
+	if nextAddr == cfg.DNS.DirectDNS {
+		nextRuntime = ""
+	}
+	constraint := dnsApplyConstraint{
+		expectedActive:    activeAddr,
+		expectedPreferred: cfg.DNS.DirectDNS,
+		expectedList:      cfg.DNS.DirectDNSList,
+		expectedStrategy:  cfg.DNS.DirectStrategy,
+	}
+	if isFastestStrategy && !cfg.DNS.AutoFailover {
+		constraint.requireFastest = true
+	} else {
+		constraint.requireAutoFailover = true
+	}
+	applied, _, reloadErr := e.applyRuntimeDirectDNSWithConstraint(nextRuntime, constraint)
 	if reloadErr != nil || !applied {
 		return
 	}
 
 	c := e.Config()
+	msg := fmt.Sprintf("直连 DNS %s 异常，已按优先级临时切换至 %s（%d ms），首选恢复后将自动切回", prevProvider, nextProvider, nextMS)
+	if isFastestStrategy {
+		msg = fmt.Sprintf("直连 DNS %s 异常，已自动选优切换至 %s（%d ms）", prevProvider, nextProvider, nextMS)
+	}
 	e.notifier.Emit(notify.Event{
 		Type:     notify.TypeDNSSwitch,
 		Severity: notify.SeverityWarning,
 		Title:    "HS-PRX 直连 DNS 已临时故障转移",
-		Message:  fmt.Sprintf("直连 DNS %s 异常，已临时切换至 %s（%d ms），恢复后将自动切回首选", prevProvider, nextProvider, nextMS),
+		Message:  msg,
+	}, c.Alerts)
+	e.notifyChange()
+}
+
+func (e *Engine) evaluateFastestDirectDNS(ctx context.Context, force bool) {
+	if e.isShuttingDown() || !e.monitor.NetworkState().Online || !e.core.Status().Running {
+		return
+	}
+	cfg := e.Config()
+	if cfg.DNS.DirectStrategy != config.DNSStrategyFastest || len(cfg.DNS.DirectDNSList) <= 1 {
+		return
+	}
+	now := time.Now()
+	e.mu.Lock()
+	if !force {
+		if !e.directDNSFastestLastCheckAt.IsZero() && now.Sub(e.directDNSFastestLastCheckAt) < dnsAutoFastestInterval {
+			e.mu.Unlock()
+			return
+		}
+		if !e.directDNSLastSwitchAt.IsZero() && now.Sub(e.directDNSLastSwitchAt) < dnsAutoFastestCooldown {
+			e.mu.Unlock()
+			return
+		}
+	}
+	e.directDNSFastestLastCheckAt = now
+	activeAddr := e.effectiveDirectDNSLocked(cfg)
+	e.mu.Unlock()
+
+	servers, err := e.probeDirectDNSList(ctx, cfg)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+
+	var best, current *DNSServerStatus
+	for i := range servers {
+		s := &servers[i]
+		if s.Address == activeAddr {
+			current = s
+		}
+		if s.Status == "healthy" && s.LatencyMS > 0 {
+			if best == nil || dnsEffectiveScore(*s) < dnsEffectiveScore(*best) {
+				best = s
+			}
+		}
+	}
+	if best == nil || best.Address == activeAddr {
+		return
+	}
+	if current != nil && current.Status == "healthy" && current.LatencyMS > 0 {
+		if dnsEffectiveScore(*current)-dnsEffectiveScore(*best) < dnsAutoFastestMarginMS {
+			return
+		}
+	}
+	nextRuntime := best.Address
+	if best.Address == cfg.DNS.DirectDNS {
+		nextRuntime = ""
+	}
+	applied, _, reloadErr := e.applyRuntimeDirectDNSWithConstraint(nextRuntime, dnsApplyConstraint{
+		expectedActive:    activeAddr,
+		expectedPreferred: cfg.DNS.DirectDNS,
+		expectedList:      cfg.DNS.DirectDNSList,
+		expectedStrategy:  config.DNSStrategyFastest,
+		requireFastest:    true,
+	})
+	if reloadErr != nil || !applied {
+		return
+	}
+	c := e.Config()
+	e.notifier.Emit(notify.Event{
+		Type:     notify.TypeDNSSwitch,
+		Severity: notify.SeverityInfo,
+		Title:    "HS-PRX 直连 DNS 已自动选优",
+		Message:  fmt.Sprintf("已自动切换至当前最快的直连 DNS：%s（%d ms）", best.Provider, best.LatencyMS),
 	}, c.Alerts)
 	e.notifyChange()
 }
@@ -761,23 +1287,26 @@ func (e *Engine) SelectFastestDirectDNSChecked(ctx context.Context, expectedRev 
 			}
 			committedRev = rev
 		} else if startRuntime != "" {
-			e.mu.RLock()
-			curRev := e.configRev
-			curPref := e.cfg.DNS.DirectDNS
-			e.mu.RUnlock()
-			if expectedRev > 0 && expectedRev != curRev {
-				return sum, curRev, &ConfigConflictError{Expected: expectedRev, Current: curRev}
-			}
-			if curPref != startPref {
-				return sum, curRev, errDNSConfigChanged
-			}
-			if _, err := e.applyRuntimeDirectDNSIfRunning(ctx, "", startActive, false); err != nil {
+			applied, curRev, err := e.applyRuntimeDirectDNSWithConstraint("", dnsApplyConstraint{
+				expectedRev:       expectedRev,
+				expectedActive:    startActive,
+				expectedPreferred: startPref,
+			})
+			if err != nil {
 				return sum, curRev, err
 			}
 			committedRev = curRev
+			changed = applied
 		}
 	} else {
-		_, committedRev = e.ConfigWithRevision()
+		curCfg, curRev := e.ConfigWithRevision()
+		if expectedRev > 0 && expectedRev != curRev {
+			return sum, curRev, &ConfigConflictError{Expected: expectedRev, Current: curRev}
+		}
+		if curCfg.DNS.DirectDNS != startPref {
+			return sum, curRev, ErrDNSConfigChanged
+		}
+		committedRev = curRev
 	}
 
 	sum.Active = chosen.Address
@@ -798,6 +1327,7 @@ func (e *Engine) probeDirectDNSList(ctx context.Context, cfg config.Config) ([]D
 	if len(list) == 0 {
 		list = []string{cfg.DNS.DirectDNS}
 	}
+	batchGen := e.nextDirectProbeGen()
 	batchCtx, batchCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer batchCancel()
 
@@ -824,7 +1354,7 @@ func (e *Engine) probeDirectDNSList(ctx context.Context, cfg config.Config) ([]D
 				results[idx].LastCheckedAt = time.Now()
 				return
 			}
-			ms, jitter, err := probeSingleDirectDNSDetailed(batchCtx, dnsAddr, 5*time.Second)
+			m, err := probeSingleDirectDNSMetrics(batchCtx, dnsAddr, 5*time.Second)
 			st := DNSServerStatus{
 				Address:       dnsAddr,
 				Provider:      DNSProviderName(dnsAddr),
@@ -833,8 +1363,11 @@ func (e *Engine) probeDirectDNSList(ctx context.Context, cfg config.Config) ([]D
 			}
 			if err == nil {
 				st.Status = "healthy"
-				st.LatencyMS = ms
-				st.JitterMS = jitter
+				st.LatencyMS = m.LatencyMS
+				st.JitterMS = m.JitterMS
+				st.EffectiveScoreMS = dnsEffectiveScore(st)
+				st.ColdMS = m.ColdMS
+				st.ConnReused = m.ConnReused
 			} else {
 				st.Status = "down"
 				st.LastError = formatDNSErrorZH(err)
@@ -849,14 +1382,8 @@ func (e *Engine) probeDirectDNSList(ctx context.Context, cfg config.Config) ([]D
 	}
 
 	e.mu.Lock()
-	if e.directDNSStates == nil {
-		e.directDNSStates = map[string]DNSServerStatus{}
-	}
 	for _, st := range results {
-		if st.Address == "" {
-			continue
-		}
-		e.directDNSStates[st.Address] = st
+		e.storeDirectDNSStateLocked(batchGen, st)
 	}
 	e.mu.Unlock()
 	e.notifyChange()
@@ -864,66 +1391,113 @@ func (e *Engine) probeDirectDNSList(ctx context.Context, cfg config.Config) ([]D
 }
 
 func probeSingleDirectDNSDetailed(ctx context.Context, rawAddr string, timeout time.Duration) (int64, int64, error) {
+	m, err := probeSingleDirectDNSMetrics(ctx, rawAddr, timeout)
+	return m.LatencyMS, m.JitterMS, err
+}
+
+func probeSingleDirectDNSMetrics(ctx context.Context, rawAddr string, timeout time.Duration) (dnsProbeMetrics, error) {
 	s := strings.TrimSpace(rawAddr)
 	if s == "" {
-		return 0, 0, errors.New("DNS 地址为空")
+		return dnsProbeMetrics{}, errors.New("DNS 地址为空")
 	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	totalBudget := timeout + minDNSDuration(timeout/2, 2500*time.Millisecond)
+	reqCtx, cancel := context.WithTimeout(ctx, totalBudget)
 	defer cancel()
 
 	if strings.EqualFold(s, "local") {
-		return probeLocalSystemDNSDetailed(reqCtx, timeout)
+		ms, jit, err := probeLocalSystemDNSDetailed(reqCtx, timeout)
+		if err != nil {
+			return dnsProbeMetrics{}, err
+		}
+		return dnsProbeMetrics{LatencyMS: ms, JitterMS: jit}, nil
 	}
 
 	const txID uint16 = 0x6B2D
-	query := buildDNSQueryPacket(txID, dnsDirectWarmProbeDomains[0])
+	query := buildDNSQueryPacket(txID, dnsDirectWarmupDomain)
 
 	if addr, err := netip.ParseAddr(s); err == nil {
-		return probeDNSUDPDirectWithDomains(reqCtx, net.JoinHostPort(addr.String(), "53"), query, txID, dnsDirectWarmProbeDomains)
+		return probeDNSUDPDirectMetrics(reqCtx, net.JoinHostPort(addr.String(), "53"), query, txID, dnsDirectWarmProbeDomains)
 	}
 
 	u, err := url.Parse(s)
 	if err != nil || u.Hostname() == "" {
-		return 0, 0, fmt.Errorf("DNS 地址无效：%s", rawAddr)
+		return dnsProbeMetrics{}, fmt.Errorf("DNS 地址无效：%s", rawAddr)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case "https":
-		return probeDoHViaProxyWithDomains(reqCtx, s, nil, timeout, query, txID, dnsDirectWarmProbeDomains)
+		return probeDoHViaProxyMetrics(reqCtx, s, nil, timeout, query, txID, dnsDirectWarmProbeDomains)
 	case "h3":
 		// Never spoof HTTP/3 (QUIC/UDP) via TCP/443 HTTPS — return honest unsupported error instead.
-		return 0, 0, errDNSHTTP3ProbeUnsupported
+		return dnsProbeMetrics{}, errDNSHTTP3ProbeUnsupported
 	case "tls":
 		host := u.Hostname()
 		port := u.Port()
 		if port == "" {
 			port = "853"
 		}
-		return probeDNSTCPViaProxyWithDomains(reqCtx, net.JoinHostPort(host, port), host, true, nil, query, txID, dnsDirectWarmProbeDomains)
+		return probeDNSTCPViaProxyMetrics(reqCtx, net.JoinHostPort(host, port), host, true, nil, timeout, query, txID, dnsDirectWarmProbeDomains)
 	case "udp":
 		host := u.Hostname()
 		port := u.Port()
 		if port == "" {
 			port = "53"
 		}
-		return probeDNSUDPDirectWithDomains(reqCtx, net.JoinHostPort(host, port), query, txID, dnsDirectWarmProbeDomains)
+		return probeDNSUDPDirectMetrics(reqCtx, net.JoinHostPort(host, port), query, txID, dnsDirectWarmProbeDomains)
 	case "tcp":
 		host := u.Hostname()
 		port := u.Port()
 		if port == "" {
 			port = "53"
 		}
-		return probeDNSTCPViaProxyWithDomains(reqCtx, net.JoinHostPort(host, port), "", false, nil, query, txID, dnsDirectWarmProbeDomains)
+		return probeDNSTCPViaProxyMetrics(reqCtx, net.JoinHostPort(host, port), "", false, nil, timeout, query, txID, dnsDirectWarmProbeDomains)
 	default:
-		return 0, 0, fmt.Errorf("不支持的直连 DNS 协议：%s", scheme)
+		return dnsProbeMetrics{}, fmt.Errorf("不支持的直连 DNS 协议：%s", scheme)
 	}
 }
 
+func minDNSDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func lookupLocalSystemDomain(ctx context.Context, dom string) (int64, error) {
+	t0 := time.Now()
+	// Prefer IPv4 lookup first so broken/flaky local IPv6 DNS does not stall or trigger false
+	// "no such host" errors; fall back to dual-stack LookupIPAddr for IPv6-only hosts.
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", dom)
+	if err != nil || len(ips) == 0 {
+		if ctx.Err() != nil {
+			if err != nil {
+				return 0, err
+			}
+			return 0, ctx.Err()
+		}
+		addrs, fbErr := net.DefaultResolver.LookupIPAddr(ctx, dom)
+		if fbErr != nil {
+			if err != nil {
+				return 0, err
+			}
+			return 0, fbErr
+		}
+		if len(addrs) == 0 {
+			return 0, errors.New("系统 DNS 返回空记录")
+		}
+	}
+	ms := time.Since(t0).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nil
+}
+
 func probeLocalSystemDNSDetailed(ctx context.Context, timeout time.Duration) (int64, int64, error) {
-	domains := dnsDirectWarmProbeDomains
+	domains := dnsLocalSystemProbeDomains
 	samples := make([]int64, 0, len(domains))
 	var lastErr error
 	for _, dom := range domains {
@@ -936,22 +1510,30 @@ func probeLocalSystemDNSDetailed(ctx context.Context, timeout time.Duration) (in
 			stepT = rem
 		}
 		stepCtx, cancel := context.WithTimeout(ctx, stepT)
-		t0 := time.Now()
-		ips, err := net.DefaultResolver.LookupIPAddr(stepCtx, dom)
+		ms, err := lookupLocalSystemDomain(stepCtx, dom)
 		cancel()
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		if len(ips) == 0 {
-			lastErr = errors.New("系统 DNS 返回空记录")
-			continue
-		}
-		ms := time.Since(t0).Milliseconds()
-		if ms < 1 {
-			ms = 1
-		}
 		samples = append(samples, ms)
+	}
+	// If all 3 lookups failed transiently (e.g. macOS mDNSResponder blip / DHCP renew), perform
+	// one brief confirmation retry before reporting local system DNS down.
+	if len(samples) == 0 && ctx.Err() == nil && dnsRemainingBudget(ctx, timeout) >= 600*time.Millisecond {
+		if sleepWithContext(ctx, 250*time.Millisecond) {
+			stepT := minDNSDuration(dnsRemainingBudget(ctx, timeout), 2*time.Second)
+			if stepT >= 250*time.Millisecond {
+				stepCtx, cancel := context.WithTimeout(ctx, stepT)
+				ms, err := lookupLocalSystemDomain(stepCtx, domains[0])
+				cancel()
+				if err == nil {
+					samples = append(samples, ms)
+				} else {
+					lastErr = err
+				}
+			}
+		}
 	}
 	if len(samples) == 0 {
 		if lastErr != nil {
@@ -978,6 +1560,9 @@ func (e *Engine) ProbeRemoteDNS(ctx context.Context) (DNSProbeSummary, error) {
 	e.mu.RLock()
 	activeAddr := e.effectiveRemoteDNSLocked(cfg)
 	e.mu.RUnlock()
+	for i := range servers {
+		servers[i].Active = servers[i].Address == activeAddr
+	}
 	return DNSProbeSummary{
 		Active:  activeAddr,
 		Servers: servers,
@@ -1082,24 +1667,27 @@ func (e *Engine) SelectFastestRemoteDNSChecked(ctx context.Context, expectedRev 
 			}
 			committedRev = rev
 		} else if startRuntime != "" {
-			e.mu.RLock()
-			curRev := e.configRev
-			curPref := e.cfg.DNS.RemoteDNS
-			e.mu.RUnlock()
-			if expectedRev > 0 && expectedRev != curRev {
-				return sum, curRev, &ConfigConflictError{Expected: expectedRev, Current: curRev}
-			}
-			if curPref != startPref {
-				return sum, curRev, errDNSConfigChanged
-			}
 			// Primary DNS recovered and won fastest selection: clear runtime failover & reload back cleanly.
-			if _, err := e.applyRuntimeRemoteDNSIfRunning(ctx, "", startActive, false); err != nil {
+			applied, curRev, err := e.applyRuntimeRemoteDNSWithConstraint("", dnsApplyConstraint{
+				expectedRev:       expectedRev,
+				expectedActive:    startActive,
+				expectedPreferred: startPref,
+			})
+			if err != nil {
 				return sum, curRev, err
 			}
 			committedRev = curRev
+			changed = applied
 		}
 	} else {
-		_, committedRev = e.ConfigWithRevision()
+		curCfg, curRev := e.ConfigWithRevision()
+		if expectedRev > 0 && expectedRev != curRev {
+			return sum, curRev, &ConfigConflictError{Expected: expectedRev, Current: curRev}
+		}
+		if curCfg.DNS.RemoteDNS != startPref {
+			return sum, curRev, ErrDNSConfigChanged
+		}
+		committedRev = curRev
 	}
 
 	sum.Active = chosen.Address
@@ -1129,6 +1717,7 @@ func (e *Engine) probeRemoteDNSWithProxy(ctx context.Context, cfg config.Config,
 	if len(list) == 0 {
 		list = []string{cfg.DNS.RemoteDNS}
 	}
+	batchGen := e.nextRemoteProbeGen()
 	batchCtx, batchCancel := context.WithTimeout(ctx, 45*time.Second)
 	defer batchCancel()
 
@@ -1155,7 +1744,7 @@ func (e *Engine) probeRemoteDNSWithProxy(ctx context.Context, cfg config.Config,
 				results[idx].LastCheckedAt = time.Now()
 				return
 			}
-			ms, jitter, err := probeSingleRemoteDNSDetailed(batchCtx, dnsAddr, proxyURL, 6*time.Second)
+			m, err := probeSingleRemoteDNSMetrics(batchCtx, dnsAddr, proxyURL, 6*time.Second)
 			st := DNSServerStatus{
 				Address:       dnsAddr,
 				Provider:      DNSProviderName(dnsAddr),
@@ -1164,8 +1753,11 @@ func (e *Engine) probeRemoteDNSWithProxy(ctx context.Context, cfg config.Config,
 			}
 			if err == nil {
 				st.Status = "healthy"
-				st.LatencyMS = ms
-				st.JitterMS = jitter
+				st.LatencyMS = m.LatencyMS
+				st.JitterMS = m.JitterMS
+				st.EffectiveScoreMS = dnsEffectiveScore(st)
+				st.ColdMS = m.ColdMS
+				st.ConnReused = m.ConnReused
 			} else {
 				st.Status = "down"
 				st.LastError = formatDNSErrorZH(err)
@@ -1180,14 +1772,8 @@ func (e *Engine) probeRemoteDNSWithProxy(ctx context.Context, cfg config.Config,
 	}
 
 	e.mu.Lock()
-	if e.dnsStates == nil {
-		e.dnsStates = map[string]DNSServerStatus{}
-	}
 	for _, st := range results {
-		if st.Address == "" {
-			continue
-		}
-		e.dnsStates[st.Address] = st
+		e.storeRemoteDNSStateLocked(batchGen, st)
 	}
 	e.mu.Unlock()
 	e.notifyChange()
@@ -1217,6 +1803,49 @@ func buildDNSQueryPacket(txID uint16, domain string) []byte {
 	return buf.Bytes()
 }
 
+func skipDNSName(pkt []byte, off int) (int, error) {
+	if off < 0 || off >= len(pkt) {
+		return 0, errors.New("DNS 域名偏移越界")
+	}
+	jumped := false
+	nextOff := off
+	for hops := 0; hops < 64; hops++ {
+		if off >= len(pkt) {
+			return 0, errors.New("DNS 域名报文截断")
+		}
+		b := pkt[off]
+		if b == 0 {
+			if !jumped {
+				nextOff = off + 1
+			}
+			return nextOff, nil
+		}
+		if b&0xC0 == 0xC0 {
+			if off+1 >= len(pkt) {
+				return 0, errors.New("DNS 压缩指针截断")
+			}
+			ptr := int(b&0x3F)<<8 | int(pkt[off+1])
+			if ptr >= len(pkt) {
+				return 0, errors.New("DNS 压缩指针越界")
+			}
+			if !jumped {
+				nextOff = off + 2
+				jumped = true
+			}
+			off = ptr
+			continue
+		}
+		if b&0xC0 != 0 {
+			return 0, errors.New("DNS 标签格式非法")
+		}
+		off += 1 + int(b)
+		if off > len(pkt) {
+			return 0, errors.New("DNS 标签长度越界")
+		}
+	}
+	return 0, errors.New("DNS 压缩指针循环")
+}
+
 func validateDNSResponsePacket(resp []byte, expectedTxID uint16) error {
 	if len(resp) < 12 {
 		return errors.New("DNS 响应报文长度不足")
@@ -1229,12 +1858,67 @@ func validateDNSResponsePacket(resp []byte, expectedTxID uint16) error {
 	if flags&0x8000 == 0 {
 		return errors.New("非有效 DNS 响应标志")
 	}
+	if flags&0x0200 != 0 {
+		return errors.New("DNS 响应被截断（TC=1）")
+	}
 	rcode := flags & 0x000F
 	if rcode != 0 {
 		return fmt.Errorf("DNS 返回错误码 RCODE=%d", rcode)
 	}
-	if binary.BigEndian.Uint16(resp[4:6]) == 0 {
+	qdCount := int(binary.BigEndian.Uint16(resp[4:6]))
+	if qdCount == 0 {
 		return errors.New("DNS 响应缺少问题区")
+	}
+	anCount := int(binary.BigEndian.Uint16(resp[6:8]))
+	if anCount == 0 {
+		return errors.New("DNS 响应无有效解析记录")
+	}
+	off := 12
+	for i := 0; i < qdCount; i++ {
+		next, err := skipDNSName(resp, off)
+		if err != nil {
+			return err
+		}
+		if next+4 > len(resp) {
+			return errors.New("DNS 问题区截断")
+		}
+		off = next + 4
+	}
+	validAnswers := 0
+	for i := 0; i < anCount; i++ {
+		next, err := skipDNSName(resp, off)
+		if err != nil {
+			return err
+		}
+		if next+10 > len(resp) {
+			return errors.New("DNS 回答区头截断")
+		}
+		rrType := binary.BigEndian.Uint16(resp[next : next+2])
+		rdLen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
+		rdataStart := next + 10
+		if rdataStart+rdLen > len(resp) {
+			return errors.New("DNS 回答区数据截断")
+		}
+		switch rrType {
+		case 1: // A
+			if rdLen == 4 {
+				validAnswers++
+			}
+		case 28: // AAAA
+			if rdLen == 16 {
+				validAnswers++
+			}
+		case 5: // CNAME
+			if rdLen > 0 {
+				if _, err := skipDNSName(resp, rdataStart); err == nil {
+					validAnswers++
+				}
+			}
+		}
+		off = rdataStart + rdLen
+	}
+	if validAnswers == 0 {
+		return errors.New("DNS 响应未包含有效的 A/AAAA/CNAME 记录")
 	}
 	return nil
 }
@@ -1290,9 +1974,11 @@ func (e *Engine) DNSCacheStatus() DNSCacheStatus {
 		HijackDNS:             cfg.DNS.HijackDNS,
 		ActiveRemoteDNS:       activeRemote,
 		PreferredRemoteDNS:    cfg.DNS.RemoteDNS,
+		RemoteStrategy:        cfg.DNS.RemoteStrategy,
 		RuntimeFailover:       runtimeFailover,
 		ActiveDirectDNS:       activeDirect,
 		PreferredDirectDNS:    cfg.DNS.DirectDNS,
+		DirectStrategy:        cfg.DNS.DirectStrategy,
 		ActiveDirectBackupDNS: activeDirectBackup,
 		DirectRuntimeFailover: directRuntimeFailover,
 		EnumerationSupported:  false,
@@ -1379,77 +2065,88 @@ func (e *Engine) QueryDNS(ctx context.Context, rawDomain, rawType string) (DNSCa
 }
 
 func probeSingleRemoteDNS(ctx context.Context, rawAddr string, proxyURL *url.URL, timeout time.Duration) (int64, error) {
-	ms, _, err := probeSingleRemoteDNSDetailed(ctx, rawAddr, proxyURL, timeout)
-	return ms, err
+	m, err := probeSingleRemoteDNSMetrics(ctx, rawAddr, proxyURL, timeout)
+	return m.LatencyMS, err
 }
 
 func probeSingleRemoteDNSDetailed(ctx context.Context, rawAddr string, proxyURL *url.URL, timeout time.Duration) (int64, int64, error) {
+	m, err := probeSingleRemoteDNSMetrics(ctx, rawAddr, proxyURL, timeout)
+	return m.LatencyMS, m.JitterMS, err
+}
+
+func probeSingleRemoteDNSMetrics(ctx context.Context, rawAddr string, proxyURL *url.URL, timeout time.Duration) (dnsProbeMetrics, error) {
 	s := strings.TrimSpace(rawAddr)
 	if s == "" {
-		return 0, 0, errors.New("DNS 地址为空")
+		return dnsProbeMetrics{}, errors.New("DNS 地址为空")
 	}
 	if timeout <= 0 {
 		timeout = 6 * time.Second
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	totalBudget := timeout + minDNSDuration(timeout/2, 2500*time.Millisecond)
+	reqCtx, cancel := context.WithTimeout(ctx, totalBudget)
 	defer cancel()
 
 	const txID uint16 = 0x5A3C
-	query := buildDNSQueryPacket(txID, "www.gstatic.com")
+	query := buildDNSQueryPacket(txID, dnsRemoteWarmupDomain)
 
 	// Literal IP -> compiled as UDP/53 over AnyTLS, so probe via real SOCKS5 UDP ASSOCIATE through the mixed probe inbound.
 	if addr, err := netip.ParseAddr(s); err == nil {
-		return probeDNSUDPViaProxyDetailed(reqCtx, net.JoinHostPort(addr.String(), "53"), proxyURL, query, txID)
+		return probeDNSUDPViaProxyMetrics(reqCtx, net.JoinHostPort(addr.String(), "53"), proxyURL, query, txID)
 	}
 
 	u, err := url.Parse(s)
 	if err != nil || u.Hostname() == "" {
-		return 0, 0, fmt.Errorf("DNS 地址无效：%s", rawAddr)
+		return dnsProbeMetrics{}, fmt.Errorf("DNS 地址无效：%s", rawAddr)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case "https":
-		return probeDoHViaProxyDetailed(reqCtx, s, proxyURL, timeout, query, txID)
+		return probeDoHViaProxyMetrics(reqCtx, s, proxyURL, timeout, query, txID, dnsWarmProbeDomains)
 	case "h3":
 		// Never spoof HTTP/3 (QUIC/UDP) via TCP/443 HTTPS — return honest unsupported error instead.
-		return 0, 0, errDNSHTTP3ProbeUnsupported
+		return dnsProbeMetrics{}, errDNSHTTP3ProbeUnsupported
 	case "tls":
 		host := u.Hostname()
 		port := u.Port()
 		if port == "" {
 			port = "853"
 		}
-		return probeDNSTCPViaProxyDetailed(reqCtx, net.JoinHostPort(host, port), host, true, proxyURL, query, txID)
+		return probeDNSTCPViaProxyMetrics(reqCtx, net.JoinHostPort(host, port), host, true, proxyURL, timeout, query, txID, dnsWarmProbeDomains)
 	case "udp":
 		host := u.Hostname()
 		port := u.Port()
 		if port == "" {
 			port = "53"
 		}
-		return probeDNSUDPViaProxyDetailed(reqCtx, net.JoinHostPort(host, port), proxyURL, query, txID)
+		return probeDNSUDPViaProxyMetrics(reqCtx, net.JoinHostPort(host, port), proxyURL, query, txID)
 	case "tcp":
 		host := u.Hostname()
 		port := u.Port()
 		if port == "" {
 			port = "53"
 		}
-		return probeDNSTCPViaProxyDetailed(reqCtx, net.JoinHostPort(host, port), "", false, proxyURL, query, txID)
+		return probeDNSTCPViaProxyMetrics(reqCtx, net.JoinHostPort(host, port), "", false, proxyURL, timeout, query, txID, dnsWarmProbeDomains)
 	default:
-		return 0, 0, fmt.Errorf("不支持的远程 DNS 协议：%s", scheme)
+		return dnsProbeMetrics{}, fmt.Errorf("不支持的远程 DNS 协议：%s", scheme)
 	}
 }
 
 // probeDNSUDPViaProxyDetailed measures real UDP/53 DNS latency through sing-box's loopback mixed
 // probe inbound via RFC 1928 SOCKS5 UDP ASSOCIATE (so UDP-blocked upstream nodes are accurately detected).
 func probeDNSUDPViaProxyDetailed(ctx context.Context, targetAddr string, proxyURL *url.URL, query []byte, txID uint16) (int64, int64, error) {
+	m, err := probeDNSUDPViaProxyMetrics(ctx, targetAddr, proxyURL, query, txID)
+	return m.LatencyMS, m.JitterMS, err
+}
+
+func probeDNSUDPViaProxyMetrics(ctx context.Context, targetAddr string, proxyURL *url.URL, query []byte, txID uint16) (dnsProbeMetrics, error) {
 	if proxyURL == nil || proxyURL.Host == "" {
 		// Direct UDP fallback for unit tests without a proxy.
-		return probeDNSUDPDirectDetailed(ctx, targetAddr, query, txID)
+		return probeDNSUDPDirectMetrics(ctx, targetAddr, query, txID, dnsWarmProbeDomains)
 	}
 	dialer := &net.Dialer{Timeout: dnsRemainingBudget(ctx, 5*time.Second)}
 	ctrl, err := dialer.DialContext(ctx, "tcp", proxyURL.Host)
 	if err != nil {
-		return 0, 0, fmt.Errorf("连接内部探针代理失败：%w", err)
+		return dnsProbeMetrics{}, fmt.Errorf("连接内部探针代理失败：%w", err)
 	}
 	defer ctrl.Close()
 	if dl, ok := ctx.Deadline(); ok {
@@ -1469,19 +2166,19 @@ func probeDNSUDPViaProxyDetailed(ctx context.Context, targetAddr string, proxyUR
 	}
 	if hasAuth {
 		if _, err := ctrl.Write([]byte{0x05, 0x01, 0x02}); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 	} else {
 		if _, err := ctrl.Write([]byte{0x05, 0x01, 0x00}); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 	}
 	var mResp [2]byte
 	if _, err := io.ReadFull(ctrl, mResp[:]); err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	if mResp[0] != 0x05 || (hasAuth && mResp[1] != 0x02) || (!hasAuth && mResp[1] != 0x00) {
-		return 0, 0, fmt.Errorf("SOCKS5 认证协商失败（method=%d）", mResp[1])
+		return dnsProbeMetrics{}, fmt.Errorf("SOCKS5 认证协商失败（method=%d）", mResp[1])
 	}
 	if hasAuth {
 		auth := make([]byte, 0, 3+len(user)+len(pass))
@@ -1490,58 +2187,58 @@ func probeDNSUDPViaProxyDetailed(ctx context.Context, targetAddr string, proxyUR
 		auth = append(auth, byte(len(pass)))
 		auth = append(auth, pass...)
 		if _, err := ctrl.Write(auth); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 		var aResp [2]byte
 		if _, err := io.ReadFull(ctrl, aResp[:]); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 		if aResp[1] != 0x00 {
-			return 0, 0, fmt.Errorf("SOCKS5 认证被拒绝（status=%d）", aResp[1])
+			return dnsProbeMetrics{}, fmt.Errorf("SOCKS5 认证被拒绝（status=%d）", aResp[1])
 		}
 	}
 
 	// CMD=0x03 UDP ASSOCIATE with 0.0.0.0:0.
 	if _, err := ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	var hdr [4]byte
 	if _, err := io.ReadFull(ctrl, hdr[:]); err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	if hdr[0] != 0x05 || hdr[1] != 0x00 {
-		return 0, 0, fmt.Errorf("SOCKS5 UDP ASSOCIATE 失败（rep=%d）", hdr[1])
+		return dnsProbeMetrics{}, fmt.Errorf("SOCKS5 UDP ASSOCIATE 失败（rep=%d）", hdr[1])
 	}
 	var relayIP net.IP
 	switch hdr[3] {
 	case 0x01:
 		var ipb [4]byte
 		if _, err := io.ReadFull(ctrl, ipb[:]); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 		relayIP = net.IP(ipb[:])
 	case 0x04:
 		var ipb [16]byte
 		if _, err := io.ReadFull(ctrl, ipb[:]); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 		relayIP = net.IP(ipb[:])
 	case 0x03:
 		var lb [1]byte
 		if _, err := io.ReadFull(ctrl, lb[:]); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 		dom := make([]byte, int(lb[0]))
 		if _, err := io.ReadFull(ctrl, dom); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 		relayIP = net.ParseIP(string(dom))
 	default:
-		return 0, 0, fmt.Errorf("SOCKS5 UDP ASSOCIATE 未知地址类型：%d", hdr[3])
+		return dnsProbeMetrics{}, fmt.Errorf("SOCKS5 UDP ASSOCIATE 未知地址类型：%d", hdr[3])
 	}
 	var portb [2]byte
 	if _, err := io.ReadFull(ctrl, portb[:]); err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	relayPort := int(binary.BigEndian.Uint16(portb[:]))
 	if relayIP == nil || relayIP.IsUnspecified() {
@@ -1551,19 +2248,24 @@ func probeDNSUDPViaProxyDetailed(ctx context.Context, targetAddr string, proxyUR
 			relayIP = net.ParseIP("127.0.0.1")
 		}
 	}
+	if ip4 := relayIP.To4(); ip4 != nil {
+		relayIP = ip4
+	}
 	udpConn, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: relayIP, Port: relayPort})
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	defer udpConn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = udpConn.SetDeadline(time.Now()) })
+	defer stopCancel()
 
 	dstHost, dstPortStr, err := net.SplitHostPort(targetAddr)
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	dstPortNum, err := net.LookupPort("udp", dstPortStr)
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	buildSocksUDP := func(payload []byte) []byte {
 		pkt := make([]byte, 0, 10+len(dstHost)+len(payload))
@@ -1643,42 +2345,70 @@ func probeDNSUDPViaProxyDetailed(ctx context.Context, targetAddr string, proxyUR
 
 	warmMS, err := sendOne(query, txID)
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
-	samples := make([]int64, 0, 2)
-	for i := 0; i < 2; i++ {
-		if dnsRemainingBudget(ctx, 2*time.Second) < 500*time.Millisecond {
+	samples := make([]int64, 0, 3)
+	for i, domain := range dnsWarmProbeDomains {
+		if dnsRemainingBudget(ctx, 2*time.Second) < 400*time.Millisecond {
 			break
 		}
+		if i == 2 && len(samples) == 2 {
+			diff := samples[0] - samples[1]
+			if diff < 0 {
+				diff = -diff
+			}
+			base := samples[0]
+			if samples[1] < base {
+				base = samples[1]
+			}
+			threshold := int64(15)
+			if base/4 > threshold {
+				threshold = base / 4
+			}
+			if diff <= threshold {
+				break
+			}
+		}
 		nextTx := txID + uint16(i+1)
-		q := buildDNSQueryPacket(nextTx, dnsWarmProbeDomains[i%len(dnsWarmProbeDomains)])
+		q := buildDNSQueryPacket(nextTx, domain)
 		ms, qErr := sendOne(q, nextTx)
 		if qErr != nil {
-			return 0, 0, qErr
+			if len(samples) > 0 && ctx.Err() == nil {
+				break
+			}
+			return dnsProbeMetrics{}, qErr
 		}
 		samples = append(samples, ms)
 	}
 	if len(samples) == 0 {
-		return warmMS, 0, nil
+		return dnsProbeMetrics{LatencyMS: warmMS, ColdMS: warmMS}, nil
 	}
 	med, jit := summarizeDNSSamples(samples)
-	return med, jit, nil
+	return dnsProbeMetrics{LatencyMS: med, JitterMS: jit, ColdMS: warmMS}, nil
 }
 
 func probeDNSUDPDirectDetailed(ctx context.Context, targetAddr string, query []byte, txID uint16) (int64, int64, error) {
-	return probeDNSUDPDirectWithDomains(ctx, targetAddr, query, txID, dnsWarmProbeDomains)
+	m, err := probeDNSUDPDirectMetrics(ctx, targetAddr, query, txID, dnsWarmProbeDomains)
+	return m.LatencyMS, m.JitterMS, err
 }
 
 func probeDNSUDPDirectWithDomains(ctx context.Context, targetAddr string, query []byte, txID uint16, warmDomains []string) (int64, int64, error) {
+	m, err := probeDNSUDPDirectMetrics(ctx, targetAddr, query, txID, warmDomains)
+	return m.LatencyMS, m.JitterMS, err
+}
+
+func probeDNSUDPDirectMetrics(ctx context.Context, targetAddr string, query []byte, txID uint16, warmDomains []string) (dnsProbeMetrics, error) {
 	if len(warmDomains) == 0 {
 		warmDomains = dnsWarmProbeDomains
 	}
-	dialer := &net.Dialer{Timeout: dnsRemainingBudget(ctx, 4*time.Second)}
+	dialer := &net.Dialer{Timeout: dnsRemainingBudget(ctx, 4*time.Second), FallbackDelay: 100 * time.Millisecond}
 	conn, err := dialer.DialContext(ctx, "udp", targetAddr)
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 	sendOne := func(q []byte, expectedTx uint16) (int64, error) {
 		if dl, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(dl)
@@ -1705,26 +2435,46 @@ func probeDNSUDPDirectWithDomains(ctx context.Context, targetAddr string, query 
 	}
 	warmMS, err := sendOne(query, txID)
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
-	samples := make([]int64, 0, 2)
-	for i := 0; i < 2; i++ {
+	samples := make([]int64, 0, 3)
+	for i, domain := range warmDomains {
 		if dnsRemainingBudget(ctx, 2*time.Second) < 400*time.Millisecond {
 			break
 		}
+		if i == 2 && len(samples) == 2 {
+			diff := samples[0] - samples[1]
+			if diff < 0 {
+				diff = -diff
+			}
+			base := samples[0]
+			if samples[1] < base {
+				base = samples[1]
+			}
+			threshold := int64(15)
+			if base/4 > threshold {
+				threshold = base / 4
+			}
+			if diff <= threshold {
+				break
+			}
+		}
 		nextTx := txID + uint16(i+1)
-		q := buildDNSQueryPacket(nextTx, warmDomains[(i+1)%len(warmDomains)])
+		q := buildDNSQueryPacket(nextTx, domain)
 		ms, qErr := sendOne(q, nextTx)
 		if qErr != nil {
-			return 0, 0, qErr
+			if len(samples) > 0 && ctx.Err() == nil {
+				break
+			}
+			return dnsProbeMetrics{}, qErr
 		}
 		samples = append(samples, ms)
 	}
 	if len(samples) == 0 {
-		return warmMS, 0, nil
+		return dnsProbeMetrics{LatencyMS: warmMS, ColdMS: warmMS}, nil
 	}
 	med, jit := summarizeDNSSamples(samples)
-	return med, jit, nil
+	return dnsProbeMetrics{LatencyMS: med, JitterMS: jit, ColdMS: warmMS}, nil
 }
 
 func summarizeDNSSamples(samples []int64) (medianMS int64, jitterMS int64) {
@@ -1764,15 +2514,21 @@ func dnsRemainingBudget(ctx context.Context, fallback time.Duration) time.Durati
 }
 
 func probeDoHViaProxy(ctx context.Context, dohURL string, proxyURL *url.URL, timeout time.Duration, query []byte, txID uint16) (int64, error) {
-	ms, _, err := probeDoHViaProxyDetailed(ctx, dohURL, proxyURL, timeout, query, txID)
-	return ms, err
+	m, err := probeDoHViaProxyMetrics(ctx, dohURL, proxyURL, timeout, query, txID, dnsWarmProbeDomains)
+	return m.LatencyMS, err
 }
 
 func probeDoHViaProxyDetailed(ctx context.Context, dohURL string, proxyURL *url.URL, timeout time.Duration, query []byte, txID uint16) (int64, int64, error) {
-	return probeDoHViaProxyWithDomains(ctx, dohURL, proxyURL, timeout, query, txID, dnsWarmProbeDomains)
+	m, err := probeDoHViaProxyMetrics(ctx, dohURL, proxyURL, timeout, query, txID, dnsWarmProbeDomains)
+	return m.LatencyMS, m.JitterMS, err
 }
 
 func probeDoHViaProxyWithDomains(ctx context.Context, dohURL string, proxyURL *url.URL, timeout time.Duration, query []byte, txID uint16, warmDomains []string) (int64, int64, error) {
+	m, err := probeDoHViaProxyMetrics(ctx, dohURL, proxyURL, timeout, query, txID, warmDomains)
+	return m.LatencyMS, m.JitterMS, err
+}
+
+func probeDoHViaProxyMetrics(ctx context.Context, dohURL string, proxyURL *url.URL, timeout time.Duration, query []byte, txID uint16, warmDomains []string) (dnsProbeMetrics, error) {
 	if len(warmDomains) == 0 {
 		warmDomains = dnsWarmProbeDomains
 	}
@@ -1780,8 +2536,14 @@ func probeDoHViaProxyWithDomains(ctx context.Context, dohURL string, proxyURL *u
 		timeout = 6 * time.Second
 	}
 	// Reuse TLS + HTTP/2 connection so request #1 warms up the persistent DoH session
-	// and requests #2/#3 measure real steady-state DNS query latency as sing-box experiences it.
+	// and requests #2/#3 verify real connection reuse (httptrace.GotConn) to measure steady-state
+	// DNS latency fairly alongside UDP without false cold-handshake skew.
 	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:       timeout,
+			KeepAlive:     30 * time.Second,
+			FallbackDelay: 100 * time.Millisecond,
+		}).DialContext,
 		DisableKeepAlives:     false,
 		MaxIdleConns:          2,
 		MaxIdleConnsPerHost:   2,
@@ -1796,48 +2558,57 @@ func probeDoHViaProxyWithDomains(ctx context.Context, dohURL string, proxyURL *u
 
 	client := &http.Client{Transport: tr}
 
-	doQuery := func(stepTimeout time.Duration, qBytes []byte, expectedID uint16) (int64, bool, error) {
+	doQuery := func(stepTimeout time.Duration, qBytes []byte, expectedID uint16) (ms int64, closed bool, reused bool, err error) {
 		stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
 		defer cancel()
-		req, err := http.NewRequestWithContext(stepCtx, http.MethodPost, dohURL, bytes.NewReader(qBytes))
+		var gotReused bool
+		trace := &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				gotReused = info.Reused
+			},
+		}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(stepCtx, trace), http.MethodPost, dohURL, bytes.NewReader(qBytes))
 		if err != nil {
-			return 0, true, err
+			return 0, true, false, err
 		}
 		req.Header.Set("Content-Type", "application/dns-message")
 		req.Header.Set("Accept", "application/dns-message")
-		req.Header.Set("User-Agent", "HS-PRX-DNSProbe/1.5")
+		req.Header.Set("User-Agent", "HS-PRX-DNSProbe/1.6")
 
 		start := time.Now()
 		resp, err := client.Do(req)
 		if err != nil {
-			return 0, true, err
+			return 0, true, gotReused, err
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			return 0, true, readErr
+			return 0, true, gotReused, readErr
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return 0, true, fmt.Errorf("DoH 返回 HTTP %d", resp.StatusCode)
+			return 0, true, gotReused, fmt.Errorf("DoH 返回 HTTP %d", resp.StatusCode)
 		}
 		if err := validateDNSResponsePacket(body, expectedID); err != nil {
-			return 0, true, err
+			return 0, true, gotReused, err
 		}
-		ms := time.Since(start).Milliseconds()
-		if ms < 1 {
-			ms = 1
+		elapsed := time.Since(start).Milliseconds()
+		if elapsed < 1 {
+			elapsed = 1
 		}
-		return ms, resp.Close, nil
+		return elapsed, resp.Close, gotReused, nil
 	}
 
-	// 1. Warmup query (TLS + HTTP/2 handshake + initial DNS exchange).
-	coldMS, closed, err := doQuery(timeout, query, txID)
+	// 1. Warmup query (TCP + TLS + HTTP/2 handshake + initial DNS exchange).
+	coldMS, closed, _, err := doQuery(timeout, query, txID)
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 
-	// 2. Steady-state follow-up queries over the warm connection.
-	warm := make([]int64, 0, 3)
+	// 2. Steady-state follow-up queries over the warm connection, strictly distinguishing
+	//    truly reused keep-alive/HTTP2 queries from forced cold reconnects vs insufficient budget.
+	warmReused := make([]int64, 0, 3)
+	coldSamples := []int64{coldMS}
+	sawNonReuse := closed
 	perWarm := timeout
 	if perWarm > 2500*time.Millisecond {
 		perWarm = 2500 * time.Millisecond
@@ -1847,14 +2618,14 @@ func probeDoHViaProxyWithDomains(ctx context.Context, dohURL string, proxyURL *u
 		if closed || rem < 300*time.Millisecond {
 			break
 		}
-		if i == 2 && len(warm) == 2 {
-			diff := warm[0] - warm[1]
+		if i == 2 && len(warmReused) == 2 {
+			diff := warmReused[0] - warmReused[1]
 			if diff < 0 {
 				diff = -diff
 			}
-			base := warm[0]
-			if warm[1] < base {
-				base = warm[1]
+			base := warmReused[0]
+			if warmReused[1] < base {
+				base = warmReused[1]
 			}
 			threshold := int64(15)
 			if base/4 > threshold {
@@ -1870,76 +2641,115 @@ func probeDoHViaProxyWithDomains(ctx context.Context, dohURL string, proxyURL *u
 		}
 		nextID := txID + uint16(i+1)
 		nextQ := buildDNSQueryPacket(nextID, domain)
-		wMS, wClosed, wErr := doQuery(stepT, nextQ, nextID)
+		wMS, wClosed, wReused, wErr := doQuery(stepT, nextQ, nextID)
 		if wErr != nil {
 			if ctx.Err() != nil {
-				return 0, 0, ctx.Err()
+				return dnsProbeMetrics{}, ctx.Err()
 			}
-			// If the upstream closed the idle connection (EOF) on follow-up, fall back to coldMS;
-			// real protocol/timeout/HTTP errors must not be masked as healthy.
-			if isConnClosedErr(wErr) && len(warm) == 0 {
+			// If the upstream closed the idle connection (EOF/reset) on follow-up, record non-reuse
+			// and fall back cleanly; real HTTP/DNS protocol or timeout errors must propagate.
+			if isConnClosedErr(wErr) {
+				sawNonReuse = true
 				break
 			}
-			if len(warm) == 0 {
-				return 0, 0, wErr
-			}
-			break
+			return dnsProbeMetrics{}, wErr
 		}
-		warm = append(warm, wMS)
+		if wReused {
+			warmReused = append(warmReused, wMS)
+		} else {
+			sawNonReuse = true
+			coldSamples = append(coldSamples, wMS)
+		}
 		closed = wClosed
 	}
 
-	if len(warm) == 0 {
-		return coldMS, 0, nil
+	if len(warmReused) == 0 {
+		med, jit := summarizeDNSSamples(coldSamples)
+		var reusedPtr *bool
+		if sawNonReuse {
+			reusedPtr = dnsBoolPtr(false)
+		}
+		return dnsProbeMetrics{
+			LatencyMS:  med,
+			JitterMS:   jit,
+			ColdMS:     coldMS,
+			ConnReused: reusedPtr,
+		}, nil
 	}
-	med, jit := summarizeDNSSamples(warm)
-	if coldMS > 1200 && coldMS > med*5 {
-		penalty := (coldMS - med*4) / 5
-		if penalty > 120 {
-			penalty = 120
+	med, jit := summarizeDNSSamples(warmReused)
+	// Only add a mild guard penalty on extreme cold handshake stalls (>3.5s) rather than penalizing
+	// normal Windows/proxy TLS cert verification against connectionless UDP.
+	if coldMS > 3500 && coldMS > med*8 {
+		penalty := (coldMS - med*6) / 10
+		if penalty > 50 {
+			penalty = 50
 		}
 		med += penalty
 	}
-	return med, jit, nil
+	return dnsProbeMetrics{
+		LatencyMS:  med,
+		JitterMS:   jit,
+		ColdMS:     coldMS,
+		ConnReused: dnsBoolPtr(true),
+	}, nil
 }
 
 func isConnClosedErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || isOSConnClosedErr(err) {
 		return true
 	}
 	low := strings.ToLower(err.Error())
-	return strings.Contains(low, "eof") || strings.Contains(low, "closed network connection") || strings.Contains(low, "connection reset by peer")
+	return strings.Contains(low, "closed network connection") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "forcibly closed") ||
+		strings.Contains(low, "connection aborted") ||
+		strings.Contains(low, "connection was aborted") ||
+		strings.Contains(low, "broken pipe")
 }
 
 func probeDNSTCPViaProxy(ctx context.Context, targetAddr, tlsServerName string, useTLS bool, proxyURL *url.URL, query []byte, txID uint16) (int64, error) {
-	ms, _, err := probeDNSTCPViaProxyDetailed(ctx, targetAddr, tlsServerName, useTLS, proxyURL, query, txID)
-	return ms, err
+	m, err := probeDNSTCPViaProxyMetrics(ctx, targetAddr, tlsServerName, useTLS, proxyURL, 6*time.Second, query, txID, dnsWarmProbeDomains)
+	return m.LatencyMS, err
 }
 
 func probeDNSTCPViaProxyDetailed(ctx context.Context, targetAddr, tlsServerName string, useTLS bool, proxyURL *url.URL, query []byte, txID uint16) (int64, int64, error) {
-	return probeDNSTCPViaProxyWithDomains(ctx, targetAddr, tlsServerName, useTLS, proxyURL, query, txID, dnsWarmProbeDomains)
+	m, err := probeDNSTCPViaProxyMetrics(ctx, targetAddr, tlsServerName, useTLS, proxyURL, 6*time.Second, query, txID, dnsWarmProbeDomains)
+	return m.LatencyMS, m.JitterMS, err
 }
 
 func probeDNSTCPViaProxyWithDomains(ctx context.Context, targetAddr, tlsServerName string, useTLS bool, proxyURL *url.URL, query []byte, txID uint16, warmDomains []string) (int64, int64, error) {
+	m, err := probeDNSTCPViaProxyMetrics(ctx, targetAddr, tlsServerName, useTLS, proxyURL, 6*time.Second, query, txID, warmDomains)
+	return m.LatencyMS, m.JitterMS, err
+}
+
+func probeDNSTCPViaProxyMetrics(ctx context.Context, targetAddr, tlsServerName string, useTLS bool, proxyURL *url.URL, timeout time.Duration, query []byte, txID uint16, warmDomains []string) (dnsProbeMetrics, error) {
 	if len(warmDomains) == 0 {
 		warmDomains = dnsWarmProbeDomains
+	}
+	if timeout <= 0 {
+		timeout = 6 * time.Second
 	}
 	startConnect := time.Now()
 	var conn net.Conn
 	var err error
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second, FallbackDelay: 100 * time.Millisecond}
 	if proxyURL != nil {
 		conn, err = dialViaHTTPConnect(ctx, dialer, proxyURL, targetAddr)
 	} else {
 		conn, err = dialer.DialContext(ctx, "tcp", targetAddr)
 	}
 	if err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
@@ -1947,7 +2757,7 @@ func probeDNSTCPViaProxyWithDomains(ctx context.Context, targetAddr, tlsServerNa
 	if useTLS {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: tlsServerName, MinVersion: tls.VersionTLS12})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			return 0, 0, err
+			return dnsProbeMetrics{}, err
 		}
 		conn = tlsConn
 	}
@@ -1982,7 +2792,7 @@ func probeDNSTCPViaProxyWithDomains(ctx context.Context, targetAddr, tlsServerNa
 
 	// 1. Warmup query on freshly established TCP/TLS tunnel.
 	if _, err := sendRecv(query, txID); err != nil {
-		return 0, 0, err
+		return dnsProbeMetrics{}, err
 	}
 	coldMS := time.Since(startConnect).Milliseconds()
 	if coldMS < 1 {
@@ -1991,6 +2801,7 @@ func probeDNSTCPViaProxyWithDomains(ctx context.Context, targetAddr, tlsServerNa
 
 	// 2. Steady-state follow-up queries over the persistent TCP/TLS session.
 	warm := make([]int64, 0, 3)
+	sawServerClose := false
 	for i, domain := range warmDomains {
 		if dnsRemainingBudget(ctx, 5*time.Second) < 300*time.Millisecond {
 			break
@@ -2017,33 +2828,44 @@ func probeDNSTCPViaProxyWithDomains(ctx context.Context, targetAddr, tlsServerNa
 		wMS, wErr := sendRecv(nextQ, nextID)
 		if wErr != nil {
 			if ctx.Err() != nil {
-				return 0, 0, ctx.Err()
+				return dnsProbeMetrics{}, ctx.Err()
 			}
-			// Some TCP/DoT resolvers close the socket after a single query; only EOF/reset falls back,
-			// while timeouts or DNS protocol errors propagate so unhealthy servers trigger failover.
+			// Some TCP/DoT resolvers close the socket after a single query; only clean EOF/reset
+			// marks non-reuse and falls back, while truncated/protocol/timeout errors propagate.
 			if isConnClosedErr(wErr) {
+				sawServerClose = true
 				break
 			}
-			if len(warm) == 0 {
-				return 0, 0, wErr
-			}
-			break
+			return dnsProbeMetrics{}, wErr
 		}
 		warm = append(warm, wMS)
 	}
 
 	if len(warm) == 0 {
-		return coldMS, 0, nil
+		var reusedPtr *bool
+		if sawServerClose {
+			reusedPtr = dnsBoolPtr(false)
+		}
+		return dnsProbeMetrics{
+			LatencyMS:  coldMS,
+			ColdMS:     coldMS,
+			ConnReused: reusedPtr,
+		}, nil
 	}
 	med, jit := summarizeDNSSamples(warm)
-	if coldMS > 1200 && coldMS > med*5 {
-		penalty := (coldMS - med*4) / 5
-		if penalty > 120 {
-			penalty = 120
+	if coldMS > 3500 && coldMS > med*8 {
+		penalty := (coldMS - med*6) / 10
+		if penalty > 50 {
+			penalty = 50
 		}
 		med += penalty
 	}
-	return med, jit, nil
+	return dnsProbeMetrics{
+		LatencyMS:  med,
+		JitterMS:   jit,
+		ColdMS:     coldMS,
+		ConnReused: dnsBoolPtr(true),
+	}, nil
 }
 
 func dialViaHTTPConnect(ctx context.Context, dialer *net.Dialer, proxyURL *url.URL, targetAddr string) (net.Conn, error) {
@@ -2095,11 +2917,22 @@ func formatDNSErrorZH(err error) string {
 		return "查询超时"
 	case strings.Contains(low, "connection refused"):
 		return "连接被拒绝"
+	case strings.Contains(low, "no such host"), strings.Contains(low, "server misbehaving"), strings.Contains(low, "temporary failure in name resolution"):
+		return "域名解析失败（本机 DNS 暂不可用）"
+	case strings.Contains(low, "network is unreachable"), strings.Contains(low, "no route to host"), strings.Contains(low, "host is down"):
+		return "网络不可达"
 	case strings.Contains(low, "tls:"), strings.Contains(low, "x509:"), strings.Contains(low, "certificate"):
 		return "TLS 握手失败"
-	case strings.Contains(low, "eof"), strings.Contains(low, "reset"):
+	case strings.Contains(low, "eof"), strings.Contains(low, "reset"), strings.Contains(low, "forcibly closed"), strings.Contains(low, "connection aborted"), strings.Contains(low, "connection was aborted"), strings.Contains(low, "broken pipe"), isOSConnClosedErr(err):
 		return "连接被中断"
 	default:
-		return err.Error()
+		msg := err.Error()
+		if idx := strings.Index(msg, "://"); idx >= 0 {
+			// Avoid echoing raw URL credentials or query tokens in status strings.
+			if q := strings.IndexAny(msg[idx:], "?#"); q >= 0 {
+				msg = msg[:idx+q]
+			}
+		}
+		return msg
 	}
 }

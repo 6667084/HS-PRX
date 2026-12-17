@@ -18,18 +18,26 @@ create_dmg() {
   local app_path="$1"
   local dmg_path="$2"
   local vol_name="HS-PRX ${VERSION}"
-  local stage="$WORK/dmg-$(basename "$dmg_path" .dmg)"
+  local stage
+  stage="$WORK/dmg-$(basename "$dmg_path" .dmg)"
   rm -rf "$stage" "$dmg_path"
   mkdir -p "$stage"
 
   cp -R "$app_path" "$stage/HS-PRX.app"
   ln -s /Applications "$stage/Applications"
 
+  # Explicitly size the DMG with headroom (+64 MiB) so macOS 15 hdiutil never hits
+  # "No space left on device" when auto-sizing near an HFS+/APFS block boundary.
+  local stage_mb size_mb
+  stage_mb="$(du -sm "$stage" | awk '{print $1}')"
+  size_mb=$(( stage_mb + 64 ))
+
   local attempt=1
   while true; do
     if hdiutil create \
       -volname "$vol_name" \
       -srcfolder "$stage" \
+      -size "${size_mb}m" \
       -ov \
       -format UDZO \
       "$dmg_path" >/dev/null; then
@@ -44,6 +52,7 @@ create_dmg() {
     attempt=$((attempt + 1))
     sleep 3
   done
+  rm -rf "$stage"
   echo "DMG: $dmg_path"
 }
 
